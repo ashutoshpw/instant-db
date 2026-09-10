@@ -12,6 +12,9 @@ on:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    # Disabled on this fork: pushes into InstantDB's own instantdb/skills
+    # repo using a token you don't have.
+    if: false
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v4

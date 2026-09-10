@@ -31,6 +31,28 @@
   (spit path
         (:out (proc/sh "jq" (str k "=\"" v "\"") path))))
 
+;; Fork publishing: set NPM_PUBLISH_SCOPE to publish `@instantdb/*` packages
+;; under a different scope you own instead of the real `@instantdb` packages.
+;; Only rewrites package.json (name + internal cross-package deps) on the CI
+;; checkout; nothing here touches what's committed to the repo.
+(def npm-scope (or (System/getenv "NPM_PUBLISH_SCOPE") "@instantdb"))
+
+(defn jq-rewrite-scope! [path]
+  (let [filter (str
+                "(.name |= sub(\"^@instantdb/\"; \"" npm-scope "/\"))"
+                " | (if has(\"dependencies\") then .dependencies |= with_entries(.key |= sub(\"^@instantdb/\"; \"" npm-scope "/\")) else . end)"
+                " | (if has(\"peerDependencies\") then .peerDependencies |= with_entries(.key |= sub(\"^@instantdb/\"; \"" npm-scope "/\")) else . end)"
+                " | (if has(\"devDependencies\") then .devDependencies |= with_entries(.key |= sub(\"^@instantdb/\"; \"" npm-scope "/\")) else . end)")]
+    (spit path (:out (proc/sh "jq" filter path)))))
+
+(defn set-package-scopes!
+  "Rewrite the @instantdb scope to npm-scope across all packages, if set"
+  []
+  (when (not= npm-scope "@instantdb")
+    (doseq [[k path] PACKAGE_PATHS]
+      (println (str "[" (name k) "] scope -> " npm-scope))
+      (jq-rewrite-scope! (package-json-path path)))))
+
 (defn has-dependency? [path dep]
   (get-in (json/parse-string (slurp path) false) ["dependencies" dep]))
 
@@ -70,6 +92,7 @@
         (println (format "Version should match format v0.1.2, but you provided %s"
                          version))
         (System/exit 1)))
+    (set-package-scopes!)
     (set-package-versions! version)
     (publish-packages! tag)
     (set-package-versions! "0.0.0")))

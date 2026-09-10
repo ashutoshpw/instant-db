@@ -64,6 +64,10 @@ jobs:
     name: Publish to PyPI via OIDC
     needs: build
     runs-on: ubuntu-latest
+    # Disabled on this fork: OIDC trusted publisher is bound to the real
+    # 'instantdb' PyPI project. Re-enable once you have your own PyPI
+    # project + trusted publisher configured.
+    if: false
     environment:
       name: pypi
       url: https://pypi.org/p/instantdb
