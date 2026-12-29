@@ -21,8 +21,8 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
     let storage: Option<Storage> = if in_memory {
         Option.None<Storage>
     } else {
-        let url = match db_url { .Some(v) => v, .None => { std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_DB_URL is required (or set INSTANT_BLOOD_IN_MEMORY=1)\\n")?; return } }
-        try { Option.Some(Storage.open(StorageConfig { url })?) } catch { e => { std.sys.Stdio.write_err_bytes("unable to open Blood Postgres storage: ${std.text.show(e)}\\n")?; return } }
+        let url = match db_url { .Some(v) => v, .None => { std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_DB_URL is required (or set INSTANT_BLOOD_IN_MEMORY=1)\\n")?; std.os.exit(1); return } }
+        try { Option.Some(Storage.open(StorageConfig { url })?) } catch { e => { std.sys.Stdio.write_err_bytes("unable to open Blood Postgres storage: ${std.text.show(e)}\\n")?; std.os.exit(1); return } }
     }
     defer close_storage(move storage)
     let listener = http.listen_on(http.ANY_ADDR, port)?
