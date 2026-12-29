@@ -8,7 +8,9 @@ pub const SYSTEM_CREATOR: str = "e1111111-1111-1111-1111-111111111ca7"
 pub const SYSTEM_CATALOG_APP: str = "a1111111-1111-1111-1111-111111111ca7"
 pub const BOOTSTRAP_SQL: str = r#"
 DO $blood_bootstrap$
-DECLARE ready boolean;
+DECLARE base_ready boolean;
+        auth_ready boolean;
+        auth_relation_count integer;
         relation_count integer;
 BEGIN
   SELECT
@@ -53,8 +55,30 @@ BEGIN
     AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_restore_jobs_app_id_idx')
     AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('app_backups') AND conname='app_backups_app_id_fkey')=1
     AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('app_backup_jobs') AND conname IN ('app_backup_jobs_app_backup_id_fkey','app_backup_jobs_app_id_fkey'))=2
-  INTO ready;
-  IF ready THEN
+  INTO base_ready;
+  SELECT
+    to_regclass('blood_app_users') IS NOT NULL
+    AND to_regclass('blood_app_refresh_tokens') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name IN ('id','app_id','email','type','image_url','created_at'))=6
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name='email' AND is_nullable='YES')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name='type' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name='image_url' AND is_nullable='YES')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name='created_at' AND is_nullable='NO')
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_refresh_tokens' AND column_name IN ('app_id','hashed_token','user_id','created_at'))=4
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_refresh_tokens' AND column_name='hashed_token' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_refresh_tokens' AND column_name='user_id' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_refresh_tokens' AND column_name='created_at' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_app_users') AND conname='blood_app_users_pkey' AND contype='p')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_app_users') AND conname='blood_app_users_app_id_fkey' AND contype='f')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_app_users') AND conname='blood_app_users_type_check' AND contype='c')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_app_refresh_tokens') AND conname='blood_app_refresh_tokens_pkey' AND contype='p')
+    AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('blood_app_refresh_tokens') AND conname IN ('blood_app_refresh_tokens_app_id_fkey','blood_app_refresh_tokens_user_id_fkey') AND contype='f')=2
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='blood_app_users_app_email_uq' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%app_id%' AND indexdef LIKE '%email%' AND indexdef LIKE '%email IS NOT NULL%')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='blood_app_users_app_id_idx')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='blood_app_refresh_tokens_app_id_idx')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='blood_app_refresh_tokens_user_id_idx')
+  INTO auth_ready;
+  IF base_ready AND auth_ready THEN
     RETURN;
   END IF;
   PERFORM pg_advisory_xact_lock(742019385113);
@@ -100,8 +124,68 @@ BEGIN
     AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_restore_jobs_app_id_idx')
     AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('app_backups') AND conname='app_backups_app_id_fkey')=1
     AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('app_backup_jobs') AND conname IN ('app_backup_jobs_app_backup_id_fkey','app_backup_jobs_app_id_fkey'))=2
-  INTO ready;
-  IF ready THEN
+  INTO base_ready;
+  SELECT
+    to_regclass('blood_app_users') IS NOT NULL
+    AND to_regclass('blood_app_refresh_tokens') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name IN ('id','app_id','email','type','image_url','created_at'))=6
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name='email' AND is_nullable='YES')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name='type' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name='image_url' AND is_nullable='YES')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_users' AND column_name='created_at' AND is_nullable='NO')
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_refresh_tokens' AND column_name IN ('app_id','hashed_token','user_id','created_at'))=4
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_refresh_tokens' AND column_name='hashed_token' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_refresh_tokens' AND column_name='user_id' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_app_refresh_tokens' AND column_name='created_at' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_app_users') AND conname='blood_app_users_pkey' AND contype='p')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_app_users') AND conname='blood_app_users_app_id_fkey' AND contype='f')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_app_users') AND conname='blood_app_users_type_check' AND contype='c')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_app_refresh_tokens') AND conname='blood_app_refresh_tokens_pkey' AND contype='p')
+    AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('blood_app_refresh_tokens') AND conname IN ('blood_app_refresh_tokens_app_id_fkey','blood_app_refresh_tokens_user_id_fkey') AND contype='f')=2
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='blood_app_users_app_email_uq' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%app_id%' AND indexdef LIKE '%email%' AND indexdef LIKE '%email IS NOT NULL%')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='blood_app_users_app_id_idx')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='blood_app_refresh_tokens_app_id_idx')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='blood_app_refresh_tokens_user_id_idx')
+  INTO auth_ready;
+  IF base_ready AND auth_ready THEN
+    RETURN;
+  END IF;
+  IF base_ready THEN
+    SELECT count(*) INTO auth_relation_count
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = ANY(current_schemas(false))
+      AND c.relkind IN ('r','p','v','m','S','f')
+      AND c.relname LIKE 'blood_app_%';
+    IF auth_relation_count > 0 THEN
+      RAISE EXCEPTION 'unsupported database schema: refusing to modify partial Blood auth relations';
+    END IF;
+    EXECUTE $blood_auth_ddl$
+CREATE TABLE blood_app_users(
+  id uuid NOT NULL,
+  app_id uuid NOT NULL,
+  email text,
+  type text NOT NULL DEFAULT 'user',
+  image_url text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT blood_app_users_pkey PRIMARY KEY (id),
+  CONSTRAINT blood_app_users_app_id_fkey FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE,
+  CONSTRAINT blood_app_users_type_check CHECK (type IN ('user','guest'))
+);
+CREATE UNIQUE INDEX blood_app_users_app_email_uq ON blood_app_users(app_id,email) WHERE email IS NOT NULL;
+CREATE INDEX blood_app_users_app_id_idx ON blood_app_users(app_id);
+CREATE TABLE blood_app_refresh_tokens(
+  app_id uuid NOT NULL,
+  hashed_token text NOT NULL,
+  user_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT blood_app_refresh_tokens_pkey PRIMARY KEY (app_id,hashed_token),
+  CONSTRAINT blood_app_refresh_tokens_app_id_fkey FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE,
+  CONSTRAINT blood_app_refresh_tokens_user_id_fkey FOREIGN KEY (user_id) REFERENCES blood_app_users(id) ON DELETE CASCADE
+);
+CREATE INDEX blood_app_refresh_tokens_app_id_idx ON blood_app_refresh_tokens(app_id);
+CREATE INDEX blood_app_refresh_tokens_user_id_idx ON blood_app_refresh_tokens(user_id);
+$blood_auth_ddl$;
     RETURN;
   END IF;
   SELECT count(*) INTO relation_count
@@ -275,6 +359,30 @@ BEFORE UPDATE ON app_restore_jobs
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at_column();
 CREATE TABLE transactions(id BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
+CREATE TABLE blood_app_users(
+  id uuid NOT NULL,
+  app_id uuid NOT NULL,
+  email text,
+  type text NOT NULL DEFAULT 'user',
+  image_url text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT blood_app_users_pkey PRIMARY KEY (id),
+  CONSTRAINT blood_app_users_app_id_fkey FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE,
+  CONSTRAINT blood_app_users_type_check CHECK (type IN ('user','guest'))
+);
+CREATE UNIQUE INDEX blood_app_users_app_email_uq ON blood_app_users(app_id,email) WHERE email IS NOT NULL;
+CREATE INDEX blood_app_users_app_id_idx ON blood_app_users(app_id);
+CREATE TABLE blood_app_refresh_tokens(
+  app_id uuid NOT NULL,
+  hashed_token text NOT NULL,
+  user_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT blood_app_refresh_tokens_pkey PRIMARY KEY (app_id,hashed_token),
+  CONSTRAINT blood_app_refresh_tokens_app_id_fkey FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE,
+  CONSTRAINT blood_app_refresh_tokens_user_id_fkey FOREIGN KEY (user_id) REFERENCES blood_app_users(id) ON DELETE CASCADE
+);
+CREATE INDEX blood_app_refresh_tokens_app_id_idx ON blood_app_refresh_tokens(app_id);
+CREATE INDEX blood_app_refresh_tokens_user_id_idx ON blood_app_refresh_tokens(user_id);
 $blood_bootstrap_ddl$;
 END
 $blood_bootstrap$;
