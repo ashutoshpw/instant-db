@@ -374,13 +374,17 @@ limit, and upload staging under `TMPDIR`.
 - InstaQL core bugs for M2: `last` returns first N entities (`query.blood:136-148`);
   create mode overwrites existing entities (`transact.blood:93-96`); deep-merge
   is shallow (`transact.blood:178-179`).
+- Deferred cleanup for M2: `storage.blood:260` passes `attr.required`
+  unconditionally into the attrs upsert, so a reserved `$` attr outside the
+  system catalog could set `is_required=true` (upstream migration 92 rejects
+  this).
 
 ## Phase 2 selected pieces (2026-12-29)
 
 - [ ] **P1 InstaQL query options** — fix `limit`/`offset`/`order`/`fields` and `last` in
   `blood-server/query.blood` and add coverage in `blood-server/query_tests.blood`;
   spec `blood-server/specs/phase2-query-options.md`.
-- [ ] **P2 refresh-token auth on init** — add app-scoped hashed refresh-token lookup
+- [x] **P2 refresh-token auth on init** — add app-scoped hashed refresh-token lookup
   (`blood-server/auth.blood`), auth schema readiness (`storage_schema.blood`), and
   verified `init` auth payloads (`protocol.blood`, `auth_tests.blood`);
   spec `blood-server/specs/phase2-auth-refresh-init.md`.
@@ -388,3 +392,37 @@ limit, and upload staging under `TMPDIR`.
   (`blood-server/rooms.blood`) and protocol/server fan-out plus disconnect cleanup
   (`protocol.blood`, `server.blood`, `protocol_tests.blood`);
   spec `blood-server/specs/phase2-rooms-presence.md`.
+
+### Phase 2B — refresh-token auth on init (done)
+
+- `storage_schema.blood` bootstraps Blood-native auth tables `blood_app_users`
+  and `blood_app_refresh_tokens` (named PK/FK/check constraints and indexes,
+  partial unique app email index) on both fresh and upstream-migrated schemas,
+  is idempotent, and refuses partial `blood_app_%` auth relations before any
+  DDL without altering or deleting pre-existing tables.
+- `auth.blood` implements upstream-compatible UUID token hashing (16-byte
+  big-endian SHA-256 hex), `User` with JSON serialization, user/refresh-token
+  creation, and app-scoped `resolve_refresh_token` joining tokens to users
+  within the same `app_id`; unknown, malformed, revoked, or other-app tokens
+  resolve to `None`.
+- `protocol.blood` resolves an optional `refresh-token` during storage-aware
+  `init` before marking the session initialized and records `Session.user` and
+  `Session.admin` for future permission context. Valid tokens emit `init-ok`
+  with `auth.user` (`id`, optional `email`/`imageURL`, `type`, `isGuest`) and
+  `auth.admin? false`; missing tokens emit `user: null` and `admin? false`;
+  supplied tokens that fail to resolve return an `init` error
+  (`invalid refresh token`), leave the session uninitialized, and block
+  subsequent `add-query`/`transact`. Raw tokens are never logged or returned.
+- Intentional notes: auth storage uses Blood-native `blood_app_*` tables
+  rather than upstream `app_users`/`app_user_refresh_tokens`; `admin?` is
+  deferred and always `false`; the raw `refresh_token` is omitted from
+  `auth.user` replies while unmodified `@instantdb/core` clients keep working.
+- Test configuration: Blood tests and integration scripts read
+  `INSTANT_BLOOD_DB_URL` and `INSTANT_BLOOD_MIG_DB_URL` with the standard test
+  defaults, `INSTANT_BLOOD_PORT` defaults to `8899`, and `scripts/test.sh`
+  derives the migration database name from `INSTANT_BLOOD_MIG_DB_URL`.
+- Verification: `BLOOD_NO_VERDICT_CACHE=1 BLOOD_CC=clang-18 blood test
+  auth_tests.blood protocol_tests.blood` (14/14) and `BLOOD_NO_VERDICT_CACHE=1
+  BLOOD_CC=clang-18 ./scripts/test.sh` (60/60 tests plus live and restart
+  integration) pass against fresh and upstream-migrated test databases using
+  environment overrides.
