@@ -9,8 +9,71 @@ pub struct BackupConfig {
     pub isn: str,
     pub entity_created_at: Map<str, i64>,
 }
-pub struct BackupRecord { pub id: str, pub app_id: str, pub storage_prefix: str, pub description: str }
-pub struct BackupJob { pub id: str, pub app_id: str, pub status: str, pub progress: i64, pub error: Option<str> }
+@derive(Eq, Show)
+pub enum BackupJobError {
+    Database { message: str },
+    Codec { message: str },
+    ActiveJobExists,
+    NotFound,
+}
+
+pub struct NewBackup {
+    pub id: str,
+    pub app_id: str,
+    pub isn: Option<str>,
+    pub backup_at: str,
+    pub storage_prefix: str,
+    pub files_size: Option<i64>,
+    pub db_size: Option<i64>,
+    pub uncompressed_size: Option<i64>,
+    pub description: Option<str>,
+    pub expires_at: Option<str>,
+}
+
+pub struct BackupRecord {
+    pub id: str,
+    pub app_id: str,
+    pub isn: Option<str>,
+    pub backup_at: str,
+    pub storage_prefix: str,
+    pub files_size: Option<i64>,
+    pub db_size: Option<i64>,
+    pub uncompressed_size: Option<i64>,
+    pub description: Option<str>,
+    pub expires_at: Option<str>,
+    pub deletion_marked_at: Option<str>,
+}
+
+// Raw job row for internal/debug use. `error` stores the raw failure message.
+pub struct BackupJob {
+    pub id: str,
+    pub app_id: str,
+    pub app_backup_id: Option<str>,
+    pub worker_id: Option<str>,
+    pub job_status: str,
+    pub description: Option<str>,
+    pub error: Option<str>,
+    pub work_estimate: Option<i64>,
+    pub work_completed: Option<i64>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub done_at: Option<str>,
+}
+
+// Client-safe job shape: deliberately omits raw `error` (and worker_id).
+pub struct BackupJobClient {
+    pub id: str,
+    pub app_id: str,
+    pub app_backup_id: Option<str>,
+    pub job_status: str,
+    pub description: Option<str>,
+    pub work_estimate: Option<i64>,
+    pub work_completed: Option<i64>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub done_at: Option<str>,
+}
+
 pub struct BackupExportSummary { pub entity_count: i64, pub triple_count: i64, pub config_json: str }
 
 priv struct BkpTripleKey {
@@ -336,3 +399,347 @@ pub fn export_app(snapshot: AppSnapshot, config: BackupConfig, emit_entity: (str
 }
 
 pub fn job_is_active(status: str) -> bool { status == "waiting" || status == "processing" }
+
+// ---------------------------------------------------------------------------
+// Postgres persistence helpers for app_backups, backup_jobs, app_backup_jobs.
+// Timestamp fields are returned as deterministic UTC text
+// `YYYY-MM-DDTHH:MM:SSZ`.
+// ---------------------------------------------------------------------------
+
+priv fn bjp_sql_error(e: pg.Error) -> BackupJobError {
+    match e {
+        .Server(s) => .Database { message: s.message.clone() },
+        .Codec(message) => .Codec { message: message.clone() },
+        other => .Database { message: std.text.show(other) },
+    }
+}
+
+priv fn bjp_create_job_error(e: pg.Error) -> BackupJobError {
+    match e {
+        .Server(s) => if s.is_unique() { .ActiveJobExists } else { .Database { message: s.message.clone() } },
+        other => bjp_sql_error(other),
+    }
+}
+
+priv fn bjp_uuid_param(value: str) -> pg.Param fails { BackupJobError } {
+    try { pg.Param.uuid(pg.decode_uuid(value)?) } catch { e => fail .Codec { message: std.text.show(e) } }
+}
+
+priv fn bjp_opt_uuid_param(value: Option<str>) -> pg.Param fails { BackupJobError } {
+    match value {
+        .Some(s) => bjp_uuid_param(s)?,
+        .None => pg.Param.ext(pg.UUID, false, .None),
+    }
+}
+
+priv fn bjp_opt_text_param(value: Option<str>) -> pg.Param {
+    match value {
+        .Some(s) => pg.Param.text(s),
+        .None => pg.Param.null(),
+    }
+}
+
+priv fn bjp_opt_i64_param(value: Option<i64>) -> pg.Param {
+    match value {
+        .Some(n) => pg.Param.text(std.text.show(n)),
+        .None => pg.Param.null(),
+    }
+}
+
+priv fn bjp_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { BackupJobError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail .Codec { message: std.text.show(e) } },
+        .None => fail .Codec { message: "unexpected NULL" },
+    }
+}
+
+priv fn bjp_row_opt_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fails { BackupJobError } {
+    match row[i] {
+        .Some(bytes) => .Some(try { std.bytes.to_str(bytes)? } catch { e => fail .Codec { message: std.text.show(e) } }),
+        .None => .None,
+    }
+}
+
+priv fn bjp_row_i64(row: Vec<Option<Vec<u8>>>, i: u64) -> i64 fails { BackupJobError } {
+    let raw = bjp_row_text(row, i)?
+    try { pg.decode_i64(raw)? } catch { e => fail .Codec { message: std.text.show(e) } }
+}
+
+priv fn bjp_row_opt_i64(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<i64> fails { BackupJobError } {
+    match bjp_row_opt_text(row, i)? {
+        .Some(raw) => .Some(try { pg.decode_i64(raw)? } catch { e => fail .Codec { message: std.text.show(e) } }),
+        .None => .None,
+    }
+}
+
+priv fn bjp_row_uuid(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { BackupJobError } {
+    let raw = bjp_row_text(row, i)?
+    try { pg.decode_uuid(raw)?.text() } catch { e => fail .Codec { message: std.text.show(e) } }
+}
+
+priv fn bjp_row_opt_uuid(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fails { BackupJobError } {
+    match bjp_row_opt_text(row, i)? {
+        .Some(raw) => .Some(try { pg.decode_uuid(raw)?.text() } catch { e => fail .Codec { message: std.text.show(e) } }),
+        .None => .None,
+    }
+}
+
+priv fn bjp_decode_backup_row(row: Vec<Option<Vec<u8>>>) -> BackupRecord fails { BackupJobError } {
+    BackupRecord {
+        id: bjp_row_uuid(row, 0)?,
+        app_id: bjp_row_uuid(row, 1)?,
+        isn: bjp_row_opt_text(row, 2)?,
+        backup_at: bjp_row_text(row, 3)?,
+        storage_prefix: bjp_row_text(row, 4)?,
+        files_size: bjp_row_opt_i64(row, 5)?,
+        db_size: bjp_row_opt_i64(row, 6)?,
+        uncompressed_size: bjp_row_opt_i64(row, 7)?,
+        description: bjp_row_opt_text(row, 8)?,
+        expires_at: bjp_row_opt_text(row, 9)?,
+        deletion_marked_at: bjp_row_opt_text(row, 10)?,
+    }
+}
+
+priv fn bjp_decode_job_row(row: Vec<Option<Vec<u8>>>) -> BackupJob fails { BackupJobError } {
+    BackupJob {
+        id: bjp_row_uuid(row, 0)?,
+        app_id: bjp_row_uuid(row, 1)?,
+        app_backup_id: bjp_row_opt_uuid(row, 2)?,
+        worker_id: bjp_row_opt_text(row, 3)?,
+        job_status: bjp_row_text(row, 4)?,
+        description: bjp_row_opt_text(row, 5)?,
+        error: bjp_row_opt_text(row, 6)?,
+        work_estimate: bjp_row_opt_i64(row, 7)?,
+        work_completed: bjp_row_opt_i64(row, 8)?,
+        created_at: bjp_row_text(row, 9)?,
+        updated_at: bjp_row_text(row, 10)?,
+        done_at: bjp_row_opt_text(row, 11)?,
+    }
+}
+
+priv fn bjp_decode_job_client_row(row: Vec<Option<Vec<u8>>>) -> BackupJobClient fails { BackupJobError } {
+    BackupJobClient {
+        id: bjp_row_uuid(row, 0)?,
+        app_id: bjp_row_uuid(row, 1)?,
+        app_backup_id: bjp_row_opt_uuid(row, 2)?,
+        job_status: bjp_row_text(row, 3)?,
+        description: bjp_row_opt_text(row, 4)?,
+        work_estimate: bjp_row_opt_i64(row, 5)?,
+        work_completed: bjp_row_opt_i64(row, 6)?,
+        created_at: bjp_row_text(row, 7)?,
+        updated_at: bjp_row_text(row, 8)?,
+        done_at: bjp_row_opt_text(row, 9)?,
+    }
+}
+
+pub fn job_to_client(job: BackupJob) -> BackupJobClient {
+    BackupJobClient {
+        id: job.id.clone(),
+        app_id: job.app_id.clone(),
+        app_backup_id: job.app_backup_id.clone(),
+        job_status: job.job_status.clone(),
+        description: job.description.clone(),
+        work_estimate: job.work_estimate,
+        work_completed: job.work_completed,
+        created_at: job.created_at.clone(),
+        updated_at: job.updated_at.clone(),
+        done_at: job.done_at.clone(),
+    }
+}
+
+const BJP_BACKUP_COLS: str = "id::text, app_id::text, isn::text, to_char(backup_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), storage_prefix, files_size::text, db_size::text, uncompressed_size::text, description, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(deletion_marked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+
+const BJP_JOB_COLS: str = "id::text, app_id::text, app_backup_id::text, worker_id, job_status, description, error, work_estimate::text, work_completed::text, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(done_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+
+const BJP_JOB_CLIENT_COLS: str = "id::text, app_id::text, app_backup_id::text, job_status, description, work_estimate::text, work_completed::text, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(done_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+
+priv fn bjp_backup_select(where_clause: str, tail: str) -> str {
+    "SELECT ${BJP_BACKUP_COLS} FROM app_backups WHERE ${where_clause}${tail}"
+}
+
+priv fn bjp_job_select(where_clause: str, tail: str) -> str {
+    "SELECT ${BJP_JOB_COLS} FROM app_backup_jobs WHERE ${where_clause}${tail}"
+}
+
+// ---- app_backups ----------------------------------------------------------
+
+pub fn insert_app_backup(mut storage: Storage, input: NewBackup) -> BackupRecord needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let id_param = bjp_uuid_param(input.id.clone())?
+    let app_param = bjp_uuid_param(input.app_id.clone())?
+    let isn_param = bjp_opt_text_param(input.isn.clone())
+    let backup_at_param = pg.Param.text(input.backup_at.clone())
+    let prefix_param = pg.Param.text(input.storage_prefix.clone())
+    let files_param = bjp_opt_i64_param(input.files_size)
+    let db_param = bjp_opt_i64_param(input.db_size)
+    let uncomp_param = bjp_opt_i64_param(input.uncompressed_size)
+    let desc_param = bjp_opt_text_param(input.description.clone())
+    let expires_param = bjp_opt_text_param(input.expires_at.clone())
+    let sql = "INSERT INTO app_backups(id, app_id, isn, backup_at, storage_prefix, files_size, db_size, uncompressed_size, description, expires_at) VALUES($1, $2, $3::isn, $4::timestamptz, $5, $6::bigint, $7::bigint, $8::bigint, $9, $10::timestamptz) RETURNING ${BJP_BACKUP_COLS}"
+    let res = storage.conn.query(sql, [id_param, app_param, isn_param, backup_at_param, prefix_param, files_param, db_param, uncomp_param, desc_param, expires_param], 401, .Auto) catch { e => fail bjp_sql_error(e) }
+    let out: Option<BackupRecord> = .None
+    for row in res.rows {
+        out = .Some(bjp_decode_backup_row(row)?)
+    }
+    match out {
+        .Some(record) => record,
+        .None => fail .Database { message: "insert app_backup returned no row" },
+    }
+}
+
+// Upstream semantics: active backups are rows with expires_at > now() (NULL
+// expires_at is excluded) and deletion_marked_at IS NULL, newest first.
+pub fn get_app_backups_by_app_id(mut storage: Storage, app_id: str) -> Vec<BackupRecord> needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let app_param = bjp_uuid_param(app_id)?
+    let sql = bjp_backup_select("app_id=$1 AND expires_at > now() AND deletion_marked_at IS NULL", " ORDER BY backup_at DESC")
+    let res = storage.conn.query(sql, [app_param], 402, .Auto) catch { e => fail bjp_sql_error(e) }
+    let out: Vec<BackupRecord> = []
+    for row in res.rows {
+        out.push(bjp_decode_backup_row(row)?)
+    }
+    out
+}
+
+pub fn get_app_backup_by_id(mut storage: Storage, app_id: str, backup_id: str) -> Option<BackupRecord> needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let backup_param = bjp_uuid_param(backup_id)?
+    let app_param = bjp_uuid_param(app_id)?
+    let sql = bjp_backup_select("id=$1 AND app_id=$2 AND deletion_marked_at IS NULL", " LIMIT 1")
+    let res = storage.conn.query(sql, [backup_param, app_param], 403, .Auto) catch { e => fail bjp_sql_error(e) }
+    let out: Option<BackupRecord> = .None
+    for row in res.rows {
+        out = .Some(bjp_decode_backup_row(row)?)
+    }
+    out
+}
+
+pub fn mark_app_backup_deleted(mut storage: Storage, app_id: str, backup_id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let backup_param = bjp_uuid_param(backup_id)?
+    let app_param = bjp_uuid_param(app_id)?
+    let n = storage.conn.exec("UPDATE app_backups SET deletion_marked_at=now() WHERE id=$1 AND app_id=$2 AND deletion_marked_at IS NULL", [backup_param, app_param], 404, .Auto) catch { e => fail bjp_sql_error(e) }
+    n > 0
+}
+
+// ---- app_backup_jobs ------------------------------------------------------
+
+pub fn create_app_backup_job(mut storage: Storage, app_id: str, description: Option<str>) -> BackupJob needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { BackupJobError } {
+    let app_param = bjp_uuid_param(app_id.clone())?
+    let estimate_app_param = bjp_uuid_param(app_id.clone())?
+    let estimate_res = storage.conn.query("SELECT count(*)::text FROM triples WHERE app_id=$1 AND NOT deletion", [estimate_app_param], 411, .Auto) catch { e => fail bjp_sql_error(e) }
+    let estimate: i64 = 0
+    for row in estimate_res.rows {
+        estimate = bjp_row_i64(row, 0)?
+    }
+    let job_id = try { std.Uuid.v4()?.text() } catch { e => fail .Codec { message: std.text.show(e) } }
+    let job_param = bjp_uuid_param(job_id)?
+    let desc_param = bjp_opt_text_param(description)
+    let estimate_param = pg.Param.text(std.text.show(estimate))
+    let sql = "INSERT INTO app_backup_jobs(id, app_id, description, work_estimate, job_status) VALUES($1, $2, $3, $4::bigint, 'waiting') RETURNING ${BJP_JOB_COLS}"
+    let res = storage.conn.query(sql, [job_param, app_param, desc_param, estimate_param], 412, .Auto) catch { e => fail bjp_create_job_error(e) }
+    let out: Option<BackupJob> = .None
+    for row in res.rows {
+        out = .Some(bjp_decode_job_row(row)?)
+    }
+    match out {
+        .Some(job) => job,
+        .None => fail .Database { message: "insert app_backup_job returned no row" },
+    }
+}
+
+pub fn get_app_backup_job(mut storage: Storage, app_id: str, job_id: str) -> Option<BackupJob> needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let job_param = bjp_uuid_param(job_id)?
+    let app_param = bjp_uuid_param(app_id)?
+    let sql = bjp_job_select("id=$1 AND app_id=$2", " LIMIT 1")
+    let res = storage.conn.query(sql, [job_param, app_param], 413, .Auto) catch { e => fail bjp_sql_error(e) }
+    let out: Option<BackupJob> = .None
+    for row in res.rows {
+        out = .Some(bjp_decode_job_row(row)?)
+    }
+    out
+}
+
+pub fn get_app_backup_job_for_client(mut storage: Storage, app_id: str, job_id: str) -> Option<BackupJobClient> needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    match get_app_backup_job(mut storage, app_id, job_id)? {
+        .Some(job) => .Some(job_to_client(job)),
+        .None => .None,
+    }
+}
+
+pub fn get_active_app_backup_jobs(mut storage: Storage, app_id: str) -> Vec<BackupJobClient> needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let app_param = bjp_uuid_param(app_id)?
+    let sql = "SELECT ${BJP_JOB_CLIENT_COLS} FROM app_backup_jobs WHERE app_id=$1 AND job_status IN ('waiting','processing') ORDER BY created_at ASC, id ASC"
+    let res = storage.conn.query(sql, [app_param], 414, .Auto) catch { e => fail bjp_sql_error(e) }
+    let out: Vec<BackupJobClient> = []
+    for row in res.rows {
+        out.push(bjp_decode_job_client_row(row)?)
+    }
+    out
+}
+
+pub fn grab_oldest_app_backup_job(mut storage: Storage, worker_id: str) -> Option<BackupJob> needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let sql = "UPDATE app_backup_jobs SET worker_id=$1, job_status='processing' WHERE id = (SELECT id FROM app_backup_jobs WHERE worker_id IS NULL AND job_status='waiting' ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING ${BJP_JOB_COLS}"
+    let res = storage.conn.query(sql, [pg.Param.text(worker_id)], 415, .Auto) catch { e => fail bjp_sql_error(e) }
+    let out: Option<BackupJob> = .None
+    for row in res.rows {
+        out = .Some(bjp_decode_job_row(row)?)
+    }
+    out
+}
+
+pub fn report_app_backup_job_progress(mut storage: Storage, worker_id: str, job_id: str, work_completed: i64) -> bool needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let job_param = bjp_uuid_param(job_id)?
+    let n = storage.conn.exec("UPDATE app_backup_jobs SET work_completed=$3::bigint WHERE id=$1 AND worker_id=$2 AND job_status='processing'", [job_param, pg.Param.text(worker_id), pg.Param.text(std.text.show(work_completed))], 416, .Auto) catch { e => fail bjp_sql_error(e) }
+    n > 0
+}
+
+pub fn complete_app_backup_job(mut storage: Storage, worker_id: str, job_id: str, app_backup_id: str, work_completed: i64) -> bool needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let job_param = bjp_uuid_param(job_id)?
+    let backup_param = bjp_uuid_param(app_backup_id)?
+    let n = storage.conn.exec("UPDATE app_backup_jobs SET job_status='completed', app_backup_id=$3, work_completed=$4::bigint, done_at=now() WHERE id=$1 AND worker_id=$2 AND job_status='processing'", [job_param, pg.Param.text(worker_id), backup_param, pg.Param.text(std.text.show(work_completed))], 417, .Auto) catch { e => fail bjp_sql_error(e) }
+    n > 0
+}
+
+pub fn fail_app_backup_job(mut storage: Storage, worker_id: str, job_id: str, error_message: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let job_param = bjp_uuid_param(job_id)?
+    let n = storage.conn.exec("UPDATE app_backup_jobs SET job_status='errored', error=$3, done_at=now() WHERE id=$1 AND worker_id=$2 AND job_status='processing'", [job_param, pg.Param.text(worker_id), pg.Param.text(error_message)], 418, .Auto) catch { e => fail bjp_sql_error(e) }
+    n > 0
+}
+
+pub fn cancel_app_backup_job(mut storage: Storage, app_id: str, job_id: str) -> Option<BackupJob> needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let job_param = bjp_uuid_param(job_id)?
+    let app_param = bjp_uuid_param(app_id)?
+    let sql = "UPDATE app_backup_jobs SET job_status='cancelled', worker_id=NULL, done_at=now() WHERE id=$1 AND app_id=$2 AND job_status IN ('waiting','processing') RETURNING ${BJP_JOB_COLS}"
+    let res = storage.conn.query(sql, [job_param, app_param], 419, .Auto) catch { e => fail bjp_sql_error(e) }
+    let out: Option<BackupJob> = .None
+    for row in res.rows {
+        out = .Some(bjp_decode_job_row(row)?)
+    }
+    out
+}
+
+pub fn reclaim_stuck_app_backup_jobs(mut storage: Storage, threshold_minutes: i64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let n = storage.conn.exec("UPDATE app_backup_jobs SET job_status='errored', error='Backup timed out', done_at=now() WHERE job_status='processing' AND updated_at < now() - make_interval(mins => $1::int)", [pg.Param.text(std.text.show(threshold_minutes))], 420, .Auto) catch { e => fail bjp_sql_error(e) }
+    n
+}
+
+// ---- machine-wide backup_jobs --------------------------------------------
+
+// Uses the default composite isn literal '(0,0/0)' since Blood callers do not
+// construct composite values; callers that need a real LSN can update the row.
+pub fn insert_backup_job(mut storage: Storage, id: str, backup_at: str, machine_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let id_param = bjp_uuid_param(id)?
+    let machine_param = bjp_uuid_param(machine_id)?
+    let _ = storage.conn.exec("INSERT INTO backup_jobs(id, isn, backup_at, machine_id) VALUES($1, '(0,0/0)'::isn, $2::timestamptz, $3)", [id_param, pg.Param.text(backup_at), machine_param], 421, .Auto) catch { e => fail bjp_sql_error(e) }
+    ()
+}
+
+pub fn update_backup_job_progress(mut storage: Storage, id: str, max_app_id: Option<str>, triple_count: i64, app_count: i64) -> bool needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let id_param = bjp_uuid_param(id)?
+    let max_app_param = bjp_opt_uuid_param(max_app_id)?
+    let n = storage.conn.exec("UPDATE backup_jobs SET max_app_id=$2, triples_processed=$3::bigint, apps_processed=$4::bigint WHERE id=$1", [id_param, max_app_param, pg.Param.text(std.text.show(triple_count)), pg.Param.text(std.text.show(app_count))], 422, .Auto) catch { e => fail bjp_sql_error(e) }
+    n > 0
+}
+
+pub fn complete_backup_job_row(mut storage: Storage, id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { BackupJobError } {
+    let id_param = bjp_uuid_param(id)?
+    let n = storage.conn.exec("UPDATE backup_jobs SET completed_at=now() WHERE id=$1", [id_param], 423, .Auto) catch { e => fail bjp_sql_error(e) }
+    n > 0
+}

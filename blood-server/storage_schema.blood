@@ -7,6 +7,92 @@ namespace instant_blood
 pub const SYSTEM_CREATOR: str = "a1111111-1111-1111-1111-111111111ca7"
 pub const SYSTEM_CATALOG_APP: str = "a1111111-1111-1111-1111-111111111ca7"
 pub const BOOTSTRAP_SQL: str = r#"
+DO $blood_bootstrap$
+DECLARE ready boolean;
+BEGIN
+  SELECT
+    to_regclass('instant_users') IS NOT NULL
+    AND to_regclass('apps') IS NOT NULL
+    AND to_regclass('attrs') IS NOT NULL
+    AND to_regclass('idents') IS NOT NULL
+    AND to_regclass('triples') IS NOT NULL
+    AND to_regclass('app_backups') IS NOT NULL
+    AND to_regclass('backup_jobs') IS NOT NULL
+    AND to_regclass('app_backup_jobs') IS NOT NULL
+    AND to_regclass('app_restore_jobs') IS NOT NULL
+    AND to_regclass('transactions') IS NOT NULL
+    AND EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typname='isn' AND n.nspname=ANY(current_schemas(false)))
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('id','app_id','value_type','cardinality','is_unique','is_indexed','forward_ident','reverse_ident','on_delete','on_delete_reverse','is_required','deletion_marked_at'))=12
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name IN ('app_id','entity_id','attr_id','value','value_md5','ea','eav','av','ave','vae','created_at','t','deletion','size'))=14
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name IN ('id','app_id','isn','backup_at','storage_prefix','files_size','db_size','uncompressed_size','description','expires_at','deletion_marked_at'))=11
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='isn' AND udt_name='isn' AND is_nullable='YES')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='backup_at' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='storage_prefix' AND is_nullable='NO')
+    AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='sizes')
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='backup_jobs' AND column_name IN ('id','isn','backup_at','machine_id','max_app_id','triples_processed','apps_processed','created_at','completed_at','updated_at'))=10
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='backup_jobs' AND column_name='isn' AND udt_name='isn' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='backup_jobs' AND column_name='machine_id' AND is_nullable='NO')
+    AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='backup_jobs' AND column_name IN ('app_id','job_status','progress','done_at','error'))
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backup_jobs' AND column_name IN ('id','app_id','app_backup_id','worker_id','job_status','description','error','work_estimate','work_completed','created_at','done_at','updated_at'))=12
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backup_jobs' AND column_name='job_status' AND is_nullable='NO')
+    AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backup_jobs' AND column_name IN ('backup_id','progress','owner'))
+    AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.proname='update_updated_at_column' AND n.nspname=ANY(current_schemas(false)))
+    AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='backup_jobs' AND n.nspname=ANY(current_schemas(false)))
+    AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='app_backup_jobs' AND n.nspname=ANY(current_schemas(false)))
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_one_in_flight_per_app' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%app_id%' AND indexdef LIKE '%waiting%' AND indexdef LIKE '%processing%')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_next_waiting' AND indexdef LIKE '%created_at%' AND indexdef LIKE '%worker_id IS NULL%' AND indexdef LIKE '%waiting%')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backups_app_id_idx')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_app_id_idx')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_restore_jobs_app_id_idx')
+    AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('app_backups') AND conname='app_backups_app_id_fkey')=1
+    AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('app_backup_jobs') AND conname IN ('app_backup_jobs_app_backup_id_fkey','app_backup_jobs_app_id_fkey'))=2
+  INTO ready;
+  IF ready THEN
+    RETURN;
+  END IF;
+  PERFORM pg_advisory_xact_lock(742019385113);
+  SELECT
+    to_regclass('instant_users') IS NOT NULL
+    AND to_regclass('apps') IS NOT NULL
+    AND to_regclass('attrs') IS NOT NULL
+    AND to_regclass('idents') IS NOT NULL
+    AND to_regclass('triples') IS NOT NULL
+    AND to_regclass('app_backups') IS NOT NULL
+    AND to_regclass('backup_jobs') IS NOT NULL
+    AND to_regclass('app_backup_jobs') IS NOT NULL
+    AND to_regclass('app_restore_jobs') IS NOT NULL
+    AND to_regclass('transactions') IS NOT NULL
+    AND EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typname='isn' AND n.nspname=ANY(current_schemas(false)))
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('id','app_id','value_type','cardinality','is_unique','is_indexed','forward_ident','reverse_ident','on_delete','on_delete_reverse','is_required','deletion_marked_at'))=12
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name IN ('app_id','entity_id','attr_id','value','value_md5','ea','eav','av','ave','vae','created_at','t','deletion','size'))=14
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name IN ('id','app_id','isn','backup_at','storage_prefix','files_size','db_size','uncompressed_size','description','expires_at','deletion_marked_at'))=11
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='isn' AND udt_name='isn' AND is_nullable='YES')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='backup_at' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='storage_prefix' AND is_nullable='NO')
+    AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='sizes')
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='backup_jobs' AND column_name IN ('id','isn','backup_at','machine_id','max_app_id','triples_processed','apps_processed','created_at','completed_at','updated_at'))=10
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='backup_jobs' AND column_name='isn' AND udt_name='isn' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='backup_jobs' AND column_name='machine_id' AND is_nullable='NO')
+    AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='backup_jobs' AND column_name IN ('app_id','job_status','progress','done_at','error'))
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backup_jobs' AND column_name IN ('id','app_id','app_backup_id','worker_id','job_status','description','error','work_estimate','work_completed','created_at','done_at','updated_at'))=12
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backup_jobs' AND column_name='job_status' AND is_nullable='NO')
+    AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backup_jobs' AND column_name IN ('backup_id','progress','owner'))
+    AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.proname='update_updated_at_column' AND n.nspname=ANY(current_schemas(false)))
+    AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='backup_jobs' AND n.nspname=ANY(current_schemas(false)))
+    AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='app_backup_jobs' AND n.nspname=ANY(current_schemas(false)))
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_one_in_flight_per_app' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%app_id%' AND indexdef LIKE '%waiting%' AND indexdef LIKE '%processing%')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_next_waiting' AND indexdef LIKE '%created_at%' AND indexdef LIKE '%worker_id IS NULL%' AND indexdef LIKE '%waiting%')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backups_app_id_idx')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_app_id_idx')
+    AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_restore_jobs_app_id_idx')
+    AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('app_backups') AND conname='app_backups_app_id_fkey')=1
+    AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('app_backup_jobs') AND conname IN ('app_backup_jobs_app_backup_id_fkey','app_backup_jobs_app_id_fkey'))=2
+  INTO ready;
+  IF ready THEN
+    RETURN;
+  END IF;
+  EXECUTE $blood_bootstrap_ddl$
+
 -- pgcrypto is owned by the upstream migration chain; this subset does not require it.
 CREATE TABLE IF NOT EXISTS instant_users(id uuid PRIMARY KEY, email text NOT NULL UNIQUE, created_at timestamptz DEFAULT now());
 INSERT INTO instant_users(id,email) VALUES('a1111111-1111-1111-1111-111111111ca7','blood-system@localhost') ON CONFLICT DO NOTHING;
@@ -250,6 +336,11 @@ CREATE INDEX IF NOT EXISTS app_backup_jobs_next_waiting ON app_backup_jobs(creat
 CREATE TABLE IF NOT EXISTS app_restore_jobs(id uuid PRIMARY KEY, app_id uuid NOT NULL, creator_id uuid REFERENCES instant_users(id) ON DELETE SET NULL, org_id uuid, title text, zip_path text NOT NULL, job_status text NOT NULL DEFAULT 'waiting', progress text, error text, created_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS app_restore_jobs_app_id ON app_restore_jobs(app_id);
 CREATE TABLE IF NOT EXISTS transactions(id BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
+
+$blood_bootstrap_ddl$;
+END
+$blood_bootstrap$;
+
 "#
 
 pub fn bootstrap(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } { let _ = c.simple_query(BOOTSTRAP_SQL)? }
