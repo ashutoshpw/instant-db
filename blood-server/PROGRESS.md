@@ -14,7 +14,7 @@ Read this file first when resuming.
 
 ## PR #2 fix plan (review 20:27Z)
 
-- [ ] Test setup: make `scripts/test.sh` create a fresh `instant_blood_mig_test` and apply every `server/resources/migrations/*.up.sql` in numeric order (all 124 apply on Postgres 16; run Postgres 16 in Docker locally if needed). Rewrite `migrations_compat_tests.blood` to use that database, cover a normal write and a zeneca-backup.zip restore, and do not pre-seed a creator user in the test.
+- [x] Test setup: make `scripts/test.sh` create a fresh `instant_blood_mig_test` and apply every `server/resources/migrations/*.up.sql` in numeric order (all 124 apply on Postgres 16; run Postgres 16 in Docker locally if needed). Rewrite `migrations_compat_tests.blood` to use that database, cover a normal write and a zeneca-backup.zip restore, and do not pre-seed a creator user in the test. (fresh DB provisioning in `b743fc8c`; restore test now uses the catalog `SYSTEM_CREATOR` with no test-inserted user)
 - [ ] `storage_schema.blood:7` + `storage.blood:225-226`: `SYSTEM_CREATOR` must be the catalog user `e1111111-1111-1111-1111-111111111ca7` (not the catalog app `a1111111-...`); ensure that user exists on both fresh Blood and migrated databases, fixing `apps_creator_id_fkey` on writes. Confirm a failed storage write is returned to the client as an error.
 - [ ] `restore.blood:110` + `:461`: don't set `is_required=true` on reserved `$` attrs outside the system catalog (`92_editable_attrs.up.sql` rejects it with `required_set_on_reserved_attrs`).
 - [ ] Small: exit with a non-zero code when startup is refused.

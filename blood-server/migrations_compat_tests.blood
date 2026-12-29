@@ -36,11 +36,6 @@ fn mct_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.s
     let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 791, .Auto)?; true } catch { _ => false }
 }
 
-fn mct_cleanup_user(mut storage: Storage, user_id: str) needs { std.sys.Net, std.sys.Poll } {
-    let uid = pg.decode_uuid(user_id) catch { e => return }
-    let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1", [pg.Param.uuid(uid)], 792, .Auto)?; true } catch { _ => false }
-}
-
 fn mct_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
     Storage.open(StorageConfig { url: MCT_DATABASE_URL })?
 }
@@ -89,12 +84,8 @@ test "postgres upstream migrations schema supports commit_plan and restore_app w
 
         // Part 2: restore_app with the zeneca fixture (byte-identical to the
         // upstream dev-resources/zeneca-backup.zip fixture).
-        let restore_creator = mct_new_uuid()?
         let restore_app_id = mct_new_uuid()?
-        defer mct_cleanup_user(mut storage, restore_creator.clone())
         defer mct_cleanup_app(mut storage, restore_app_id.clone())
-        let cid = pg.decode_uuid(restore_creator.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
-        let _ = mct_exec(mut storage, "INSERT INTO instant_users(id,email) VALUES($1,$2)", [pg.Param.uuid(cid), pg.Param.text("mct-${restore_creator}@test.invalid".clone())], 796)?
 
         let config_json = std.sys.Fs.read_text("test_resources/zeneca/config.json")?
         let entity_types = ["$$users", "books", "bookshelves", "users"]
@@ -105,7 +96,7 @@ test "postgres upstream migrations schema supports commit_plan and restore_app w
             files.push(RestoreEntityFile { etype: etype.clone(), lines })
         }
         let req = RestoreRequest {
-            config: RestoreConfig { app_id: restore_app_id.clone(), title: "mct-restored".clone(), creator_id: restore_creator.clone(), org_id: .None },
+            config: RestoreConfig { app_id: restore_app_id.clone(), title: "mct-restored".clone(), creator_id: SYSTEM_CREATOR.clone(), org_id: .None },
             config_json,
             entity_files: files,
             file_ids: [],
