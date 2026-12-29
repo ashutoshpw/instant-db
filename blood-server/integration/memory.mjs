@@ -32,7 +32,7 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 const serverBin = process.env.INSTANT_BLOOD_BIN || resolve(scriptDir, '..', 'instant-blood');
 const dbUrl =
   process.env.INSTANT_BLOOD_DB_URL ||
-  'postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable';
+  'postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p2_test?sslmode=disable';
 
 const warmupRounds = Number(process.env.INSTANT_BLOOD_MEMORY_WARMUP || 8);
 const measuredRounds = Number(process.env.INSTANT_BLOOD_MEMORY_ROUNDS || 32);

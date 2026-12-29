@@ -1,6 +1,6 @@
 namespace instant_blood
 
-const CLN_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+const CLN_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p2_test?sslmode=disable"
 
 @tag("postgres")
 test "postgres local read clone opens read-only pool and rejects writes" {

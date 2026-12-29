@@ -19,7 +19,7 @@ if (typeof globalThis.addEventListener !== 'function') {
   globalThis.removeEventListener = () => {};
 }
 
-const port = process.env.INSTANT_BLOOD_PORT || '8888';
+const port = process.env.INSTANT_BLOOD_PORT || '8902';
 const appId = process.env.INSTANT_BLOOD_APP_ID || '11111111-1111-4111-8111-111111111111';
 const apiURI = `http://127.0.0.1:${port}`;
 const websocketURI = `ws://127.0.0.1:${port}/runtime/session`;
