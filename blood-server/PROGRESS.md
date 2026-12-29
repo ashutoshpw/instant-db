@@ -120,10 +120,19 @@ before other milestones start.
 
 ## Current notes / handoffs
 
-- M1 implementation is in progress on `aistack/coding-pro` after the earlier
-  `aistack/codex-mini` subagent was cancelled mid-fix. Existing commits `f09c5dbc`,
-  `306f6cf5`, `12cebb64` plus uncommitted `server.blood`/`storage.blood` edits are
-  useful WIP to inspect and continue (not yet reviewed/complete).
+- M1 is split into small sequential `aistack/coding-pro` subagent tasks so each
+  has a narrow context and commits one verified piece:
+  1. make current WIP compile
+  2. save one transaction to Postgres
+  3. load an app's data from Postgres
+  4. wire save/load into the server
+  5. add restart-persistence test
+  6. backups (export/jobs)
+  7. restore
+  8. remaining review findings (clone, schema/differential/memory/tests/docs)
+- Earlier `aistack/codex-mini` and `aistack/coding-pro` M1 subagents were cancelled
+  mid-fix. Existing commits `f09c5dbc`, `306f6cf5`, `12cebb64`, plus uncommitted
+  `server.blood`/`storage.blood` edits are useful WIP to continue (not complete).
 - M1 implementation started from research specs; package dependency `pg` was added in
   `blood-server/package.blood` and `package.lock`.
 - Added `storage.blood`, `storage_schema.blood`, `storage_tx` remains a coordinator integration seam,
