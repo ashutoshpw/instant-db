@@ -7,10 +7,22 @@ The unmodified `@instantdb/core` client can connect, write, query, and receive l
 ## What works
 
 - `/runtime/session` WebSocket protocol: `init` / `init-ok`, `add-query` / `add-query-ok`, `remove-query`, `transact` / `transact-ok`, `refresh-ok`
+- Ephemeral rooms and presence: `join-room` / `join-room-ok`, `leave-room` / `leave-room-ok`, `set-presence` / `set-presence-ok`, `refresh-presence`, `patch-presence`, `client-broadcast` / `client-broadcast-ok`, and `server-broadcast`
 - Instant data model: triples, attributes, cardinality one/many, uniqueness
 - InstaQL: namespace queries, `where` equality, `$in` / `in`, `$not` / `$ne`, `$isNull`, comparisons, `$like` / `$ilike`, `and` / `or`, `order` (multi-key, `asc` / `desc`), `limit` / `first` / `last`, `offset`, `fields` projection, nested links
 - Writes: `add-attr`, `add-triple`, `retract-triple`, `delete-entity`, `deep-merge-triple`, lookup refs
 - Live updates pushed to every subscribed session of the same app
+
+## Ephemeral rooms and presence
+
+Room membership, presence data, and broadcasts live only in memory for the lifetime of the server process and are never written to Postgres. Rooms are keyed by app, room id, and server session id, so identical room ids in different apps are isolated.
+
+- `join-room` and `leave-room` maintain membership; rejoining keeps the member's existing presence data, leaving notifies remaining members, and empty rooms are removed. Joining returns a full `refresh-presence` snapshot to the joiner and peers.
+- `set-presence` requires membership, updates only the caller's data, replies `set-presence-ok`, and sends `refresh-presence` to the room only when the data changed.
+- `refresh-presence` requires membership. A non-empty `edits` array is echoed as `patch-presence`; an empty `edits` array is a no-op; otherwise the caller receives the full room snapshot.
+- `client-broadcast` requires membership and delivers `server-broadcast` only to other sessions in the same app and room, never back to the sender.
+- Invalid room/topic ids (empty or over 256 bytes), oversized presence/broadcast data (over 16 KiB JSON), unknown rooms, and non-members receive an `error` reply echoing `client-event-id`. Room limits: 4096 rooms, 512 members per room, 64 rooms per session.
+- Closing or disconnecting a session removes all its memberships and presence and sends updated `refresh-presence` snapshots to remaining peers. Restarting the server retains no room state.
 
 ## Storage
 
@@ -89,6 +101,8 @@ The integration test uses the published `@instantdb/core@1.0.67` package with no
 
 That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update, and that offset/limit pagination returns the expected rows and `pageInfo` through the unmodified client. It also runs `restart.mjs`, which writes through the client, restarts the server against the same Postgres database, and verifies the data persisted.
 
+The test suite uses `INSTANT_BLOOD_DB_URL` (default `postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable`), `INSTANT_BLOOD_MIG_DB_URL` (default `postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_mig_test?sslmode=disable`), and `INSTANT_BLOOD_PORT` (default `8899`). Override those environment variables to target a different database or port; the Blood test files honor `INSTANT_BLOOD_DB_URL` and `INSTANT_BLOOD_MIG_DB_URL`, the integration scripts honor `INSTANT_BLOOD_DB_URL` and `INSTANT_BLOOD_PORT`, and `scripts/test.sh` drops and recreates the migration database derived from `INSTANT_BLOOD_MIG_DB_URL` and replays all `server/resources/migrations/*.up.sql` files in numeric order.
+
 The sustained-load harness runs against a Postgres-backed server:
 
 ```sh
@@ -113,7 +127,7 @@ The Postgres-backed sustained-load harness (8 warmup + 32 measured rounds, 12 go
 - WAL, logical replication, object-store backup workers, and RDS clone orchestration
 - Restoring the legacy non-UUID `server/resources/sample_triples/zeneca.json` export directly (it contains schema-meta rows and non-UUID ids; restore expects UUID entity/attr ids)
 - Dashboard and admin HTTP API
-- Presence, rooms, topics, streams, sync tables
+- Streams and sync tables (client-broadcast topics are supported within ephemeral rooms)
 - Schema migrations and indexing jobs
 - Cursors (`after` / `before`), aggregates
 - Cascade `on-delete` beyond removing inbound ref triples

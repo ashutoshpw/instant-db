@@ -9,9 +9,16 @@ pub struct Session {
     pub queries: Vec<std.json.Value>,
 }
 
+pub struct PeerMessage {
+    pub app_id: str,
+    pub session_id: str,
+    pub text: str,
+}
+
 pub struct HandleResult {
     pub replies: Vec<str>,
     pub refresh_app: Option<str>,
+    pub peer_messages: Vec<PeerMessage>,
 }
 
 pub fn Session.new(id: str) -> Session {
@@ -24,6 +31,7 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
             return HandleResult {
                 replies: [error_json("", "init", "invalid JSON")],
                 refresh_app: Option.None<str>,
+                peer_messages: [],
             }
         }
     }
@@ -36,6 +44,7 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
         return HandleResult {
             replies: [error_json(event_id, op, "`init` has not run for this session.")],
             refresh_app: Option.None<str>,
+            peer_messages: [],
         }
     }
     if op == "add-query" {
@@ -47,9 +56,13 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
     if op == "transact" {
         return handle_transact(mut store, session, parsed, event_id, now_ms)
     }
+    if is_room_op(op) {
+        return handle_room_op(mut store, session, op, parsed, event_id)
+    }
     HandleResult {
         replies: [error_json(event_id, op, "unsupported op")],
         refresh_app: Option.None<str>,
+        peer_messages: [],
     }
 }
 
@@ -61,6 +74,7 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
             return HandleResult {
                 replies: [error_json("", "init", "invalid JSON")],
                 refresh_app: Option.None<str>,
+                peer_messages: [],
             }
         }
     }
@@ -76,6 +90,7 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
                     e => return HandleResult {
                         replies: [error_json(event_id, "init", storage_error_message(e))],
                         refresh_app: Option.None<str>,
+                        peer_messages: [],
                     }
                 }
             }
@@ -86,6 +101,7 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
         return HandleResult {
             replies: [error_json(event_id, op, "`init` has not run for this session.")],
             refresh_app: Option.None<str>,
+            peer_messages: [],
         }
     }
     if op == "add-query" {
@@ -95,6 +111,7 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
             e => return HandleResult {
                 replies: [error_json(event_id, "add-query", storage_error_message(e))],
                 refresh_app: Option.None<str>,
+                peer_messages: [],
             }
         }
         return handle_add_query(store, mut session, parsed, event_id)
@@ -109,13 +126,18 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
             e => return HandleResult {
                 replies: [error_json(event_id, "transact", storage_error_message(e))],
                 refresh_app: Option.None<str>,
+                peer_messages: [],
             }
         }
         return handle_transact_with_storage(mut store, session, parsed, event_id, now_ms, mut storage)
     }
+    if is_room_op(op) {
+        return handle_room_op(mut store, session, op, parsed, event_id)
+    }
     HandleResult {
         replies: [error_json(event_id, op, "unsupported op")],
         refresh_app: Option.None<str>,
+        peer_messages: [],
     }
 }
 
@@ -167,6 +189,7 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
         e => return HandleResult {
             replies: [error_json(event_id, "transact", model_error_message(e))],
             refresh_app: Option.None<str>,
+            peer_messages: [],
         }
     }
     let tx_id: i64 = 0
@@ -184,6 +207,7 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
                 .Err(e) => return HandleResult {
                     replies: [error_json(event_id, "transact", storage_error_message(e))],
                     refresh_app: Option.None<str>,
+                    peer_messages: [],
                 },
             }
             next.tx_id = committed.tx_id
@@ -200,6 +224,7 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
     HandleResult {
         replies: [out.to_str() ?? "{}"],
         refresh_app: .Some(session.app_id.clone()),
+        peer_messages: [],
     }
 }
 
@@ -208,6 +233,7 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
         return HandleResult {
             replies: [error_json(event_id, "init", "`init` has already run for this session.")],
             refresh_app: Option.None<str>,
+            peer_messages: [],
         }
     }
     let app_id = json_str_field(msg, "app-id") ?? ""
@@ -215,6 +241,7 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
         return HandleResult {
             replies: [error_json(event_id, "init", "app-id is required")],
             refresh_app: Option.None<str>,
+            peer_messages: [],
         }
     }
     store.ensure_app(app_id.clone())
@@ -237,6 +264,7 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
     HandleResult {
         replies: [out.to_str() ?? "{}"],
         refresh_app: Option.None<str>,
+        peer_messages: [],
     }
 }
 
@@ -246,6 +274,7 @@ priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value
         return HandleResult {
             replies: [error_json(event_id, "add-query", "Query can not be null.")],
             refresh_app: Option.None<str>,
+            peer_messages: [],
         }
     }
     if query_subscribed(session, q.clone()) {
@@ -255,7 +284,7 @@ priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value
         out.push_str(",\"client-event-id\":")
         json_escape_into(mut out, event_id)
         out.push_byte(0x7d)
-        return HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str> }
+        return HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str>, peer_messages: [] }
     }
     let db = match store.apps.lookup(session.app_id.clone()) {
         .Some(app) => app
@@ -266,6 +295,7 @@ priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value
             return HandleResult {
                 replies: [error_json(event_id, "add-query", message)],
                 refresh_app: Option.None<str>,
+                peer_messages: [],
             }
         }
     }
@@ -281,7 +311,7 @@ priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value
     out.push_str(",\"client-event-id\":")
     json_escape_into(mut out, event_id)
     out.push_byte(0x7d)
-    HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str> }
+    HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str>, peer_messages: [] }
 }
 
 priv fn handle_remove_query(mut session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
@@ -299,7 +329,7 @@ priv fn handle_remove_query(mut session: Session, msg: std.json.Value, event_id:
     out.push_str(",\"client-event-id\":")
     json_escape_into(mut out, event_id)
     out.push_byte(0x7d)
-    HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str> }
+    HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str>, peer_messages: [] }
 }
 
 priv fn handle_transact(mut store: Store, session: Session, msg: std.json.Value, event_id: str, now_ms: i64) -> HandleResult {
@@ -317,6 +347,7 @@ priv fn handle_transact(mut store: Store, session: Session, msg: std.json.Value,
                     return HandleResult {
                         replies: [error_json(event_id, "transact", model_error_message(e))],
                         refresh_app: Option.None<str>,
+                        peer_messages: [],
                     }
                 }
             }
@@ -332,6 +363,7 @@ priv fn handle_transact(mut store: Store, session: Session, msg: std.json.Value,
     HandleResult {
         replies: [out.to_str() ?? "{}"],
         refresh_app: .Some(session.app_id.clone()),
+        peer_messages: [],
     }
 }
 
@@ -370,6 +402,205 @@ priv fn query_subscribed(session: Session, q: std.json.Value) -> bool {
         if existing.encode() == q.encode() { return true }
     }
     false
+}
+
+priv fn is_room_op(op: str) -> bool {
+    op == "join-room" || op == "leave-room" || op == "set-presence" || op == "refresh-presence" || op == "client-broadcast"
+}
+
+priv fn room_error_result(event_id: str, op: str, e: RoomError) -> HandleResult {
+    HandleResult {
+        replies: [error_json(event_id, op, room_error_message(e))],
+        refresh_app: Option.None<str>,
+        peer_messages: [],
+    }
+}
+
+priv fn handle_room_op(mut store: Store, session: Session, op: str, msg: std.json.Value, event_id: str) -> HandleResult {
+    if op == "join-room" {
+        return handle_join_room(mut store, session, msg, event_id)
+    }
+    if op == "leave-room" {
+        return handle_leave_room(mut store, session, msg, event_id)
+    }
+    if op == "set-presence" {
+        return handle_set_presence(mut store, session, msg, event_id)
+    }
+    if op == "refresh-presence" {
+        return handle_refresh_presence(mut store, session, msg, event_id)
+    }
+    handle_client_broadcast(mut store, session, msg, event_id)
+}
+
+priv fn fan_out_refresh(mut replies: Vec<str>, mut peers: Vec<PeerMessage>, app_id: str, sender_id: str, members: Vec<str>, refresh: str) {
+    let i: u64 = 0
+    while i < members.len() {
+        let member_id = members[i].clone()
+        if member_id == sender_id {
+            replies.push(refresh.clone())
+        } else {
+            peers.push(PeerMessage {
+                app_id: app_id.clone(),
+                session_id: member_id.clone(),
+                text: refresh.clone(),
+            })
+        }
+        i += 1
+    }
+}
+
+priv fn add_room_peers(mut peers: Vec<PeerMessage>, app_id: str, members: Vec<str>, refresh: str) {
+    let i: u64 = 0
+    while i < members.len() {
+        peers.push(PeerMessage {
+            app_id: app_id.clone(),
+            session_id: members[i].clone(),
+            text: refresh.clone(),
+        })
+        i += 1
+    }
+}
+
+priv fn handle_join_room(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let room_id = match json_str_field(msg, "room-id") {
+        .Some(v) => v
+        .None => return room_error_result(event_id, "join-room", RoomError.InvalidRoomId)
+    }
+    let data = json_get(msg, "data")
+    let members = store.rooms.join(session.app_id.clone(), session.id.clone(), room_id.clone(), data) catch {
+        e => return room_error_result(event_id, "join-room", e)
+    }
+    let replies: Vec<str> = []
+    replies.push(room_ok_json("join-room-ok", event_id, room_id.clone()))
+    let peers: Vec<PeerMessage> = []
+    match store.rooms.room_refresh_json(session.app_id.clone(), room_id.clone()) {
+        .Some(refresh) => fan_out_refresh(mut replies, mut peers, session.app_id.clone(), session.id.clone(), members, refresh)
+        .None => {}
+    }
+    HandleResult {
+        replies,
+        refresh_app: Option.None<str>,
+        peer_messages: peers,
+    }
+}
+
+priv fn handle_leave_room(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let room_id = match json_str_field(msg, "room-id") {
+        .Some(v) => v
+        .None => return room_error_result(event_id, "leave-room", RoomError.InvalidRoomId)
+    }
+    let remaining = store.rooms.leave(session.app_id.clone(), session.id.clone(), room_id.clone()) catch {
+        e => return room_error_result(event_id, "leave-room", e)
+    }
+    let peers: Vec<PeerMessage> = []
+    if remaining.len() > 0 {
+        match store.rooms.room_refresh_json(session.app_id.clone(), room_id.clone()) {
+            .Some(refresh) => add_room_peers(mut peers, session.app_id.clone(), remaining, refresh)
+            .None => {}
+        }
+    }
+    HandleResult {
+        replies: [room_ok_json("leave-room-ok", event_id, room_id)],
+        refresh_app: Option.None<str>,
+        peer_messages: peers,
+    }
+}
+
+priv fn handle_set_presence(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let room_id = match json_str_field(msg, "room-id") {
+        .Some(v) => v
+        .None => return room_error_result(event_id, "set-presence", RoomError.InvalidRoomId)
+    }
+    let data = json_get(msg, "data") ?? std.json.Value.Null
+    let update = store.rooms.set_presence(session.app_id.clone(), session.id.clone(), room_id.clone(), data) catch {
+        e => return room_error_result(event_id, "set-presence", e)
+    }
+    let replies: Vec<str> = []
+    replies.push(room_ok_json("set-presence-ok", event_id, room_id.clone()))
+    let peers: Vec<PeerMessage> = []
+    if update.changed {
+        match store.rooms.room_refresh_json(session.app_id.clone(), room_id.clone()) {
+            .Some(refresh) => fan_out_refresh(mut replies, mut peers, session.app_id.clone(), session.id.clone(), update.members, refresh)
+            .None => {}
+        }
+    }
+    HandleResult {
+        replies,
+        refresh_app: Option.None<str>,
+        peer_messages: peers,
+    }
+}
+
+priv fn handle_refresh_presence(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let room_id = match json_str_field(msg, "room-id") {
+        .Some(v) => v
+        .None => return room_error_result(event_id, "refresh-presence", RoomError.InvalidRoomId)
+    }
+    store.rooms.check_member(session.app_id.clone(), session.id.clone(), room_id.clone()) catch {
+        e => return room_error_result(event_id, "refresh-presence", e)
+    }
+    match json_get(msg, "edits") {
+        .Some(edits) => {
+            if edits.is_array() {
+                if edits.len() == 0 {
+                    return HandleResult {
+                        replies: [],
+                        refresh_app: Option.None<str>,
+                        peer_messages: [],
+                    }
+                }
+                return HandleResult {
+                    replies: [patch_presence_json(room_id, edits)],
+                    refresh_app: Option.None<str>,
+                    peer_messages: [],
+                }
+            }
+        }
+        .None => {}
+    }
+    let refresh = store.rooms.refresh_json(session.app_id.clone(), session.id.clone(), room_id) catch {
+        e => return room_error_result(event_id, "refresh-presence", e)
+    }
+    HandleResult {
+        replies: [refresh],
+        refresh_app: Option.None<str>,
+        peer_messages: [],
+    }
+}
+
+priv fn handle_client_broadcast(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let room_id = match json_str_field(msg, "room-id") {
+        .Some(v) => v
+        .None => return room_error_result(event_id, "client-broadcast", RoomError.InvalidRoomId)
+    }
+    store.rooms.check_member(session.app_id.clone(), session.id.clone(), room_id.clone()) catch {
+        e => return room_error_result(event_id, "client-broadcast", e)
+    }
+    let topic = match json_str_field(msg, "topic") {
+        .Some(v) => v
+        .None => return room_error_result(event_id, "client-broadcast", RoomError.InvalidTopic)
+    }
+    let data = json_get(msg, "data") ?? std.json.Value.Null
+    let member_ids = store.rooms.broadcast(session.app_id.clone(), session.id.clone(), room_id.clone(), topic.clone(), data.clone()) catch {
+        e => return room_error_result(event_id, "client-broadcast", e)
+    }
+    let broadcast = server_broadcast_json(room_id.clone(), topic.clone(), session.id.clone(), data.clone())
+    let ok = client_broadcast_ok_json(event_id, room_id, topic, session.id.clone(), data)
+    let peers: Vec<PeerMessage> = []
+    let i: u64 = 0
+    while i < member_ids.len() {
+        peers.push(PeerMessage {
+            app_id: session.app_id.clone(),
+            session_id: member_ids[i].clone(),
+            text: broadcast.clone(),
+        })
+        i += 1
+    }
+    HandleResult {
+        replies: [ok],
+        refresh_app: Option.None<str>,
+        peer_messages: peers,
+    }
 }
 
 pub fn error_json(event_id: str, op: str, message: str) -> str {

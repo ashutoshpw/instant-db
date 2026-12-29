@@ -45,6 +45,7 @@ pub struct AppDb {
 
 pub struct Store {
     pub apps: Map<str, AppDb>,
+    pub rooms: RoomRegistry,
 }
 
 pub enum ModelError {
@@ -58,7 +59,7 @@ pub enum ModelError {
 }
 
 pub fn Store.new() -> Store {
-    Store { apps: Map.new() }
+    Store { apps: Map.new(), rooms: RoomRegistry.new() }
 }
 
 pub fn AppDb.new(id: str) -> AppDb {

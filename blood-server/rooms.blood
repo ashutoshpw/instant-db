@@ -1,0 +1,406 @@
+namespace instant_blood
+
+// Ephemeral rooms, presence, and client broadcasts. Nothing in this module is
+// persisted; disconnecting a session removes all of its memberships.
+
+pub const ROOM_ID_MAX_BYTES: u64 = 256
+pub const ROOM_TOPIC_MAX_BYTES: u64 = 256
+pub const ROOM_PAYLOAD_MAX_BYTES: u64 = 16384
+pub const ROOM_MAX_ROOMS: u64 = 4096
+pub const ROOM_MAX_MEMBERS: u64 = 512
+pub const ROOM_MAX_ROOMS_PER_SESSION: u64 = 64
+
+pub enum RoomError {
+    InvalidRoomId,
+    InvalidTopic,
+    PayloadTooLarge,
+    TooManyRooms,
+    RoomFull,
+    TooManyRoomsPerSession,
+    NotInRoom,
+}
+
+pub fn room_error_message(e: RoomError) -> str {
+    match e {
+        RoomError.InvalidRoomId => "room-id must be a non-empty string up to 256 bytes",
+        RoomError.InvalidTopic => "topic must be a non-empty string up to 256 bytes",
+        RoomError.PayloadTooLarge => "presence or broadcast data is too large",
+        RoomError.TooManyRooms => "too many rooms",
+        RoomError.RoomFull => "room is full",
+        RoomError.TooManyRoomsPerSession => "too many rooms for this session",
+        RoomError.NotInRoom => "You have not entered this room yet.",
+    }
+}
+
+pub struct Presence {
+    pub session_id: str,
+    pub data: std.json.Value,
+    pub instance_id: str,
+}
+
+pub struct Room {
+    pub app_id: str,
+    pub room_id: str,
+    pub members: Map<str, Presence>,
+}
+
+pub struct RoomRegistry {
+    pub rooms: Map<str, Room>,
+    pub memberships: Map<str, Vec<str>>,
+}
+
+pub struct PresenceUpdate {
+    pub changed: bool,
+    pub members: Vec<str>,
+}
+
+pub struct RoomChange {
+    pub app_id: str,
+    pub room_id: str,
+    pub members: Vec<str>,
+}
+
+pub fn RoomRegistry.new() -> RoomRegistry {
+    RoomRegistry { rooms: Map.new(), memberships: Map.new() }
+}
+
+priv fn scoped_key(app_id: str, id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(app_id.len())
+    out.push_byte(0x3a)
+    out.push_str(app_id)
+    out.push_byte(0x3a)
+    out.push_u64(id.len())
+    out.push_byte(0x3a)
+    out.push_str(id)
+    out.to_str() ?? ""
+}
+
+priv fn validate_room_id(room_id: str) fails { RoomError } {
+    let n = room_id.len()
+    if n == 0 || n > ROOM_ID_MAX_BYTES {
+        fail .InvalidRoomId
+    }
+}
+
+priv fn validate_topic(topic: str) fails { RoomError } {
+    let n = topic.len()
+    if n == 0 || n > ROOM_TOPIC_MAX_BYTES {
+        fail .InvalidTopic
+    }
+}
+
+priv fn validate_payload(data: std.json.Value) fails { RoomError } {
+    if data.encode().len() > ROOM_PAYLOAD_MAX_BYTES {
+        fail .PayloadTooLarge
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.Value.parse("{}") ?? std.json.Value.Null
+}
+
+priv fn session_room_count(r: RoomRegistry, sess_key: str) -> u64 {
+    match r.memberships.lookup(sess_key) {
+        .Some(rooms) => rooms.len()
+        .None => 0
+    }
+}
+
+pub fn RoomRegistry.in_room(r: RoomRegistry, app_id: str, session_id: str, room_id: str) -> bool {
+    let room_key = scoped_key(app_id, room_id)
+    let room = match r.rooms.lookup(room_key) {
+        .Some(found) => found
+        .None => return false
+    }
+    room.members.contains(session_id)
+}
+
+pub fn RoomRegistry.check_member(r: RoomRegistry, app_id: str, session_id: str, room_id: str) fails { RoomError } {
+    validate_room_id(room_id)?
+    if !r.in_room(app_id, session_id, room_id) {
+        fail .NotInRoom
+    }
+}
+
+pub fn RoomRegistry.join(mut r: RoomRegistry, app_id: str, session_id: str, room_id: str, data: Option<std.json.Value>) -> Vec<str> fails { RoomError } {
+    validate_room_id(room_id)?
+    let normalized = match data {
+        .Some(v) => if v.is_null() { empty_object() } else { v.clone() }
+        .None => empty_object()
+    }
+    validate_payload(normalized.clone())?
+
+    let room_key = scoped_key(app_id, room_id)
+    let sess_key = scoped_key(app_id, session_id)
+
+    let existing_room = r.rooms.lookup(room_key.clone())
+    let room = match existing_room {
+        .Some(found) => found
+        .None => {
+            if r.rooms.len() >= ROOM_MAX_ROOMS {
+                fail .TooManyRooms
+            }
+            Room.new(app_id, room_id)
+        }
+    }
+
+    if room.members.contains(session_id) {
+        // Rejoining keeps the member's existing presence data.
+        r.rooms.insert(room_key, room)
+        let members = r.members_of_room(app_id, room_id)
+        return members
+    }
+
+    if room.members.len() >= ROOM_MAX_MEMBERS {
+        fail .RoomFull
+    }
+
+    let session_rooms = match r.memberships.lookup(sess_key.clone()) {
+        .Some(found) => found
+        .None => []
+    }
+    if !session_rooms.contains(room_id) {
+        if session_rooms.len() >= ROOM_MAX_ROOMS_PER_SESSION {
+            fail .TooManyRoomsPerSession
+        }
+        session_rooms.push(room_id.clone())
+    }
+
+    room.members.insert(session_id.clone(), Presence {
+        session_id: session_id.clone(),
+        data: normalized,
+        instance_id: "dev",
+    })
+    r.rooms.insert(room_key, room)
+    r.memberships.insert(sess_key, session_rooms)
+    r.members_of_room(app_id, room_id)
+}
+
+pub fn RoomRegistry.leave(mut r: RoomRegistry, app_id: str, session_id: str, room_id: str) -> Vec<str> fails { RoomError } {
+    validate_room_id(room_id)?
+    let sess_key = scoped_key(app_id, session_id)
+    let session_rooms = match r.memberships.lookup(sess_key.clone()) {
+        .Some(found) => found
+        .None => return []
+    }
+    if !session_rooms.contains(room_id) {
+        return []
+    }
+    let kept: Vec<str> = []
+    for rid in session_rooms {
+        if rid != room_id {
+            kept.push(rid.clone())
+        }
+    }
+    if kept.len() == 0 {
+        r.memberships.remove(sess_key)
+    } else {
+        r.memberships.insert(sess_key, kept)
+    }
+
+    let room_key = scoped_key(app_id, room_id)
+    let room = match r.rooms.lookup(room_key.clone()) {
+        .Some(found) => found
+        .None => return []
+    }
+    room.members.remove(session_id)
+    if room.members.len() == 0 {
+        r.rooms.remove(room_key)
+        return []
+    }
+    let members = room.members.keys()
+    r.rooms.insert(room_key, room)
+    members
+}
+
+pub fn RoomRegistry.set_presence(mut r: RoomRegistry, app_id: str, session_id: str, room_id: str, data: std.json.Value) -> PresenceUpdate fails { RoomError } {
+    validate_room_id(room_id)?
+    let room_key = scoped_key(app_id, room_id)
+    let room = match r.rooms.lookup(room_key.clone()) {
+        .Some(found) => found
+        .None => fail .NotInRoom
+    }
+    if !room.members.contains(session_id) {
+        fail .NotInRoom
+    }
+    validate_payload(data.clone())?
+    let old_data = match room.members.lookup(session_id.clone()) {
+        .Some(member) => member.data
+        .None => fail .NotInRoom
+    }
+    let changed = old_data.encode() != data.encode()
+    if changed {
+        let old_member = match room.members.lookup(session_id.clone()) {
+            .Some(found) => found
+            .None => fail .NotInRoom
+        }
+        room.members.insert(session_id.clone(), Presence {
+            session_id: old_member.session_id,
+            data: data.clone(),
+            instance_id: old_member.instance_id,
+        })
+        r.rooms.insert(room_key, room)
+    }
+    PresenceUpdate { changed, members: r.members_of_room(app_id, room_id) }
+}
+
+pub fn RoomRegistry.broadcast(r: RoomRegistry, app_id: str, session_id: str, room_id: str, topic: str, data: std.json.Value) -> Vec<str> fails { RoomError } {
+    validate_room_id(room_id)?
+    if !r.in_room(app_id, session_id, room_id) {
+        fail .NotInRoom
+    }
+    validate_topic(topic)?
+    validate_payload(data)?
+    let peers: Vec<str> = []
+    for member_id in r.members_of_room(app_id, room_id) {
+        if member_id != session_id {
+            peers.push(member_id.clone())
+        }
+    }
+    peers
+}
+
+pub fn RoomRegistry.disconnect(mut r: RoomRegistry, app_id: str, session_id: str) -> Vec<RoomChange> {
+    let sess_key = scoped_key(app_id, session_id)
+    let session_rooms = match r.memberships.lookup(sess_key.clone()) {
+        .Some(found) => found
+        .None => return []
+    }
+    r.memberships.remove(sess_key)
+    let changes: Vec<RoomChange> = []
+    for room_id in session_rooms {
+        let room_key = scoped_key(app_id, room_id)
+        let room = match r.rooms.lookup(room_key.clone()) {
+            .Some(found) => found
+            .None => continue
+        }
+        room.members.remove(session_id)
+        if room.members.len() == 0 {
+            r.rooms.remove(room_key)
+            continue
+        }
+        let members = room.members.keys()
+        r.rooms.insert(room_key, room)
+        changes.push(RoomChange { app_id: app_id.clone(), room_id: room_id.clone(), members })
+    }
+    changes
+}
+
+pub fn RoomRegistry.members_of_room(r: RoomRegistry, app_id: str, room_id: str) -> Vec<str> {
+    let room_key = scoped_key(app_id, room_id)
+    match r.rooms.lookup(room_key) {
+        .Some(room) => room.members.keys()
+        .None => []
+    }
+}
+
+pub fn RoomRegistry.refresh_json(r: RoomRegistry, app_id: str, session_id: str, room_id: str) -> str fails { RoomError } {
+    r.check_member(app_id, session_id, room_id)?
+    let room_key = scoped_key(app_id, room_id)
+    let room = match r.rooms.lookup(room_key) {
+        .Some(found) => found
+        .None => fail .NotInRoom
+    }
+    refresh_presence_json(room_id, room.members)
+}
+
+pub fn RoomRegistry.room_refresh_json(r: RoomRegistry, app_id: str, room_id: str) -> Option<str> {
+    let room_key = scoped_key(app_id, room_id)
+    match r.rooms.lookup(room_key) {
+        .Some(room) => .Some(refresh_presence_json(room_id, room.members))
+        .None => .None
+    }
+}
+
+pub fn Room.new(app_id: str, room_id: str) -> Room {
+    Room { app_id: app_id.clone(), room_id: room_id.clone(), members: Map.new() }
+}
+
+pub fn refresh_presence_json(room_id: str, members: Map<str, Presence>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"refresh-presence\",\"room-id\":")
+    json_escape_into(mut out, room_id)
+    out.push_str(",\"data\":{")
+    let keys = members.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        let sid = keys[i].clone()
+        json_escape_into(mut out, sid.clone())
+        out.push_byte(0x3a)
+        match members.lookup(sid) {
+            .Some(p) => write_presence(mut out, p),
+            .None => out.push_str("{}"),
+        }
+        i += 1
+    }
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+priv fn write_presence(mut out: std.bytes.Bytes, p: Presence) {
+    out.push_str("{\"peer-id\":")
+    json_escape_into(mut out, p.session_id)
+    out.push_str(",\"instance-id\":")
+    json_escape_into(mut out, p.instance_id)
+    out.push_str(",\"user\":null,\"data\":")
+    out.push_str(p.data.encode())
+    out.push_byte(0x7d)
+}
+
+pub fn room_ok_json(op: str, event_id: str, room_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":")
+    json_escape_into(mut out, op)
+    out.push_str(",\"room-id\":")
+    json_escape_into(mut out, room_id)
+    out.push_str(",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+pub fn patch_presence_json(room_id: str, edits: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"patch-presence\",\"room-id\":")
+    json_escape_into(mut out, room_id)
+    out.push_str(",\"edits\":")
+    out.push_str(edits.encode())
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+priv fn write_broadcast_data(mut out: std.bytes.Bytes, sender_id: str, data: std.json.Value) {
+    out.push_str("{\"peer-id\":")
+    json_escape_into(mut out, sender_id)
+    out.push_str(",\"user\":null,\"data\":")
+    out.push_str(data.encode())
+    out.push_byte(0x7d)
+}
+
+pub fn server_broadcast_json(room_id: str, topic: str, sender_id: str, data: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"server-broadcast\",\"room-id\":")
+    json_escape_into(mut out, room_id)
+    out.push_str(",\"topic\":")
+    json_escape_into(mut out, topic)
+    out.push_str(",\"data\":")
+    write_broadcast_data(mut out, sender_id, data)
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+pub fn client_broadcast_ok_json(event_id: str, room_id: str, topic: str, sender_id: str, data: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"client-broadcast-ok\",\"room-id\":")
+    json_escape_into(mut out, room_id)
+    out.push_str(",\"topic\":")
+    json_escape_into(mut out, topic)
+    out.push_str(",\"data\":")
+    write_broadcast_data(mut out, sender_id, data)
+    out.push_str(",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
