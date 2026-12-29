@@ -458,12 +458,49 @@ pub fn triples_json(triples: Vec<Triple>) -> str {
     out.to_str() ?? "[]"
 }
 
-pub fn query_result_json(triples: Vec<Triple>) -> str {
-    let inner = triples_json(triples)
+pub fn page_info_json(page_info: Vec<QueryPageInfo>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7b)
+    let i: u64 = 0
+    while i < page_info.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        let item = page_info[i].clone()
+        json_escape_into(mut out, item.key)
+        out.push_byte(0x3a)
+        out.push_str("{\"start-cursor\":")
+        out.push_str(item.start_cursor)
+        out.push_str(",\"end-cursor\":")
+        out.push_str(item.end_cursor)
+        out.push_str(",\"has-next-page?\":")
+        if item.has_next_page {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        out.push_str(",\"has-previous-page?\":")
+        if item.has_previous_page {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        out.push_byte(0x7d)
+        i += 1
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+pub fn query_result_json(output: QueryOutput) -> str {
+    let inner = triples_json(output.triples)
     let out = std.bytes.Bytes.new()
     out.push_str("[{\"data\":{\"datalog-result\":{\"join-rows\":[")
     out.push_str(inner)
-    out.push_str("]}},\"child-nodes\":[]}]")
+    out.push_str("]}")
+    if output.page_info.len() > 0 {
+        out.push_str(",\"page-info\":")
+        out.push_str(page_info_json(output.page_info))
+    }
+    out.push_str("},\"child-nodes\":[]}]")
     out.to_str() ?? "[]"
 }
 

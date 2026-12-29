@@ -26,6 +26,7 @@ priv struct QueryOptions {
     last: bool,
     offset: Option<u64>,
     fields: Option<Vec<str>>,
+    has_page_options: bool,
 }
 
 priv struct SortVal {
@@ -39,24 +40,43 @@ priv struct SortRow {
     tie_dir: OrderDir,
 }
 
-pub fn eval_query(db: AppDb, q: std.json.Value) -> Vec<Triple> fails { QueryError } {
+pub struct QueryPageInfo {
+    pub key: str,
+    pub start_cursor: str,
+    pub end_cursor: str,
+    pub has_next_page: bool,
+    pub has_previous_page: bool,
+}
+
+pub struct QueryOutput {
+    pub triples: Vec<Triple>,
+    pub page_info: Vec<QueryPageInfo>,
+}
+
+pub fn eval_query_with_page_info(db: AppDb, q: std.json.Value) -> QueryOutput fails { QueryError } {
     if !q.is_object() {
         fail .BadQuery { message: "query must be an object" }
     }
     let triples: Vec<Triple> = []
+    let page_info: Vec<QueryPageInfo> = []
     match q {
         .Object { keys, values } => {
             let i: u64 = 0
             while i < keys.len() {
                 let etype = keys[i].clone()
                 let form = values[i].clone()
-                collect_form(db, etype, form, Option.None<Vec<str>>, 0, mut triples)?
+                collect_form(db, etype.clone(), form, Option.None<Vec<str>>, 0, etype, mut triples, mut page_info)?
                 i += 1
             }
         }
         _ => fail .BadQuery { message: "query must be an object" }
     }
-    dedup_triples(triples)
+    QueryOutput { triples: dedup_triples(triples), page_info }
+}
+
+pub fn eval_query(db: AppDb, q: std.json.Value) -> Vec<Triple> fails { QueryError } {
+    let out = eval_query_with_page_info(db, q)?
+    out.triples
 }
 
 priv fn empty_options() -> QueryOptions {
@@ -66,6 +86,7 @@ priv fn empty_options() -> QueryOptions {
         last: false,
         offset: Option.None<u64>,
         fields: Option.None<Vec<str>>,
+        has_page_options: false,
     }
 }
 
@@ -178,12 +199,21 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
         chosen_last = true
     }
 
+    let has_page_options = raw_order.len() > 0
+        || limit_val.is_some()
+        || first_val.is_some()
+        || last_val.is_some()
+        || offset_val.is_some()
+        || option_value(opts_v.clone(), "before").is_some()
+        || option_value(opts_v, "after").is_some()
+
     QueryOptions {
         order_specs: resolved_order,
         limit: chosen_limit,
         last: chosen_last,
         offset: offset_val,
         fields: validated_fields,
+        has_page_options,
     }
 }
 
@@ -458,7 +488,7 @@ priv fn apply_page(move ids: Vec<str>, opts: QueryOptions) -> Vec<str> {
     }
 }
 
-priv fn collect_form(db: AppDb, etype: str, form: std.json.Value, restrict: Option<Vec<str>>, level: u64, mut out: Vec<Triple>) fails { QueryError } {
+priv fn collect_form(db: AppDb, etype: str, form: std.json.Value, restrict: Option<Vec<str>>, level: u64, root_key: str, mut out: Vec<Triple>, mut page_info: Vec<QueryPageInfo>) fails { QueryError } {
     let ids = match restrict {
         .Some(list) => list
         .None => db.entities_of(etype.clone())
@@ -466,14 +496,86 @@ priv fn collect_form(db: AppDb, etype: str, form: std.json.Value, restrict: Opti
     let filtered = filter_entities(db, etype.clone(), form.clone(), ids)?
     let opts = parse_options(db, etype.clone(), form.clone(), level)?
     let ordered = if level == 0 && opts.order_specs.len() > 0 {
-        sort_entities(db, opts.order_specs.clone(), filtered)
+        sort_entities(db, opts.order_specs.clone(), filtered.clone())
     } else {
         filtered
     }
-    let paged = if level == 0 { apply_page(ordered, opts) } else { ordered }
+    let paged = if level == 0 { apply_page(ordered.clone(), opts.clone()) } else { ordered.clone() }
+    if level == 0 && root_key != "" && opts.has_page_options {
+        page_info.push(root_page_info(db, root_key, ordered, paged.clone(), opts))
+    }
     for eid in paged {
-        push_entity_triples(db, etype.clone(), eid.clone(), form.clone(), opts, mut out)
+        push_entity_triples(db, etype.clone(), eid.clone(), form.clone(), opts.clone(), mut out)
         collect_children(db, etype, eid, form, level, mut out)?
+    }
+}
+
+priv fn cursor_json(db: AppDb, eid: str, spec: OrderSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    out.push_str(json_str(eid))
+    out.push_byte(0x2c)
+    out.push_str(json_str(spec.attr_id))
+    out.push_byte(0x2c)
+    if spec.is_created_at {
+        out.push_str(json_str(eid))
+    } else {
+        out.push_str(order_value(db, eid, spec).encode())
+    }
+    out.push_byte(0x2c)
+    out.push_str(i64_text(triple_time(db, eid.clone(), spec.attr_id)))
+    out.push_byte(0x5d)
+    out.to_str() ?? "null"
+}
+
+priv fn triple_time(db: AppDb, eid: str, attr_id: str) -> i64 {
+    let found: i64 = 0
+    for t in db.triples {
+        if t.e == eid && t.a == attr_id {
+            found = t.t
+        }
+    }
+    found
+}
+
+priv fn root_page_info(db: AppDb, key: str, ordered: Vec<str>, paged: Vec<str>, opts: QueryOptions) -> QueryPageInfo {
+    let spec = opts.order_specs[0].clone()
+    let total = ordered.len()
+    let offset = match opts.offset.clone() {
+        .Some(n) => n
+        .None => 0
+    }
+    let selected = paged.len()
+    let has_next = false
+    let has_prev = false
+    if opts.last {
+        has_next = offset > 0
+        has_prev = total > offset + selected || (selected == 0 && offset > 0)
+    } else {
+        match opts.limit.clone() {
+            .Some(limit) => {
+                has_next = offset + limit < total
+            }
+            .None => {}
+        }
+        has_prev = offset > 0
+    }
+    let start_cursor = if selected > 0 {
+        cursor_json(db, paged[0].clone(), spec.clone())
+    } else {
+        "null"
+    }
+    let end_cursor = if selected > 0 {
+        cursor_json(db, paged[selected - 1].clone(), spec)
+    } else {
+        "null"
+    }
+    QueryPageInfo {
+        key: key.clone(),
+        start_cursor,
+        end_cursor,
+        has_next_page: has_next,
+        has_previous_page: has_prev,
     }
 }
 
@@ -488,7 +590,8 @@ priv fn collect_children(db: AppDb, etype: str, eid: str, form: std.json.Value, 
                     let child_form = values[i].clone()
                     let linked = linked_ids(db, etype, eid, label)
                     let next_etype = link_etype(db, etype, label) ?? label.clone()
-                    collect_form(db, next_etype, child_form, .Some(linked), level + 1, mut out)?
+                    let child_page_info: Vec<QueryPageInfo> = []
+                    collect_form(db, next_etype, child_form, .Some(linked), level + 1, "", mut out, mut child_page_info)?
                 }
                 i += 1
             }

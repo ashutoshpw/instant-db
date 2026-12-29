@@ -474,3 +474,54 @@ test "query options validate order fields unknown options and nulls" {
     let non_object = eval_query(db, parse_json(r#"{"goals":{"$":[]}}"#))?
     assert ids_in_order(non_object, "gid") == "g1,g2,g3,g4,g5"
 }
+
+test "page info reports cursors and page flags for root pagination" {
+    let db = seed_query_options()
+
+    let plain = eval_query_with_page_info(db.clone(), parse_json(r#"{"goals":{}}"#))?
+    assert plain.page_info.len() == 0
+
+    let filtered = eval_query_with_page_info(db.clone(), parse_json(r#"{"goals":{"$":{"where":{"done":true}}}}"#))?
+    assert filtered.page_info.len() == 0
+
+    let ordered = eval_query_with_page_info(db.clone(), parse_json(r#"{"goals":{"$":{"order":{"serverCreatedAt":"asc"}}}}"#))?
+    assert ordered.page_info.len() == 1
+    let ordered_pi = ordered.page_info[0].clone()
+    assert ordered_pi.key == "goals"
+    assert ordered_pi.start_cursor == r#"["g2","gid","g2",10]"#
+    assert ordered_pi.end_cursor == r#"["g3","gid","g3",50]"#
+    assert !ordered_pi.has_next_page
+    assert !ordered_pi.has_previous_page
+
+    let limited = eval_query_with_page_info(db.clone(), parse_json(r#"{"goals":{"$":{"limit":2,"offset":1}}}"#))?
+    assert limited.page_info.len() == 1
+    let limited_pi = limited.page_info[0].clone()
+    assert limited_pi.start_cursor == r#"["g4","gid","g4",20]"#
+    assert limited_pi.end_cursor == r#"["g1","gid","g1",30]"#
+    assert limited_pi.has_next_page
+    assert limited_pi.has_previous_page
+
+    let beyond = eval_query_with_page_info(db.clone(), parse_json(r#"{"goals":{"$":{"limit":1,"offset":99}}}"#))?
+    assert beyond.page_info.len() == 1
+    let beyond_pi = beyond.page_info[0].clone()
+    assert beyond_pi.start_cursor == "null"
+    assert beyond_pi.end_cursor == "null"
+    assert !beyond_pi.has_next_page
+    assert beyond_pi.has_previous_page
+
+    let by_title = eval_query_with_page_info(db.clone(), parse_json(r#"{"goals":{"$":{"order":{"title":"asc"},"limit":2}}}"#))?
+    assert by_title.page_info.len() == 1
+    let by_title_pi = by_title.page_info[0].clone()
+    assert by_title_pi.start_cursor == r#"["g2","gtitle","alpha",111]"#
+    assert by_title_pi.end_cursor == r#"["g5","gtitle","alpha",141]"#
+    assert by_title_pi.has_next_page
+    assert !by_title_pi.has_previous_page
+
+    let last_two = eval_query_with_page_info(db, parse_json(r#"{"goals":{"$":{"last":2}}}"#))?
+    assert last_two.page_info.len() == 1
+    let last_pi = last_two.page_info[0].clone()
+    assert last_pi.start_cursor == r#"["g5","gid","g5",40]"#
+    assert last_pi.end_cursor == r#"["g3","gid","g3",50]"#
+    assert !last_pi.has_next_page
+    assert last_pi.has_previous_page
+}
