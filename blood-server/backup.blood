@@ -1,22 +1,338 @@
 namespace instant_blood
 
-pub struct BackupConfig { pub app_id: str, pub backup_id: str, pub title: str, pub description: str }
+pub struct BackupConfig {
+    pub app_id: str,
+    pub backup_id: str,
+    pub title: str,
+    pub description: str,
+    pub backup_at: str,
+    pub isn: str,
+    pub entity_created_at: Map<str, i64>,
+}
 pub struct BackupRecord { pub id: str, pub app_id: str, pub storage_prefix: str, pub description: str }
 pub struct BackupJob { pub id: str, pub app_id: str, pub status: str, pub progress: i64, pub error: Option<str> }
-pub struct BackupSink { pub lines: Vec<str> }
+pub struct BackupExportSummary { pub entity_count: i64, pub triple_count: i64, pub config_json: str }
 
-pub fn BackupSink.new() -> BackupSink { BackupSink { lines: [] } }
-pub fn BackupSink.write(mut sink: BackupSink, line: str) { sink.lines.push(line) }
+priv struct BkpTripleKey {
+    pub e: str,
+    pub a: str,
+    pub vj: str,
+    pub idx: u64,
+}
 
-// Bounded-at-call export: each entity is emitted immediately to the sink; callers
-// should provide a sink backed by an object store in production.
-pub fn export_jsonl(snapshot: AppSnapshot, sink: BackupSink) -> BackupSink {
-    let out = sink
-    for triple in snapshot.triples {
-        let line = "{\"entity\":{\"id\":\"${triple.e}\",\"${triple.a}\":${triple.v.encode()},\"createdAt\":${triple.t}}}"
-        out.lines.push(line)
+priv struct BkpEntityResult {
+    pub line: str,
+    pub etype: str,
+    pub triples: i64,
+}
+
+priv struct BkpAttrSort {
+    pub etype: str,
+    pub label: str,
+    pub id: str,
+}
+
+priv struct BkpLinkSort {
+    pub name: str,
+    pub id: str,
+}
+
+priv fn cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn bkp_cmp_triple_key(a: BkpTripleKey, b: BkpTripleKey) -> std.Ordering {
+    match cmp_str(a.e, b.e) {
+        .Equal => {}
+        other => return other,
     }
-    out
+    match cmp_str(a.a, b.a) {
+        .Equal => {}
+        other => return other,
+    }
+    cmp_str(a.vj, b.vj)
+}
+
+priv fn bkp_cmp_attr_sort(a: BkpAttrSort, b: BkpAttrSort) -> std.Ordering {
+    match cmp_str(a.etype, b.etype) {
+        .Equal => {}
+        other => return other,
+    }
+    cmp_str(a.label, b.label)
+}
+
+priv fn bkp_cmp_link_sort(a: BkpLinkSort, b: BkpLinkSort) -> std.Ordering {
+    cmp_str(a.name, b.name)
+}
+
+priv fn bkp_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn bkp_capitalize(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    for b in bytes {
+        if i == 0 && b >= 0x61 && b <= 0x7a {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn bkp_has(cardinality: Cardinality) -> str {
+    if cardinality is .One { "one" } else { "many" }
+}
+
+priv fn bkp_build_entity(snapshot: AppSnapshot, attrs: Map<str, Attr>, indices: Vec<u64>, config: BackupConfig) -> BkpEntityResult {
+    let first = snapshot.triples[indices[0]]
+    let entity = first.e.clone()
+    let etype = match attrs.lookup(first.a.clone()) {
+        .Some(a) => a.forward.etype.clone(),
+        .None => "",
+    }
+    let created_at = match config.entity_created_at.lookup(entity.clone()) {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"entity\":{")
+    let fields: i64 = 0
+    let triples_out: i64 = 0
+    let pos: u64 = 0
+    while pos < indices.len() {
+        let attr_id = snapshot.triples[indices[pos]].a.clone()
+        let end = pos
+        while end < indices.len() && snapshot.triples[indices[end]].a == attr_id {
+            end += 1
+        }
+        match attrs.lookup(attr_id.clone()) {
+            .Some(attr) => {
+                if fields > 0 { out.push_str(",") }
+                out.push_str(json_str(attr.forward.label))
+                out.push_str(":")
+                if attr.cardinality is .One {
+                    out.push_str(snapshot.triples[indices[pos]].v.encode())
+                } else {
+                    out.push_str("[")
+                    let k = pos
+                    while k < end {
+                        if k > pos { out.push_str(",") }
+                        out.push_str(snapshot.triples[indices[k]].v.encode())
+                        triples_out += 1
+                        k += 1
+                    }
+                    out.push_str("]")
+                }
+                fields += 1
+                if attr.cardinality is .One {
+                    triples_out += 1
+                }
+            }
+            .None => {}
+        }
+        pos = end
+    }
+    out.push_str("},\"createdAt\":")
+    out.push_i64(created_at)
+    out.push_str("}\n")
+    BkpEntityResult { line: out.to_str() ?? "", etype: etype, triples: triples_out }
+}
+
+priv fn bkp_build_config(config: BackupConfig, attrs: Map<str, Attr>, counts: Map<str, i64>, triple_count: i64, snapshot: AppSnapshot) -> str {
+    let desc = if config.description.is_empty() { "Automated Daily Snapshot".clone() } else { config.description.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"appId\":")
+    out.push_str(json_str(config.app_id))
+    out.push_str(",\"backupAt\":")
+    out.push_str(json_str(config.backup_at))
+    out.push_str(",\"isn\":")
+    out.push_str(json_str(config.isn))
+    out.push_str(",\"title\":")
+    out.push_str(json_str(config.title))
+    out.push_str(",\"description\":")
+    out.push_str(json_str(desc))
+    out.push_str(",\"counts\":{")
+    let ekeys = counts.keys()
+    ekeys.sort_by { a, b => cmp_str(a, b) }
+    let ci: u64 = 0
+    while ci < ekeys.len() {
+        if ci > 0 { out.push_str(",") }
+        let key = ekeys[ci].clone()
+        out.push_str(json_str(key.clone()))
+        out.push_str(":")
+        match counts.lookup(key) {
+            .Some(n) => out.push_i64(n),
+            .None => out.push_i64(0),
+        }
+        ci += 1
+    }
+    out.push_str("},\"tripleCount\":")
+    out.push_i64(triple_count)
+    out.push_str(",\"schema\":{\"entities\":{")
+
+    let blob_attrs: Vec<BkpAttrSort> = []
+    let links: Vec<BkpLinkSort> = []
+    let ai: u64 = 0
+    while ai < snapshot.attrs.len() {
+        let attr = snapshot.attrs[ai]
+        if attr.value_type is .Blob {
+            blob_attrs.push(BkpAttrSort { etype: attr.forward.etype.clone(), label: attr.forward.label.clone(), id: attr.id.clone() })
+        } else {
+            match attr.reverse {
+                .Some(_) => {
+                    let name = "${attr.forward.etype}${bkp_capitalize(attr.forward.label)}"
+                    links.push(BkpLinkSort { name: name, id: attr.id.clone() })
+                }
+                .None => {}
+            }
+        }
+        ai += 1
+    }
+    blob_attrs.sort_by { a, b => bkp_cmp_attr_sort(a, b) }
+    let bi: u64 = 0
+    let first_etype = true
+    while bi < blob_attrs.len() {
+        let et = blob_attrs[bi].etype.clone()
+        let end = bi
+        while end < blob_attrs.len() && blob_attrs[end].etype == et {
+            end += 1
+        }
+        if !first_etype { out.push_str(",") }
+        first_etype = false
+        out.push_str(json_str(et))
+        out.push_str(":{\"attrs\":{")
+        let af: i64 = 0
+        let k = bi
+        while k < end {
+            let item = blob_attrs[k]
+            if item.label != "id" {
+                match attrs.lookup(item.id.clone()) {
+                    .Some(attr) => {
+                        if af > 0 { out.push_str(",") }
+                        out.push_str(json_str(attr.forward.label))
+                        out.push_str(":{\"valueType\":\"any\",\"config\":{\"unique\":")
+                        out.push_str(bkp_bool(attr.unique))
+                        out.push_str(",\"indexed\":")
+                        out.push_str(bkp_bool(attr.index))
+                        out.push_str("}")
+                        if attr.required { out.push_str(",\"required\":true") }
+                        out.push_str("}")
+                        af += 1
+                    }
+                    .None => {}
+                }
+            }
+            k += 1
+        }
+        out.push_str("}}")
+        bi = end
+    }
+
+    out.push_str("},\"links\":{")
+    links.sort_by { a, b => bkp_cmp_link_sort(a, b) }
+    let li: u64 = 0
+    while li < links.len() {
+        if li > 0 { out.push_str(",") }
+        let link = links[li]
+        out.push_str(json_str(link.name.clone()))
+        out.push_str(":")
+        match attrs.lookup(link.id.clone()) {
+            .Some(attr) => {
+                out.push_str("{\"forward\":{\"on\":")
+                out.push_str(json_str(attr.forward.etype))
+                out.push_str(",\"label\":")
+                out.push_str(json_str(attr.forward.label))
+                out.push_str(",\"has\":")
+                out.push_str(json_str(bkp_has(attr.cardinality)))
+                if attr.required { out.push_str(",\"required\":true") }
+                out.push_str("},\"reverse\":{")
+                match attr.reverse {
+                    .Some(rev) => {
+                        out.push_str("\"on\":")
+                        out.push_str(json_str(rev.etype))
+                        out.push_str(",\"label\":")
+                        out.push_str(json_str(rev.label))
+                        out.push_str(",\"has\":")
+                        out.push_str(json_str(if attr.unique { "one" } else { "many" }))
+                    }
+                    .None => {}
+                }
+                out.push_str("}}")
+            }
+            .None => out.push_str("{}"),
+        }
+        li += 1
+    }
+    out.push_str("}},\"rules\":null,\"webhooks\":[],\"emailTemplates\":[],\"authorizedRedirectOrigins\":[]}")
+    out.to_str() ?? ""
+}
+
+pub fn export_app(snapshot: AppSnapshot, config: BackupConfig, emit_entity: (str, str) -> (), emit_config: (str) -> ()) -> BackupExportSummary {
+    let attrs: Map<str, Attr> = Map.new()
+    let ai: u64 = 0
+    while ai < snapshot.attrs.len() {
+        let attr = snapshot.attrs[ai]
+        attrs.insert(attr.id.clone(), attr.clone())
+        ai += 1
+    }
+
+    let keys: Vec<BkpTripleKey> = []
+    let ti: u64 = 0
+    while ti < snapshot.triples.len() {
+        let tr = snapshot.triples[ti]
+        keys.push(BkpTripleKey { e: tr.e.clone(), a: tr.a.clone(), vj: tr.v.encode(), idx: ti })
+        ti += 1
+    }
+    keys.sort_by { a, b => bkp_cmp_triple_key(a, b) }
+
+    let entity_count: i64 = 0
+    let triple_count: i64 = 0
+    let counts: Map<str, i64> = Map.new()
+    let current_e = ""
+    let current_indices: Vec<u64> = []
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key_e = keys[ki].e.clone()
+        if current_indices.len() == 0 {
+            current_e = key_e
+            current_indices.push(keys[ki].idx)
+        } else if key_e == current_e {
+            current_indices.push(keys[ki].idx)
+        } else {
+            let res = bkp_build_entity(snapshot, attrs, current_indices, config)
+            emit_entity(res.line, res.etype.clone())
+            entity_count += 1
+            triple_count += res.triples
+            match counts.lookup(res.etype.clone()) {
+                .Some(n) => counts.insert(res.etype.clone(), n + 1),
+                .None => counts.insert(res.etype.clone(), 1),
+            }
+            current_indices.clear()
+            current_e = key_e
+            current_indices.push(keys[ki].idx)
+        }
+        ki += 1
+    }
+    if current_indices.len() > 0 {
+        let res = bkp_build_entity(snapshot, attrs, current_indices, config)
+        emit_entity(res.line, res.etype.clone())
+        entity_count += 1
+        triple_count += res.triples
+        match counts.lookup(res.etype.clone()) {
+            .Some(n) => counts.insert(res.etype.clone(), n + 1),
+            .None => counts.insert(res.etype.clone(), 1),
+        }
+        current_indices.clear()
+    }
+
+    let config_json = bkp_build_config(config, attrs, counts, triple_count, snapshot)
+    emit_config(config_json)
+    BackupExportSummary { entity_count: entity_count, triple_count: triple_count, config_json: config_json }
 }
 
 pub fn job_is_active(status: str) -> bool { status == "waiting" || status == "processing" }
