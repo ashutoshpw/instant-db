@@ -27,6 +27,11 @@ then M2/M3/M6 in parallel; M4 after M3; M5 after M1+M3; M7 last.
 - Each milestone has its own PR against `ashutoshpw/instant-db` (never against `instantdb/instant`).
 - Done means: unmodified `@instantdb/core` and `@instantdb/admin` work for covered features, Blood responses are compared with upstream, sustained-load memory is measured and recorded, and `README.md` is updated.
 - Implementers update this file (status, interfaces, PR URL/SHA) when done.
+- Model policy: every subagent spawned (implementers, researchers, reviewers,
+  verifiers) MUST be configured with model `aistack/coding-pro`. Do not leave the
+  default/fallback model unset. Record model on handoffs.
+- Blood debugging: when hitting ownership, linearity, or capability errors, check
+  `blood guide` and read the actual package signatures (especially the `pg` package) before guessing.
 
 ## Shared interfaces (v1)
 
@@ -115,6 +120,10 @@ before other milestones start.
 
 ## Current notes / handoffs
 
+- M1 implementation is in progress on `aistack/coding-pro` after the earlier
+  `aistack/codex-mini` subagent was cancelled mid-fix. Existing commits `f09c5dbc`,
+  `306f6cf5`, `12cebb64` plus uncommitted `server.blood`/`storage.blood` edits are
+  useful WIP to inspect and continue (not yet reviewed/complete).
 - M1 implementation started from research specs; package dependency `pg` was added in
   `blood-server/package.blood` and `package.lock`.
 - Added `storage.blood`, `storage_schema.blood`, `storage_tx` remains a coordinator integration seam,
