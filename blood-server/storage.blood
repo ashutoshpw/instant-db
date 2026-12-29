@@ -206,6 +206,20 @@ pub fn Storage.commit_plan(mut storage: Storage, app_id: str, plan: TransactionP
         fail .Codec { message: "transaction plan app_id does not match target app_id" }
     }
     let aid = try { pg.decode_uuid(app_id)? } catch { e => fail .Codec { message: std.text.show(e) } }
+    let cap_rows = storage.conn.query(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='t'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='deletion')",
+        [], 120, .Auto
+    ) catch { e => fail sql_error(e) }
+    let has_triple_t = false
+    let has_triple_deletion = false
+    for row in cap_rows.rows {
+        has_triple_t = row_text(row, 0)? == "t"
+        has_triple_deletion = row_text(row, 1)? == "t"
+    }
+    let triple_extra_cols = if has_triple_t && has_triple_deletion { ",t,deletion" } else if has_triple_t { ",t" } else if has_triple_deletion { ",deletion" } else { "" }
+    let triple_extra_select = if has_triple_t && has_triple_deletion { ", $5::bigint, false" } else if has_triple_t { ", $5::bigint" } else if has_triple_deletion { ", false" } else { "" }
+    let triple_extra_update = if has_triple_t && has_triple_deletion { ",t=EXCLUDED.t,deletion=false" } else if has_triple_t { ",t=EXCLUDED.t" } else if has_triple_deletion { ",deletion=false" } else { "" }
+    let triple_upsert_sql = "INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae${triple_extra_cols}) SELECT $1,$2,$3,$4::text::jsonb,md5($4::text), (a.cardinality='one'), (a.value_type='ref'), a.is_unique, a.is_indexed, (a.value_type='ref')${triple_extra_select} FROM attrs a WHERE a.app_id=$1 AND a.id=$3 AND a.deletion_marked_at IS NULL ON CONFLICT (app_id,entity_id,attr_id,value_md5) DO UPDATE SET value=EXCLUDED.value,ea=EXCLUDED.ea,eav=EXCLUDED.eav,av=EXCLUDED.av,ave=EXCLUDED.ave,vae=EXCLUDED.vae${triple_extra_update}"
     let result = try {
         storage.conn.tx(|mut c: pg.Conn| -> i64 {
         let creator = pg.decode_uuid(SYSTEM_CREATOR)?
@@ -265,7 +279,8 @@ pub fn Storage.commit_plan(mut storage: Storage, app_id: str, plan: TransactionP
             let au = pg.decode_uuid(triple.a)?
             let js = triple.v.encode()
             let t = std.text.show(triple.t)
-            let n = c.exec("INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae,t,deletion) SELECT $1,$2,$3,$4::text::jsonb,md5($4::text), (a.cardinality='one'), (a.value_type='ref'), a.is_unique, a.is_indexed, (a.value_type='ref'), $5::bigint, false FROM attrs a WHERE a.app_id=$1 AND a.id=$3 AND a.deletion_marked_at IS NULL ON CONFLICT (app_id,entity_id,attr_id,value_md5) DO UPDATE SET value=EXCLUDED.value,ea=EXCLUDED.ea,eav=EXCLUDED.eav,av=EXCLUDED.av,ave=EXCLUDED.ave,vae=EXCLUDED.vae,t=EXCLUDED.t,deletion=false", [pg.Param.uuid(aid), pg.Param.uuid(eu), pg.Param.uuid(au), pg.Param.text(js), pg.Param.text(t)], 209, .Auto)?
+            let triple_params: Vec<pg.Param> = if has_triple_t { [pg.Param.uuid(aid), pg.Param.uuid(eu), pg.Param.uuid(au), pg.Param.text(js), pg.Param.text(t)] } else { [pg.Param.uuid(aid), pg.Param.uuid(eu), pg.Param.uuid(au), pg.Param.text(js)] }
+            let n = c.exec(triple_upsert_sql.clone(), triple_params, 209, .Auto)?
             if n != 1 { fail pg.Error.Protocol("triple upsert did not affect exactly one row") }
         }
         txid

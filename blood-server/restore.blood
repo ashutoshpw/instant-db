@@ -240,6 +240,13 @@ priv fn rst_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { RestoreEr
     }
 }
 
+priv fn rst_pg_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { pg.Error } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail pg.Error.Protocol(std.text.show(e)) },
+        .None => fail pg.Error.Protocol("unexpected NULL"),
+    }
+}
+
 priv fn rst_parse_entity_line(
     etype: str,
     line: str,
@@ -293,12 +300,32 @@ priv fn rst_parse_entity_line(
 
 priv fn rst_insert_triples(mut c: pg.Conn, app_id: str, triples: Vec<RestoreTriple>) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let aid = pg.decode_uuid(app_id)?
+    let cap_rows = c.query(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='created_at' AND data_type='bigint'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='t'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='deletion')",
+        [], 690, .Auto
+    )?
+    let bigint_created = false
+    let has_t = false
+    let has_deletion = false
+    for row in cap_rows.rows {
+        bigint_created = rst_pg_row_text(row, 0)? == "t"
+        has_t = rst_pg_row_text(row, 1)? == "t"
+        has_deletion = rst_pg_row_text(row, 2)? == "t"
+    }
+    let extra_cols = if has_t && has_deletion { ",t,deletion" } else if has_t { ",t" } else if has_deletion { ",deletion" } else { "" }
+    let created_expr = if bigint_created { "u.ms::bigint" } else { "to_timestamp(u.ms::bigint / 1000.0)" }
+    let extra_exprs = if has_t && has_deletion { ", u.t::bigint, false" } else if has_t { ", u.t::bigint" } else if has_deletion { ", false" } else { "" }
     let total: i64 = 0
     let start: u64 = 0
     while start < triples.len() {
         let end: u64 = if start + 500 < triples.len() { start + 500 } else { triples.len() }
         let sql_bytes = std.bytes.Bytes.new()
-        sql_bytes.push_str("INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae,created_at,t,deletion) SELECT $1, u.e::uuid, u.a::uuid, u.v::text::jsonb, md5(u.v), (a.cardinality='one'), (a.value_type='ref'), a.is_unique, a.is_indexed, (a.value_type='ref'), to_timestamp(u.ms::bigint / 1000.0), u.t::bigint, false FROM (VALUES ")
+        sql_bytes.push_str("INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae,created_at")
+        sql_bytes.push_str(extra_cols)
+        sql_bytes.push_str(") SELECT $1, u.e::uuid, u.a::uuid, u.v::text::jsonb, md5(u.v), (a.cardinality='one'), (a.value_type='ref'), a.is_unique, a.is_indexed, (a.value_type='ref'), ")
+        sql_bytes.push_str(created_expr)
+        sql_bytes.push_str(extra_exprs)
+        sql_bytes.push_str(" FROM (VALUES ")
         let params: Vec<pg.Param> = [pg.Param.uuid(aid)]
         let first = true
         let i = start
