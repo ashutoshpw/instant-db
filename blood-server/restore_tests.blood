@@ -158,14 +158,16 @@ test "restore validation rejects existing destination and missing identifiers" {
 }
 
 
-const RST_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+fn rst_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
 
 fn rst_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
     std.Uuid.v4()?.text()
 }
 
-fn rst_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
-    Storage.open(StorageConfig { url: RST_TEST_DATABASE_URL })?
+fn rst_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: rst_database_url() })?
 }
 
 fn rst_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {

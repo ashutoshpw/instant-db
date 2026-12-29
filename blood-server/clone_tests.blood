@@ -1,11 +1,16 @@
 namespace instant_blood
 
-const CLN_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+fn cln_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
 
 @tag("postgres")
 test "postgres local read clone opens read-only pool and rejects writes" {
     provide { std.sys.Host } {
-        let handle = create_read_clone(CloneConfig { source_url: CLN_TEST_DATABASE_URL.clone() })?
+        let database_url = cln_database_url()
+        let bootstrap = Storage.open(StorageConfig { url: database_url.clone() })?
+        Storage.close(move bootstrap)
+        let handle = create_read_clone(CloneConfig { source_url: database_url.clone() })?
         assert handle.read_only
         assert handle.id.len() > 0
         let pool = open_read_pool(handle.clone())?
