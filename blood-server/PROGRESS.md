@@ -388,7 +388,7 @@ limit, and upload staging under `TMPDIR`.
   (`blood-server/auth.blood`), auth schema readiness (`storage_schema.blood`), and
   verified `init` auth payloads (`protocol.blood`, `auth_tests.blood`);
   spec `blood-server/specs/phase2-auth-refresh-init.md`.
-- [ ] **P3 presence and rooms** — add ephemeral room/presence registry
+- [x] **P3 presence and rooms** — add ephemeral room/presence registry
   (`blood-server/rooms.blood`) and protocol/server fan-out plus disconnect cleanup
   (`protocol.blood`, `server.blood`, `protocol_tests.blood`);
   spec `blood-server/specs/phase2-rooms-presence.md`.
@@ -417,12 +417,34 @@ limit, and upload staging under `TMPDIR`.
   rather than upstream `app_users`/`app_user_refresh_tokens`; `admin?` is
   deferred and always `false`; the raw `refresh_token` is omitted from
   `auth.user` replies while unmodified `@instantdb/core` clients keep working.
+
+### Phase 2C — ephemeral rooms and presence (done)
+
+- `rooms.blood` implements a bounded in-memory `RoomRegistry` keyed by
+  `(app, room)` for rooms and `(app, session)` for memberships, with per-app
+  isolation and no persistence. `join` preserves existing member data on rejoin,
+  `set_presence` reports whether data changed, `broadcast` excludes the sender,
+  `leave` deletes empty rooms, and `disconnect` returns remaining rooms/members
+  for peer refresh. Bounds: room id/topic 256 bytes, JSON payload 16 KiB, 4096
+  rooms, 512 members/room, 64 rooms/session.
+- `protocol.blood` dispatches `join-room`, `leave-room`, `set-presence`,
+  `refresh-presence` (full snapshot, patch for non-empty `edits`, no-op for empty
+  edits), and `client-broadcast`; all validate initialized session/app,
+  membership, and input bounds, echo `client-event-id` on replies/errors, and emit
+  `peer_messages` for other sessions in the same app. Ephemeral room ops never
+  touch storage.
+- `server.blood` delivers peer messages only to matching live upgraded
+  connections in the same app/session and cleans disconnected/closed/reaped
+  connections through `RoomRegistry.disconnect`, notifying remaining peers.
+- `protocol_tests.blood` adds five room tests covering join/rejoin/leave,
+  set-presence fan-out and no-op semantics, refresh/patch/empty edits,
+  client-broadcast and cross-app/outsider isolation, malformed/oversized inputs,
+  disconnect cleanup, and restart-empty behavior.
 - Test configuration: Blood tests and integration scripts read
   `INSTANT_BLOOD_DB_URL` and `INSTANT_BLOOD_MIG_DB_URL` with the standard test
   defaults, `INSTANT_BLOOD_PORT` defaults to `8899`, and `scripts/test.sh`
   derives the migration database name from `INSTANT_BLOOD_MIG_DB_URL`.
 - Verification: `BLOOD_NO_VERDICT_CACHE=1 BLOOD_CC=clang-18 blood test
-  auth_tests.blood protocol_tests.blood` (14/14) and `BLOOD_NO_VERDICT_CACHE=1
-  BLOOD_CC=clang-18 ./scripts/test.sh` (60/60 tests plus live and restart
-  integration) pass against fresh and upstream-migrated test databases using
-  environment overrides.
+  auth_tests.blood protocol_tests.blood` and `BLOOD_NO_VERDICT_CACHE=1
+  BLOOD_CC=clang-18 ./scripts/test.sh` pass against fresh and
+  upstream-migrated test databases using environment overrides.
