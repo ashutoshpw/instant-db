@@ -7,7 +7,7 @@ Read this file first when resuming.
 
 - [x] `README.md:18-19`: fix contradictory default storage statements.
 - [x] `restore.blood:386-405`: fail on `$files` `location-id` missing from `file_ids` (including empty `file_ids`) + test.
-- [ ] `server.blood:19-28`: remove `DATABASE_URL` fallback; require `INSTANT_BLOOD_DB_URL`.
+- [x] `server.blood:19-28`: remove `DATABASE_URL` fallback; require `INSTANT_BLOOD_DB_URL`.
 - [ ] `storage_schema.blood:109-116`: refuse unsupported existing schemas before any DDL; guard lines 163-165 and 216-224 destructive steps.
 - [ ] `storage.blood:241` + `restore.blood:424`: write attr `etype`/`label`/`reverse_*`; add migrations-backed write/restore test.
 - [ ] Record InstaQL core bugs (`last`, create overwrite, shallow deep-merge) in `PROGRESS.md`.
@@ -96,7 +96,7 @@ before other milestones start.
   broadcast or mutate cache before a successful commit. On storage load failure or
   missing DB config, fail startup clearly when Postgres mode is requested; default
   in-memory mode remains available for unit tests/explicit opt-out.
-- Config: `INSTANT_BLOOD_DB_URL` (or `DATABASE_URL` fallback) enables Postgres mode;
+- Config: `INSTANT_BLOOD_DB_URL` enables Postgres mode (no `DATABASE_URL` fallback);
   local tests use `postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable`.
   `server.blood` constructs storage-backed runtime; `main.blood` reads config.
 
