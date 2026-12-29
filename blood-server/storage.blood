@@ -234,11 +234,16 @@ pub fn Storage.commit_plan(mut storage: Storage, app_id: str, plan: TransactionP
             let fi = pg.decode_uuid(attr.forward.id)?
             let vt = if attr.value_type is .Ref { "ref" } else { "blob" }
             let card = if attr.cardinality is .Many { "many" } else { "one" }
-            let rev_param = match attr.reverse.clone() {
+            let rev = attr.reverse.clone()
+            let rev_param = match rev.clone() {
                 .Some(ident) => pg.Param.uuid(pg.decode_uuid(ident.id)?),
                 .None => sql_null_uuid(),
             }
-            let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL) ON CONFLICT(id) DO UPDATE SET value_type=EXCLUDED.value_type,cardinality=EXCLUDED.cardinality,is_unique=EXCLUDED.is_unique,is_indexed=EXCLUDED.is_indexed,forward_ident=EXCLUDED.forward_ident,reverse_ident=EXCLUDED.reverse_ident,is_required=EXCLUDED.is_required,deletion_marked_at=NULL WHERE attrs.app_id=EXCLUDED.app_id", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt), pg.Param.text(card), pg_bool_param(attr.unique), pg_bool_param(attr.index), pg.Param.uuid(fi), rev_param, pg_bool_param(attr.required)], 205, .Auto)?
+            let (rev_etype, rev_label) = match rev {
+                .Some(ident) => (pg.Param.text(ident.etype), pg.Param.text(ident.label)),
+                .None => (pg.Param.null(), pg.Param.null()),
+            }
+            let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at,etype,label,reverse_etype,reverse_label) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL,$10,$11,$12,$13) ON CONFLICT(id) DO UPDATE SET value_type=EXCLUDED.value_type,cardinality=EXCLUDED.cardinality,is_unique=EXCLUDED.is_unique,is_indexed=EXCLUDED.is_indexed,forward_ident=EXCLUDED.forward_ident,reverse_ident=EXCLUDED.reverse_ident,is_required=EXCLUDED.is_required,deletion_marked_at=NULL,etype=EXCLUDED.etype,label=EXCLUDED.label,reverse_etype=EXCLUDED.reverse_etype,reverse_label=EXCLUDED.reverse_label WHERE attrs.app_id=EXCLUDED.app_id", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt), pg.Param.text(card), pg_bool_param(attr.unique), pg_bool_param(attr.index), pg.Param.uuid(fi), rev_param, pg_bool_param(attr.required), pg.Param.text(attr.forward.etype), pg.Param.text(attr.forward.label), rev_etype, rev_label], 205, .Auto)?
             if n != 1 { fail pg.Error.Protocol("attr upsert did not affect exactly one row") }
             let _ = c.exec("DELETE FROM idents WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid), pg.Param.uuid(au)], 206, .Auto)?
         }
