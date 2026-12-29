@@ -243,6 +243,13 @@ test "postgres server storage failure leaves store cache and database untouched"
         assert bad_res.replies[0].contains("storage error")
         assert !bad_res.replies[0].contains("transact-ok")
         assert bad_res.refresh_app.is_none()
+        let err_v = std.json.Value.parse(bad_res.replies[0].clone()) ?? std.json.Value.Null
+        assert json_str_field(err_v.clone(), "op") == .Some("error")
+        assert json_str_field(err_v.clone(), "client-event-id") == .Some("e3")
+        let err_msg = json_str_field(err_v.clone(), "message") ?? ""
+        assert err_msg.contains("storage error")
+        let original = json_get(err_v, "original-event") ?? std.json.Value.Null
+        assert json_str_field(original, "op") == .Some("transact")
 
         let after = match store.apps.lookup(aid.clone()) {
             .Some(v) => v,
