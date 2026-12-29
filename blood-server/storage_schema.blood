@@ -29,7 +29,7 @@ BEGIN
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('attrs') AND conname='attrs_reverse_etype_label_unique')
     AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.proname='check_attrs_unique_names' AND n.nspname=ANY(current_schemas(false)))
     AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='trg_attrs_unique_names' AND NOT t.tgisinternal AND c.relname='attrs' AND n.nspname=ANY(current_schemas(false)))
-    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name IN ('app_id','entity_id','attr_id','value','value_md5','ea','eav','av','ave','vae','created_at','t','deletion','size'))=14
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name IN ('app_id','entity_id','attr_id','value','value_md5','ea','eav','av','ave','vae','created_at'))=11
     AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name IN ('id','app_id','isn','backup_at','storage_prefix','files_size','db_size','uncompressed_size','description','expires_at','deletion_marked_at'))=11
     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='isn' AND udt_name='isn' AND is_nullable='YES')
     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='backup_at' AND is_nullable='NO')
@@ -76,7 +76,7 @@ BEGIN
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('attrs') AND conname='attrs_reverse_etype_label_unique')
     AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.proname='check_attrs_unique_names' AND n.nspname=ANY(current_schemas(false)))
     AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='trg_attrs_unique_names' AND NOT t.tgisinternal AND c.relname='attrs' AND n.nspname=ANY(current_schemas(false)))
-    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name IN ('app_id','entity_id','attr_id','value','value_md5','ea','eav','av','ave','vae','created_at','t','deletion','size'))=14
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name IN ('app_id','entity_id','attr_id','value','value_md5','ea','eav','av','ave','vae','created_at'))=11
     AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name IN ('id','app_id','isn','backup_at','storage_prefix','files_size','db_size','uncompressed_size','description','expires_at','deletion_marked_at'))=11
     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='isn' AND udt_name='isn' AND is_nullable='YES')
     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_backups' AND column_name='backup_at' AND is_nullable='NO')
