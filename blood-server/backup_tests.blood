@@ -1,0 +1,301 @@
+namespace instant_blood
+
+const BKP_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+
+fn bkp_json(s: str) -> std.json.Value {
+    std.json.Value.parse(s) ?? std.json.Value.Null
+}
+
+fn bkp_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn bkp_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL" },
+    }
+}
+
+fn bkp_q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = bkp_row_text(row, 0)?
+    }
+    out
+}
+
+fn bkp_q_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn bkp_cleanup_app(mut storage: Storage, app_id: str) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    bkp_q_exec(mut storage, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 851)?
+}
+
+fn bkp_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: BKP_TEST_DATABASE_URL })?
+}
+
+test "backup export streams sorted entities and config schema" {
+    let a_id = Attr {
+        id: "attr-id".clone(),
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "ident-id".clone(), etype: "goal".clone(), label: "id".clone() },
+        reverse: .None,
+        unique: true,
+        index: true,
+        required: false,
+        inferred_types: [],
+    }
+    let a_title = Attr {
+        id: "attr-title".clone(),
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "ident-title".clone(), etype: "goal".clone(), label: "title".clone() },
+        reverse: .None,
+        unique: false,
+        index: true,
+        required: false,
+        inferred_types: [],
+    }
+    let a_tags = Attr {
+        id: "attr-tags".clone(),
+        value_type: .Ref,
+        cardinality: .Many,
+        forward: Ident { id: "ident-tags".clone(), etype: "goal".clone(), label: "tags".clone() },
+        reverse: .Some(Ident { id: "ident-goals".clone(), etype: "tag".clone(), label: "goals".clone() }),
+        unique: true,
+        index: false,
+        required: false,
+        inferred_types: [],
+    }
+    let a_score = Attr {
+        id: "attr-score".clone(),
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "ident-score".clone(), etype: "goal".clone(), label: "score".clone() },
+        reverse: .None,
+        unique: false,
+        index: false,
+        required: true,
+        inferred_types: [],
+    }
+
+    let snapshot = AppSnapshot {
+        app_id: "app-1".clone(),
+        attrs: [a_tags.clone(), a_score.clone(), a_id.clone(), a_title.clone()],
+        triples: [
+            Triple { e: "entity-b".clone(), a: "attr-id".clone(), v: bkp_json("\"entity-b\""), t: 1 },
+            Triple { e: "entity-a".clone(), a: "attr-score".clone(), v: bkp_json("7"), t: 1 },
+            Triple { e: "entity-b".clone(), a: "attr-tags".clone(), v: bkp_json("\"t0\""), t: 1 },
+            Triple { e: "entity-a".clone(), a: "attr-title".clone(), v: bkp_json("\"Alpha\""), t: 1 },
+            Triple { e: "entity-a".clone(), a: "attr-id".clone(), v: bkp_json("\"entity-a\""), t: 1 },
+            Triple { e: "entity-a".clone(), a: "attr-tags".clone(), v: bkp_json("\"t2\""), t: 1 },
+            Triple { e: "entity-b".clone(), a: "attr-title".clone(), v: bkp_json("\"Beta\""), t: 1 },
+            Triple { e: "entity-a".clone(), a: "attr-tags".clone(), v: bkp_json("\"t1\""), t: 1 },
+            Triple { e: "entity-b".clone(), a: "attr-score".clone(), v: bkp_json("3"), t: 1 },
+        ],
+        tx_id: 5,
+    }
+
+    let created: Map<str, i64> = Map.new()
+    created.insert("entity-a", 100)
+    let config = BackupConfig {
+        app_id: "app-1".clone(),
+        backup_id: "backup-1".clone(),
+        title: "Test Backup".clone(),
+        description: "Test backup".clone(),
+        backup_at: "2026-01-01T00:00:00Z".clone(),
+        isn: "isn-1".clone(),
+        entity_created_at: created,
+    }
+
+    let lines: Vec<str> = []
+    let etypes: Vec<str> = []
+    let configs: Vec<str> = []
+    let summary = export_app(snapshot, config, { line, etype => {
+        lines.push(line.clone())
+        etypes.push(etype.clone())
+    } }, { cfg => {
+        configs.push(cfg.clone())
+    } })
+
+    assert summary.entity_count == 2
+    assert summary.triple_count == 9
+    assert lines.len() == 2
+    assert etypes.len() == 2
+    assert configs.len() == 1
+    assert summary.config_json == configs[0]
+    assert etypes[0] == "goal"
+    assert etypes[1] == "goal"
+
+    let v0 = bkp_json(lines[0])
+    let v1 = bkp_json(lines[1])
+    assert !(v0 is .Null)
+    assert !(v1 is .Null)
+
+    let e0 = json_get(v0, "entity") ?? std.json.Value.Null
+    let e1 = json_get(v1, "entity") ?? std.json.Value.Null
+    assert (json_str_field(e0, "id") ?? "") == "entity-a"
+    assert (json_str_field(e0, "title") ?? "") == "Alpha"
+    assert (json_get(e0, "tags") ?? std.json.Value.Null).encode() == "[\"t1\",\"t2\"]"
+    assert (json_get(e0, "score") ?? std.json.Value.Null).encode() == "7"
+    assert (json_get(v0, "createdAt") ?? std.json.Value.Null).encode() == "100"
+
+    assert (json_str_field(e1, "id") ?? "") == "entity-b"
+    assert (json_str_field(e1, "title") ?? "") == "Beta"
+    assert (json_get(e1, "tags") ?? std.json.Value.Null).encode() == "[\"t0\"]"
+    assert (json_get(e1, "score") ?? std.json.Value.Null).encode() == "3"
+    assert (json_get(v1, "createdAt") ?? std.json.Value.Null).encode() == "0"
+
+    let cv = bkp_json(configs[0])
+    assert !(cv is .Null)
+    assert (json_str_field(cv, "appId") ?? "") == "app-1"
+    assert (json_str_field(cv, "backupAt") ?? "") == "2026-01-01T00:00:00Z"
+    assert (json_str_field(cv, "isn") ?? "") == "isn-1"
+    assert (json_str_field(cv, "title") ?? "") == "Test Backup"
+    assert (json_str_field(cv, "description") ?? "") == "Test backup"
+    let counts = json_get(cv, "counts") ?? std.json.Value.Null
+    assert counts.encode() == "{\"goal\":2}"
+    assert (json_get(cv, "tripleCount") ?? std.json.Value.Null).encode() == "9"
+
+    let schema = json_get(cv, "schema") ?? std.json.Value.Null
+    let entities = json_get(schema, "entities") ?? std.json.Value.Null
+    let goal = json_get(entities, "goal") ?? std.json.Value.Null
+    let attrs = json_get(goal, "attrs") ?? std.json.Value.Null
+    assert (json_get(attrs, "id")).is_none()
+    let title_def = json_get(attrs, "title") ?? std.json.Value.Null
+    assert title_def.encode() == "{\"valueType\":\"any\",\"config\":{\"unique\":false,\"indexed\":true}}"
+    let score_def = json_get(attrs, "score") ?? std.json.Value.Null
+    assert score_def.encode() == "{\"valueType\":\"any\",\"config\":{\"unique\":false,\"indexed\":false},\"required\":true}"
+
+    let links = json_get(schema, "links") ?? std.json.Value.Null
+    let link = json_get(links, "goalTags") ?? std.json.Value.Null
+    let fwd = json_get(link, "forward") ?? std.json.Value.Null
+    let rev = json_get(link, "reverse") ?? std.json.Value.Null
+    assert (json_str_field(fwd, "on") ?? "") == "goal"
+    assert (json_str_field(fwd, "label") ?? "") == "tags"
+    assert (json_str_field(fwd, "has") ?? "") == "many"
+    assert (json_str_field(rev, "on") ?? "") == "tag"
+    assert (json_str_field(rev, "label") ?? "") == "goals"
+    assert (json_str_field(rev, "has") ?? "") == "one"
+}
+
+@tag("postgres")
+test "postgres backup export loads app emits config and matches schema columns" {
+    provide { std.sys.Host } {
+        let storage = bkp_open_storage()?
+        defer Storage.close(move storage)
+        let aid = bkp_new_uuid()?
+        defer bkp_cleanup_app(mut storage, aid)?
+
+        let attr_title = bkp_new_uuid()?
+        let ident_title = bkp_new_uuid()?
+        let attr_tags = bkp_new_uuid()?
+        let ident_tags = bkp_new_uuid()?
+        let ident_goals = bkp_new_uuid()?
+        let entity = bkp_new_uuid()?
+
+        let a_title = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let a_tags = Attr {
+            id: attr_tags.clone(),
+            value_type: .Ref,
+            cardinality: .Many,
+            forward: Ident { id: ident_tags.clone(), etype: "goal".clone(), label: "tags".clone() },
+            reverse: .Some(Ident { id: ident_goals.clone(), etype: "tag".clone(), label: "goals".clone() }),
+            unique: true,
+            index: false,
+            required: false,
+            inferred_types: [],
+        }
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [a_title.clone(), a_tags.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: entity.clone(), a: attr_title.clone(), v: bkp_json("\"Stopa\""), t: 1 },
+                Triple { e: entity.clone(), a: attr_tags.clone(), v: bkp_json("\"t1\""), t: 2 },
+            ],
+            triples_delete: [],
+        }
+        let result = Storage.commit_plan(mut storage, aid.clone(), plan)?
+        assert result.tx_id > 0
+
+        let snap = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        assert snap.triples.len() == 2
+
+        let created: Map<str, i64> = Map.new()
+        created.insert(entity.clone(), 12345)
+        let config = BackupConfig {
+            app_id: aid.clone(),
+            backup_id: "backup-pg".clone(),
+            title: "PG Backup".clone(),
+            description: "".clone(),
+            backup_at: "2026-01-01T00:00:00Z".clone(),
+            isn: "isn-pg".clone(),
+            entity_created_at: created,
+        }
+        let lines: Vec<str> = []
+        let etypes: Vec<str> = []
+        let configs: Vec<str> = []
+        let summary = export_app(snap, config, { line, etype => {
+            lines.push(line.clone())
+            etypes.push(etype.clone())
+        } }, { cfg => {
+            configs.push(cfg.clone())
+        } })
+
+        assert summary.entity_count == 1
+        assert summary.triple_count == 2
+        assert lines.len() == 1
+        assert etypes.len() == 1
+        assert etypes[0] == "goal"
+        assert configs.len() == 1
+        assert summary.config_json == configs[0]
+
+        let lv = bkp_json(lines[0])
+        assert !(lv is .Null)
+        let ev = json_get(lv, "entity") ?? std.json.Value.Null
+        assert (json_str_field(ev, "title") ?? "") == "Stopa"
+        assert (json_get(ev, "tags") ?? std.json.Value.Null).encode() == "[\"t1\"]"
+        assert (json_get(lv, "createdAt") ?? std.json.Value.Null).encode() == "12345"
+
+        let cv = bkp_json(configs[0])
+        assert !(cv is .Null)
+        assert (json_str_field(cv, "appId") ?? "") == aid
+        assert (json_str_field(cv, "description") ?? "") == "Automated Daily Snapshot"
+        let schema = json_get(cv, "schema") ?? std.json.Value.Null
+        let links = json_get(schema, "links") ?? std.json.Value.Null
+        assert (json_get(links, "goalTags")).is_some()
+
+        let app_backups_cols = bkp_q_text(mut storage, "SELECT count(*)::text FROM information_schema.columns WHERE table_schema='public' AND table_name='app_backups' AND column_name IN ('files_size','db_size','uncompressed_size','isn','storage_prefix','deletion_marked_at')", [], 861)?
+        assert app_backups_cols == "6"
+        let app_backups_sizes = bkp_q_text(mut storage, "SELECT count(*)::text FROM information_schema.columns WHERE table_schema='public' AND table_name='app_backups' AND column_name='sizes'", [], 862)?
+        assert app_backups_sizes == "0"
+        let backup_jobs_machine = bkp_q_text(mut storage, "SELECT count(*)::text FROM information_schema.columns WHERE table_schema='public' AND table_name='backup_jobs' AND column_name='machine_id'", [], 863)?
+        assert backup_jobs_machine == "1"
+        let backup_jobs_app = bkp_q_text(mut storage, "SELECT count(*)::text FROM information_schema.columns WHERE table_schema='public' AND table_name='backup_jobs' AND column_name='app_id'", [], 864)?
+        assert backup_jobs_app == "0"
+        let app_backup_jobs_cols = bkp_q_text(mut storage, "SELECT count(*)::text FROM information_schema.columns WHERE table_schema='public' AND table_name='app_backup_jobs' AND column_name IN ('app_backup_id','worker_id','work_estimate','work_completed')", [], 865)?
+        assert app_backup_jobs_cols == "4"
+        let app_backup_jobs_legacy = bkp_q_text(mut storage, "SELECT count(*)::text FROM information_schema.columns WHERE table_schema='public' AND table_name='app_backup_jobs' AND column_name IN ('backup_id','owner')", [], 866)?
+        assert app_backup_jobs_legacy == "0"
+    }
+}

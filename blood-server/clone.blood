@@ -1,0 +1,32 @@
+namespace instant_blood
+
+@derive(Eq, Show)
+pub enum CloneError { Config { message: str }, Database { message: str } }
+
+// Local/test clone contract. It represents a read-only connection pool against
+// the source database; copy-on-write Aurora orchestration is intentionally
+// deferred to the operations milestone (see specs/storage.md).
+pub struct CloneConfig { pub source_url: str }
+pub struct CloneHandle { pub id: str, pub read_only: bool, pub source_url: str }
+
+// Logical restore is separate: clone never remints app-owned IDs.
+pub fn create_read_clone(config: CloneConfig) -> CloneHandle needs { std.sys.Random } fails { CloneError } {
+    let _ = pg.Config.from_url(config.source_url) catch { e => fail .Config { message: std.text.show(e) } }
+    let id = std.Uuid.v4() catch { e => fail .Config { message: std.text.show(e) } }
+    let id_text = id.text()
+    CloneHandle { id: id_text, read_only: true, source_url: config.source_url.clone() }
+}
+
+pub fn open_read_pool(clone: CloneHandle) -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CloneError } {
+    let storage = Storage.open_read_only(StorageConfig { url: clone.source_url.clone() }) catch {
+        StorageError.Config { message } => fail .Config { message },
+        StorageError.Database { message } => fail .Database { message },
+        StorageError.Constraint { message } => fail .Database { message },
+        StorageError.Codec { message } => fail .Database { message },
+    }
+    storage
+}
+
+// Local clones hold no external database resources; the caller closes any pool
+// returned by open_read_pool with Storage.close.
+pub fn delete_clone(clone: CloneHandle) {}

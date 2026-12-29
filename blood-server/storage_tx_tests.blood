@@ -1,0 +1,528 @@
+namespace instant_blood
+
+const TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+
+fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn test_json_str(s: str) -> std.json.Value {
+    std.json.Value.parse(s) ?? std.json.Value.Null
+}
+
+fn test_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL" },
+    }
+}
+
+fn q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = test_row_text(row, 0)?
+    }
+    out
+}
+
+fn q_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn cleanup_app(mut storage: Storage, app_id: str) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    q_exec(mut storage, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 301)?
+}
+
+fn open_test_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: TEST_DATABASE_URL })?
+}
+
+@tag("postgres")
+test "postgres first commit persists attrs idents triples atomically and durable tx" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let aid = new_uuid()?
+        defer cleanup_app(mut storage, aid)?
+
+        let aid_u = try { pg.decode_uuid(aid)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_title = new_uuid()?
+        let ident_title = new_uuid()?
+        let attr_tags = new_uuid()?
+        let ident_tags = new_uuid()?
+        let ident_tag_reverse = new_uuid()?
+        let entity = new_uuid()?
+
+        let a_title = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let a_tags = Attr {
+            id: attr_tags.clone(),
+            value_type: .Ref,
+            cardinality: .Many,
+            forward: Ident { id: ident_tags.clone(), etype: "goal".clone(), label: "tags".clone() },
+            reverse: .Some(Ident { id: ident_tag_reverse.clone(), etype: "tag".clone(), label: "goals".clone() }),
+            unique: true,
+            index: false,
+            required: false,
+            inferred_types: [],
+        }
+        let stopa = test_json_str("\"Stopa\"")
+        let tag1 = test_json_str("\"t1\"")
+        let t_title = Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 1 }
+        let t_tag = Triple { e: entity.clone(), a: attr_tags.clone(), v: tag1.clone(), t: 2 }
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [a_title.clone(), a_tags.clone()],
+            attrs_delete: [],
+            triples_upsert: [t_title.clone(), t_tag.clone()],
+            triples_delete: [],
+        }
+        let result = Storage.commit_plan(mut storage, aid.clone(), plan)?
+        assert result.app_id == aid
+        assert result.tx_id > 0
+
+        let aid_u2 = aid_u
+        let app_count = q_text(mut storage, "SELECT count(*)::text FROM apps WHERE id=$1", [pg.Param.uuid(aid_u)], 302)?
+        assert app_count == "1"
+        let tx_count = q_text(mut storage, "SELECT count(*)::text FROM transactions WHERE app_id=$1 AND id=$2::bigint", [pg.Param.uuid(aid_u2), pg.Param.text(std.text.show(result.tx_id))], 303)?
+        assert tx_count == "1"
+        let attr_count = q_text(mut storage, "SELECT count(*)::text FROM attrs WHERE app_id=$1", [pg.Param.uuid(aid_u2)], 304)?
+        assert attr_count == "2"
+        let ident_count = q_text(mut storage, "SELECT count(*)::text FROM idents WHERE app_id=$1", [pg.Param.uuid(aid_u2)], 305)?
+        assert ident_count == "3"
+        let rev_count = q_text(mut storage, "SELECT count(*)::text FROM attrs WHERE app_id=$1 AND reverse_ident=$2", [pg.Param.uuid(aid_u2), pg.Param.uuid(try { pg.decode_uuid(ident_tag_reverse)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } })], 306)?
+        assert rev_count == "1"
+        let fwd_rev_count = q_text(mut storage, "SELECT count(*)::text FROM idents WHERE app_id=$1 AND id=$2", [pg.Param.uuid(aid_u2), pg.Param.uuid(try { pg.decode_uuid(ident_tag_reverse)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } })], 307)?
+        assert fwd_rev_count == "1"
+
+        let entity_u = try { pg.decode_uuid(entity)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let title_u = try { pg.decode_uuid(attr_title)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let tags_u = try { pg.decode_uuid(attr_tags)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let stopa_md5 = q_text(mut storage, "SELECT value_md5 FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u2), pg.Param.uuid(entity_u), pg.Param.uuid(title_u)], 308)?
+        assert stopa_md5 == "d9beab677fefb1bb874e6894f92ff8ef"
+        let title_flags = q_text(mut storage, "SELECT ea::int::text || ',' || eav::int::text || ',' || av::int::text || ',' || ave::int::text || ',' || vae::int::text || ',' || t::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u2), pg.Param.uuid(entity_u), pg.Param.uuid(title_u)], 309)?
+        assert title_flags == "1,0,0,1,0,1"
+        let tag_flags = q_text(mut storage, "SELECT ea::int::text || ',' || eav::int::text || ',' || av::int::text || ',' || ave::int::text || ',' || vae::int::text || ',' || t::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u2), pg.Param.uuid(entity_u), pg.Param.uuid(tags_u)], 310)?
+        assert tag_flags == "0,1,1,0,1,2"
+    }
+}
+
+@tag("postgres")
+test "postgres incremental plan deletes upserts and keeps unchanged triple" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let aid = new_uuid()?
+        defer cleanup_app(mut storage, aid)?
+
+        let aid_u = try { pg.decode_uuid(aid)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_title = new_uuid()?
+        let attr_tags = new_uuid()?
+        let ident_title = new_uuid()?
+        let ident_tags = new_uuid()?
+        let entity = new_uuid()?
+
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let tags_attr = Attr {
+            id: attr_tags.clone(),
+            value_type: .Ref,
+            cardinality: .Many,
+            forward: Ident { id: ident_tags.clone(), etype: "goal".clone(), label: "tags".clone() },
+            reverse: .None,
+            unique: true,
+            index: false,
+            required: false,
+            inferred_types: [],
+        }
+        let stopa = test_json_str("\"Stopa\"")
+        let joe = test_json_str("\"Joe\"")
+        let old_tag = test_json_str("\"old\"")
+        let keep_tag = test_json_str("\"keep\"")
+        let new_tag = test_json_str("\"new\"")
+
+        let before = AppDb.new(aid.clone())
+        before.attrs.insert(title_attr.id.clone(), title_attr.clone())
+        before.attrs.insert(tags_attr.id.clone(), tags_attr.clone())
+        before.triples.push(Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 1 })
+        before.triples.push(Triple { e: entity.clone(), a: attr_tags.clone(), v: old_tag.clone(), t: 2 })
+        before.triples.push(Triple { e: entity.clone(), a: attr_tags.clone(), v: keep_tag.clone(), t: 3 })
+        let first = Storage.commit_plan(mut storage, aid.clone(), TransactionPlan.from_db(before))?
+
+        let title_attr2 = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: false,
+            required: false,
+            inferred_types: [],
+        }
+        let after_db = AppDb.new(aid.clone())
+        after_db.attrs.insert(title_attr2.id.clone(), title_attr2.clone())
+        after_db.attrs.insert(tags_attr.id.clone(), tags_attr.clone())
+        after_db.triples.push(Triple { e: entity.clone(), a: attr_title.clone(), v: joe.clone(), t: 10 })
+        after_db.triples.push(Triple { e: entity.clone(), a: attr_tags.clone(), v: keep_tag.clone(), t: 3 })
+        after_db.triples.push(Triple { e: entity.clone(), a: attr_tags.clone(), v: new_tag.clone(), t: 11 })
+
+        let before_db = AppDb.new(aid.clone())
+        before_db.attrs.insert(title_attr.id.clone(), title_attr.clone())
+        before_db.attrs.insert(tags_attr.id.clone(), tags_attr.clone())
+        before_db.triples.push(Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 1 })
+        before_db.triples.push(Triple { e: entity.clone(), a: attr_tags.clone(), v: old_tag.clone(), t: 2 })
+        before_db.triples.push(Triple { e: entity.clone(), a: attr_tags.clone(), v: keep_tag.clone(), t: 3 })
+
+        let delta = TransactionPlan.between(before_db, after_db)
+        assert delta.attrs_upsert.len() == 1
+        assert delta.attrs_delete.len() == 0
+        assert delta.triples_upsert.len() == 2
+        assert delta.triples_delete.len() == 2
+        let second = Storage.commit_plan(mut storage, aid.clone(), delta)?
+        assert second.tx_id > first.tx_id
+
+        let tx_count = q_text(mut storage, "SELECT count(*)::text FROM transactions WHERE app_id=$1", [pg.Param.uuid(aid_u)], 320)?
+        assert tx_count == "2"
+        let triple_count = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1", [pg.Param.uuid(aid_u)], 321)?
+        assert triple_count == "3"
+        let entity_u = try { pg.decode_uuid(entity)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let title_u = try { pg.decode_uuid(attr_title)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let tags_u = try { pg.decode_uuid(attr_tags)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let joe_md5 = q_text(mut storage, "SELECT value_md5 FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(title_u)], 322)?
+        assert joe_md5 == "55f6507b8e39426e7d559db45ab1fdd0"
+        let title_flags = q_text(mut storage, "SELECT ea::int::text || ',' || eav::int::text || ',' || av::int::text || ',' || ave::int::text || ',' || vae::int::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(title_u)], 323)?
+        assert title_flags == "1,0,0,0,0"
+        let kept_t = q_text(mut storage, "SELECT t::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3 AND value_md5=md5($4)", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(tags_u), pg.Param.text("\"keep\"")], 324)?
+        assert kept_t == "3"
+        let stopa_gone = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3 AND value_md5=md5($4)", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(title_u), pg.Param.text("\"Stopa\"")], 325)?
+        assert stopa_gone == "0"
+        let old_gone = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3 AND value_md5=md5($4)", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(tags_u), pg.Param.text("\"old\"")], 326)?
+        assert old_gone == "0"
+    }
+}
+
+@tag("postgres")
+test "postgres failed plan rolls back all writes and maps constraint error" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let aid = new_uuid()?
+        defer cleanup_app(mut storage, aid)?
+
+        let aid_u = try { pg.decode_uuid(aid)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_title = new_uuid()?
+        let ident_title = new_uuid()?
+        let entity = new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let stopa = test_json_str("\"Stopa\"")
+        let initial = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 1 }],
+            triples_delete: [],
+        }
+        let first = Storage.commit_plan(mut storage, aid.clone(), initial)?
+
+        let changed_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: false,
+            required: false,
+            inferred_types: [],
+        }
+        let bad_attr_id = new_uuid()?
+        let bad_attr = Attr {
+            id: bad_attr_id.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: new_uuid()?, etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: false,
+            required: false,
+            inferred_types: [],
+        }
+        let bad_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [changed_attr.clone(), bad_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [],
+            triples_delete: [TripleKey { e: entity.clone(), a: attr_title.clone(), v: stopa.clone() }],
+        }
+        let failed = try {
+            let _ = Storage.commit_plan(mut storage, aid.clone(), bad_plan)?
+            false
+        } catch {
+            StorageError.Constraint { .. } => true
+            _ => false
+        }
+        assert failed
+
+        let entity_u = try { pg.decode_uuid(entity)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let title_u = try { pg.decode_uuid(attr_title)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let triple_count = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(title_u)], 340)?
+        assert triple_count == "1"
+        let md5_val = q_text(mut storage, "SELECT value_md5 FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(title_u)], 341)?
+        assert md5_val == "d9beab677fefb1bb874e6894f92ff8ef"
+        let flags = q_text(mut storage, "SELECT ave::int::text || ',' || t::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(title_u)], 342)?
+        assert flags == "1,1"
+        let indexed = q_text(mut storage, "SELECT is_indexed::int::text FROM attrs WHERE app_id=$1 AND id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(title_u)], 343)?
+        assert indexed == "1"
+        let attr_count = q_text(mut storage, "SELECT count(*)::text FROM attrs WHERE app_id=$1", [pg.Param.uuid(aid_u)], 344)?
+        assert attr_count == "1"
+        let ident_count = q_text(mut storage, "SELECT count(*)::text FROM idents WHERE app_id=$1", [pg.Param.uuid(aid_u)], 345)?
+        assert ident_count == "1"
+        let tx_count = q_text(mut storage, "SELECT count(*)::text FROM transactions WHERE app_id=$1", [pg.Param.uuid(aid_u)], 346)?
+        assert tx_count == "1"
+        let same_tx = q_text(mut storage, "SELECT count(*)::text FROM transactions WHERE app_id=$1 AND id=$2::bigint", [pg.Param.uuid(aid_u), pg.Param.text(std.text.show(first.tx_id))], 347)?
+        assert same_tx == "1"
+    }
+}
+
+@tag("postgres")
+test "postgres load_app round-trips attrs idents triples and durable tx id" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let aid = new_uuid()?
+        defer cleanup_app(mut storage, aid)?
+
+        let aid_u = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_title = new_uuid()?
+        let ident_title = new_uuid()?
+        let attr_tags = new_uuid()?
+        let ident_tags = new_uuid()?
+        let ident_tag_reverse = new_uuid()?
+        let entity = new_uuid()?
+
+        let a_title = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let a_tags = Attr {
+            id: attr_tags.clone(),
+            value_type: .Ref,
+            cardinality: .Many,
+            forward: Ident { id: ident_tags.clone(), etype: "goal".clone(), label: "tags".clone() },
+            reverse: .Some(Ident { id: ident_tag_reverse.clone(), etype: "tag".clone(), label: "goals".clone() }),
+            unique: true,
+            index: false,
+            required: true,
+            inferred_types: [],
+        }
+        let stopa = test_json_str("\"Stopa\"")
+        let t_title = Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 777777 }
+        let t_tag = Triple { e: entity.clone(), a: attr_tags.clone(), v: test_json_str("\"t1\""), t: 2 }
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [a_title.clone(), a_tags.clone()],
+            attrs_delete: [],
+            triples_upsert: [t_title.clone(), t_tag.clone()],
+            triples_delete: [],
+        }
+        let result = Storage.commit_plan(mut storage, aid.clone(), plan)?
+        let db_tx_id_text = q_text(mut storage, "SELECT COALESCE(MAX(id),0)::text FROM transactions WHERE app_id=$1", [pg.Param.uuid(aid_u)], 350)?
+        let db_tx_id = pg.decode_i64(db_tx_id_text) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        assert db_tx_id == result.tx_id
+
+        let snap = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        assert snap.app_id == aid
+        assert snap.tx_id == result.tx_id
+        assert snap.tx_id != 777777
+        assert snap.attrs.len() == 2
+        assert snap.triples.len() == 2
+
+        let saw_title = false
+        let saw_tags = false
+        for attr in snap.attrs {
+            if attr.id == attr_title {
+                saw_title = true
+                assert attr.value_type is .Blob
+                assert attr.cardinality is .One
+                assert !attr.unique
+                assert attr.index
+                assert !attr.required
+                assert attr.forward.id == ident_title
+                assert attr.forward.etype == "goal"
+                assert attr.forward.label == "title"
+                assert attr.reverse is .None
+            }
+            if attr.id == attr_tags {
+                saw_tags = true
+                assert attr.value_type is .Ref
+                assert attr.cardinality is .Many
+                assert attr.unique
+                assert !attr.index
+                assert attr.required
+                assert attr.forward.id == ident_tags
+                assert attr.forward.etype == "goal"
+                assert attr.forward.label == "tags"
+                match attr.reverse {
+                    .Some(rev) => {
+                        assert rev.id == ident_tag_reverse
+                        assert rev.etype == "tag"
+                        assert rev.label == "goals"
+                    },
+                    .None => fail StorageError.Codec { message: "expected reverse ident" },
+                }
+            }
+        }
+        assert saw_title
+        assert saw_tags
+
+        let saw_title_triple = false
+        let saw_tag_triple = false
+        for triple in snap.triples {
+            if triple.a == attr_title {
+                saw_title_triple = true
+                assert triple.e == entity
+                assert triple.v.encode() == stopa.encode()
+                assert triple.t == 777777
+            }
+            if triple.a == attr_tags {
+                saw_tag_triple = true
+                assert triple.e == entity
+                assert triple.v.encode() == test_json_str("\"t1\"").encode()
+                assert triple.t == 2
+            }
+        }
+        assert saw_title_triple
+        assert saw_tag_triple
+    }
+}
+
+@tag("postgres")
+test "postgres load_app returns none for unknown app and isolates apps" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let missing = new_uuid()?
+        assert Storage.load_app(mut storage, missing)?.is_none()
+
+        let aid_a = new_uuid()?
+        defer cleanup_app(mut storage, aid_a)?
+        let aid_b = new_uuid()?
+        defer cleanup_app(mut storage, aid_b)?
+
+        let attr_a = new_uuid()?
+        let ident_a = new_uuid()?
+        let entity_a = new_uuid()?
+        let plan_a = TransactionPlan {
+            app_id: aid_a.clone(),
+            attrs_upsert: [Attr {
+                id: attr_a.clone(),
+                value_type: .Blob,
+                cardinality: .One,
+                forward: Ident { id: ident_a.clone(), etype: "entity".clone(), label: "name".clone() },
+                reverse: .None,
+                unique: false,
+                index: false,
+                required: false,
+                inferred_types: [],
+            }],
+            attrs_delete: [],
+            triples_upsert: [Triple { e: entity_a.clone(), a: attr_a.clone(), v: test_json_str("\"A\""), t: 1 }],
+            triples_delete: [],
+        }
+        let tx_a = Storage.commit_plan(mut storage, aid_a.clone(), plan_a)?
+
+        let attr_b = new_uuid()?
+        let ident_b = new_uuid()?
+        let entity_b = new_uuid()?
+        let plan_b = TransactionPlan {
+            app_id: aid_b.clone(),
+            attrs_upsert: [Attr {
+                id: attr_b.clone(),
+                value_type: .Blob,
+                cardinality: .One,
+                forward: Ident { id: ident_b.clone(), etype: "entity".clone(), label: "title".clone() },
+                reverse: .None,
+                unique: false,
+                index: true,
+                required: false,
+                inferred_types: [],
+            }],
+            attrs_delete: [],
+            triples_upsert: [Triple { e: entity_b.clone(), a: attr_b.clone(), v: test_json_str("\"B\""), t: 5 }],
+            triples_delete: [],
+        }
+        let tx_b = Storage.commit_plan(mut storage, aid_b.clone(), plan_b)?
+
+        let snap_a = match Storage.load_app(mut storage, aid_a.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app A snapshot" },
+        }
+        assert snap_a.app_id == aid_a
+        assert snap_a.tx_id == tx_a.tx_id
+        assert snap_a.attrs.len() == 1
+        assert snap_a.attrs[0].id == attr_a
+        assert snap_a.attrs[0].forward.id == ident_a
+        assert snap_a.attrs[0].forward.etype == "entity"
+        assert snap_a.attrs[0].forward.label == "name"
+        assert snap_a.triples.len() == 1
+        assert snap_a.triples[0].a == attr_a
+        assert snap_a.triples[0].e == entity_a
+        assert snap_a.triples[0].v.encode() == test_json_str("\"A\"").encode()
+
+        let snap_b = match Storage.load_app(mut storage, aid_b.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app B snapshot" },
+        }
+        assert snap_b.app_id == aid_b
+        assert snap_b.tx_id == tx_b.tx_id
+        assert snap_b.attrs.len() == 1
+        assert snap_b.attrs[0].id == attr_b
+        assert snap_b.attrs[0].forward.id == ident_b
+        assert snap_b.attrs[0].forward.label == "title"
+        assert snap_b.triples.len() == 1
+        assert snap_b.triples[0].a == attr_b
+        assert snap_b.triples[0].e == entity_b
+        assert snap_b.triples[0].v.encode() == test_json_str("\"B\"").encode()
+    }
+}

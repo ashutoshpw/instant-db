@@ -14,13 +14,13 @@ The unmodified `@instantdb/core` client can connect, write, query, and receive l
 
 ## Storage
 
-This milestone keeps each app in process memory:
+PostgreSQL is the default runtime storage through the Blood adapter in `storage.blood`. Unit tests and deliberate local demos can opt into process-local memory with `INSTANT_BLOOD_IN_MEMORY=1`. The adapter uses the pinned Blood `pg` client, parameterized extended queries, an idempotent compatibility bootstrap, and one SQL transaction for snapshot commits. The bootstrap covers apps, attrs, idents, triples, backups and job tables, including the one-active-backup-job partial uniqueness rule. `storage_schema.blood` documents the reserved system-catalog ID.
 
-- Apps are created on first `init` for a UUID `app-id`
-- Attributes and triples live in maps/vectors inside that process
-- Restarting the server clears all data
+`Storage.open(StorageConfig { url })` accepts the same `postgres://` URL described in the milestone spec. `load_app` returns deleted-filtered rows and `commit_snapshot` rolls back all SQL writes on any error. The server uses PostgreSQL by default and requires `INSTANT_BLOOD_DB_URL`; set `INSTANT_BLOOD_IN_MEMORY=1` to opt out explicitly for unit tests and local demos.
 
-In-memory storage is the right fit for this milestone. Permissions, auth, durable storage, and the dashboard are out of scope, and Blood has no ready-made Postgres logical replication library. A later milestone can persist the same triple/attr model to Postgres or a local snapshot without changing the client protocol.
+`backup.blood` exposes a sink-based JSONL export and `app_backups` / backup-job CRUD. `restore.blood` validates destination ownership/collision, parses both upstream typed restore configs and Blood export configs, and restores attrs, idents, and triples in one transaction (reminting attr and ident UUIDs while preserving entity UUIDs; failed restores roll back completely). It also implements the `app_restore_jobs` lifecycle and upload staging at `<TMPDIR-or-/tmp>/instant-restore-uploads/<job-id>.zip`. The bootstrap's `app_restore_jobs` table mirrors upstream migration 123 except `org_id` has no foreign key to `orgs` (not created by this bootstrap) and `app_id` has no foreign key to `apps`, matching upstream; org restores remain rejected. The upstream `checked_data_type` schema metadata is accepted by the parser but has no Blood `Attr` field to persist.
+
+`clone.blood` provides the local read-only PostgreSQL clone interface; RDS orchestration is explicitly deferred.
 
 Every session is treated as admin. There is no permission check.
 
@@ -87,19 +87,31 @@ The integration test uses the published `@instantdb/core@1.0.67` package with no
 ./scripts/test.sh
 ```
 
-That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update.
+That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update. It also runs `restart.mjs`, which writes through the client, restarts the server against the same Postgres database, and verifies the data persisted.
+
+The sustained-load harness runs against a Postgres-backed server:
+
+```sh
+cd integration
+node memory.mjs
+```
+
+It writes a bounded working set through many transaction/query/subscription rounds, samples RSS/HWM and Postgres connection counts, writes `memory-report.json`, and fails on linear RSS growth or leaked connections.
 
 ## Memory
 
 On Blood 0.0.26 the default allocator can retain memory freed across threads. This server is single-threaded, which avoids that path.
 
-Measured on this tree with the default allocator: RSS was 2.3 MB at start, 4.0 MB after 400 inserts plus 800 updates of 50 live entities with one subscriber, and stayed flat after the load stopped. `scripts/run.sh` still sets `BLOOD_RT_NOCACHE=1` and preloads mimalloc when the library is present, which is the mitigation that fixed cross-thread retention in earlier Blood testing.
+Measured on this tree with the default in-memory capture: RSS was 2.3 MB at start, 4.0 MB after 400 inserts plus 800 updates of 50 live entities with one subscriber, and stayed flat after the load stopped.
+
+The Postgres-backed sustained-load harness (8 warmup + 32 measured rounds, 12 goals per round, 480 writes; `BLOOD_RT_NOCACHE=1` with mimalloc preload as in `scripts/run.sh`) stayed at 3.4 MB RSS with a 3.4 MB high-water mark, 0.0 KB/round RSS slope, and at most 1 Postgres connection. `scripts/run.sh` sets `BLOOD_RT_NOCACHE=1` and preloads mimalloc when the library is present, which is the mitigation that fixed cross-thread retention in earlier Blood testing.
 
 ## Not yet supported
 
 - Permissions / CEL rules
 - Auth (users, magic codes, guests, OAuth, refresh tokens)
-- Durable storage, WAL, logical replication, backups
+- WAL, logical replication, object-store backup workers, and RDS clone orchestration
+- Restoring the legacy non-UUID `server/resources/sample_triples/zeneca.json` export directly (it contains schema-meta rows and non-UUID ids; restore expects UUID entity/attr ids)
 - Dashboard and admin HTTP API
 - Presence, rooms, topics, streams, sync tables
 - Schema migrations and indexing jobs

@@ -1,0 +1,294 @@
+namespace instant_blood
+
+const SERVER_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+
+fn srv_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn srv_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: SERVER_TEST_DATABASE_URL })?
+}
+
+fn srv_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn srv_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "test storage slot is empty" },
+    }
+}
+
+fn srv_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn srv_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail .Codec { message: "unexpected NULL" },
+    }
+}
+
+fn srv_query_text_raw(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = srv_row_text(row, 0)?
+    }
+    out
+}
+
+fn srv_exec_raw(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn srv_query_text(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = srv_take(mut slot)?
+    let res: Result<str, StorageError> = try {
+        .Ok(srv_query_text_raw(mut s, sql, params, stmt)?)
+    } catch { e => .Err(e) }
+    srv_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn srv_commit(mut slot: Option<Storage>, app_id: str, plan: TransactionPlan) -> CommitResult needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = srv_take(mut slot)?
+    let res: Result<CommitResult, StorageError> = try {
+        .Ok(Storage.commit_plan(mut s, app_id, plan)?)
+    } catch { e => .Err(e) }
+    srv_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn srv_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let s = srv_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(srv_exec_raw(mut s, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 401)?)
+    } catch { e => .Err(e) }
+    srv_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+@tag("postgres")
+test "postgres server init loads persisted attrs and triples into fresh store" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(srv_open_storage()?)
+        defer srv_close_opt(move opt)
+        let aid = srv_new_uuid()?
+        defer srv_cleanup_app(mut opt, aid)?
+
+        let attr_title = srv_new_uuid()?
+        let ident_title = srv_new_uuid()?
+        let entity = srv_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let value = std.json.Value.parse("\"Persisted title\"") ?? std.json.Value.Null
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [Triple { e: entity.clone(), a: attr_title.clone(), v: value.clone(), t: 9 }],
+            triples_delete: [],
+        }
+        let committed = srv_commit(mut opt, aid.clone(), plan)?
+
+        let store = Store.new()
+        let session = Session.new("srv-sess-init")
+        let init_msg = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"e1\"}"
+        let result = handle_message_with_storage(mut store, mut session, init_msg, 10, mut opt)
+        assert result.replies.len() == 1
+        assert result.replies[0].contains("init-ok")
+        assert result.replies[0].contains(attr_title)
+        assert result.replies[0].contains("title")
+        assert result.refresh_app.is_none()
+
+        let db = match store.apps.lookup(aid.clone()) {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "fresh store did not load app" },
+        }
+        assert db.tx_id == committed.tx_id
+        assert db.attrs.len() == 1
+        assert db.attrs.contains(attr_title.clone())
+        assert db.triples.len() == 1
+        assert db.triples[0].e == entity
+        assert db.triples[0].a == attr_title
+        assert db.triples[0].v.encode() == value.encode()
+    }
+}
+
+@tag("postgres")
+test "postgres server transact persists durable tx id and reloads in fresh session" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(srv_open_storage()?)
+        defer srv_close_opt(move opt)
+        let aid = srv_new_uuid()?
+        defer srv_cleanup_app(mut opt, aid)?
+
+        let store = Store.new()
+        let session = Session.new("srv-sess-tx")
+        let init_msg = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"e1\"}"
+        let init_res = handle_message_with_storage(mut store, mut session, init_msg, 1, mut opt)
+        assert init_res.replies[0].contains("init-ok")
+
+        let attr_id = srv_new_uuid()?
+        let ident_id = srv_new_uuid()?
+        let entity = srv_new_uuid()?
+        let tx_msg = "{\"op\":\"transact\",\"client-event-id\":\"e2\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goals\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${entity}\",\"${attr_id}\",\"shipped\"]]}"
+        let tx_res = handle_message_with_storage(mut store, mut session, tx_msg, 2, mut opt)
+        assert tx_res.replies.len() == 1
+        assert tx_res.replies[0].contains("transact-ok")
+        match tx_res.refresh_app {
+            .Some(v) => assert v == aid,
+            .None => fail StorageError.Codec { message: "transact did not request refresh" },
+        }
+
+        let db = match store.apps.lookup(aid.clone()) {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "transact did not update store" },
+        }
+        assert db.tx_id > 0
+        assert db.attrs.len() == 1
+        assert db.triples.len() == 1
+        let durable_tx = db.tx_id
+        assert tx_res.replies[0].contains("\"tx-id\":${durable_tx}")
+
+        let aid_u = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let max_tx = srv_query_text(mut opt, "SELECT COALESCE(MAX(id),0)::text FROM transactions WHERE app_id=$1", [pg.Param.uuid(aid_u)], 410)?
+        assert max_tx == std.text.show(durable_tx)
+        let tx_count = srv_query_text(mut opt, "SELECT count(*)::text FROM transactions WHERE app_id=$1", [pg.Param.uuid(aid_u)], 411)?
+        assert tx_count == "1"
+
+        let fresh = Store.new()
+        let fresh_session = Session.new("srv-sess-fresh")
+        let fresh_init = handle_message_with_storage(mut fresh, mut fresh_session, init_msg, 3, mut opt)
+        assert fresh_init.replies[0].contains("init-ok")
+        assert fresh_init.replies[0].contains(attr_id)
+        let loaded = match fresh.apps.lookup(aid.clone()) {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "fresh session did not load app" },
+        }
+        assert loaded.tx_id == durable_tx
+        assert loaded.attrs.len() == 1
+        assert loaded.triples.len() == 1
+        assert loaded.triples[0].e == entity
+        assert loaded.triples[0].a == attr_id
+        let shipped = std.json.Value.parse("\"shipped\"") ?? std.json.Value.Null
+        assert loaded.triples[0].v.encode() == shipped.encode()
+    }
+}
+
+@tag("postgres")
+test "postgres server storage failure leaves store cache and database untouched" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(srv_open_storage()?)
+        defer srv_close_opt(move opt)
+        let aid = srv_new_uuid()?
+        defer srv_cleanup_app(mut opt, aid)?
+
+        let store = Store.new()
+        let session = Session.new("srv-sess-fail")
+        let init_msg = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"e1\"}"
+        handle_message_with_storage(mut store, mut session, init_msg, 1, mut opt)
+
+        let attr_ok = srv_new_uuid()?
+        let ident_ok = srv_new_uuid()?
+        let entity_ok = srv_new_uuid()?
+        let first_tx = "{\"op\":\"transact\",\"client-event-id\":\"e2\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${attr_ok}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_ok}\",\"goals\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${entity_ok}\",\"${attr_ok}\",\"before\"]]}"
+        let first_res = handle_message_with_storage(mut store, mut session, first_tx, 2, mut opt)
+        assert first_res.replies[0].contains("transact-ok")
+        let before = match store.apps.lookup(aid.clone()) {
+            .Some(v) => v.clone(),
+            .None => fail StorageError.Codec { message: "missing app before failing tx" },
+        }
+        assert before.tx_id > 0
+
+        let attr_bad_1 = srv_new_uuid()?
+        let ident_bad_1 = srv_new_uuid()?
+        let attr_bad_2 = srv_new_uuid()?
+        let ident_bad_2 = srv_new_uuid()?
+        // Two attrs share one (etype,label) identity pair: the model accepts it,
+        // but Postgres rejects the second ident row with app_ident_uq.
+        let bad_tx = "{\"op\":\"transact\",\"client-event-id\":\"e3\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${attr_bad_1}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_bad_1}\",\"goals\",\"dup\"],\"unique?\":false,\"index?\":false}],[\"add-attr\",{\"id\":\"${attr_bad_2}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_bad_2}\",\"goals\",\"dup\"],\"unique?\":false,\"index?\":false}]]}"
+        let bad_res = handle_message_with_storage(mut store, mut session, bad_tx, 3, mut opt)
+        assert bad_res.replies.len() == 1
+        assert bad_res.replies[0].contains("storage error")
+        assert !bad_res.replies[0].contains("transact-ok")
+        assert bad_res.refresh_app.is_none()
+        let err_v = std.json.Value.parse(bad_res.replies[0].clone()) ?? std.json.Value.Null
+        assert json_str_field(err_v.clone(), "op") == .Some("error")
+        assert json_str_field(err_v.clone(), "client-event-id") == .Some("e3")
+        let err_msg = json_str_field(err_v.clone(), "message") ?? ""
+        assert err_msg.contains("storage error")
+        let original = json_get(err_v, "original-event") ?? std.json.Value.Null
+        assert json_str_field(original, "op") == .Some("transact")
+
+        let after = match store.apps.lookup(aid.clone()) {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "store app disappeared after failure" },
+        }
+        assert after.tx_id == before.tx_id
+        assert after.attrs.len() == before.attrs.len()
+        assert after.triples.len() == before.triples.len()
+        assert !after.attrs.contains(attr_bad_1)
+        assert !after.attrs.contains(attr_bad_2)
+        assert after.triples[0].e == entity_ok
+        assert after.triples[0].a == attr_ok
+        let before_value = std.json.Value.parse("\"before\"") ?? std.json.Value.Null
+        assert after.triples[0].v.encode() == before_value.encode()
+
+        let aid_u = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let tx_count = srv_query_text(mut opt, "SELECT count(*)::text FROM transactions WHERE app_id=$1", [pg.Param.uuid(aid_u)], 420)?
+        assert tx_count == "1"
+        let attr_count = srv_query_text(mut opt, "SELECT count(*)::text FROM attrs WHERE app_id=$1", [pg.Param.uuid(aid_u)], 421)?
+        assert attr_count == "1"
+    }
+}
+
+test "in-memory server protocol still transacts without storage" {
+    provide { std.sys.Host } {
+        let store = Store.new()
+        let session = Session.new("srv-sess-memory")
+        let opt: Option<Storage> = Option.None<Storage>
+        defer srv_close_opt(move opt)
+        let init_res = handle_message_with_storage(mut store, mut session, r#"{"op":"init","app-id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","client-event-id":"e1"}"#, 1, mut opt)
+        assert init_res.replies[0].contains("init-ok")
+        let tx_res = handle_message_with_storage(mut store, mut session, r#"{"op":"transact","client-event-id":"e2","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","memory"]]}"#, 2, mut opt)
+        assert tx_res.replies[0].contains("transact-ok")
+        assert tx_res.replies[0].contains("\"tx-id\":1")
+        let db = match store.apps.lookup("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb") {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "missing in-memory app" },
+        }
+        assert db.tx_id == 1
+        assert db.triples.len() == 2
+    }
+}

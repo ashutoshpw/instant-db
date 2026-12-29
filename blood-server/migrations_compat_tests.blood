@@ -1,0 +1,119 @@
+namespace instant_blood
+
+// Compatibility tests against the upstream-migration schema in the dedicated
+// instant_blood_mig_test database.
+//
+// scripts/test.sh provisions this fresh database by applying every upstream
+// migration in server/resources/migrations/*.up.sql in numeric order.
+const MCT_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_mig_test?sslmode=disable"
+
+fn mct_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn mct_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL" },
+    }
+}
+
+fn mct_q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = mct_row_text(row, 0)?
+    }
+    out
+}
+
+fn mct_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn mct_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 791, .Auto)?; true } catch { _ => false }
+}
+
+fn mct_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: MCT_DATABASE_URL })?
+}
+
+@tag("postgres")
+test "postgres upstream migrations schema supports commit_plan and restore_app with bigint created_at" {
+    provide { std.sys.Host } {
+        let storage = mct_open_storage()?
+        defer Storage.close(move storage)
+
+        // Part 1: write path via Storage.commit_plan (1 attr + 1 triple).
+        let write_app = mct_new_uuid()?
+        defer mct_cleanup_app(mut storage, write_app.clone())
+        let write_aid = try { pg.decode_uuid(write_app.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_id = mct_new_uuid()?
+        let ident_id = mct_new_uuid()?
+        let entity_id = mct_new_uuid()?
+        let attr = Attr {
+            id: attr_id.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_id.clone(), etype: "note".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let value = std.json.Value.parse("\"compat\"") ?? std.json.Value.Null
+        let triple = Triple { e: entity_id.clone(), a: attr_id.clone(), v: value, t: 7 }
+        let plan = TransactionPlan {
+            app_id: write_app.clone(),
+            attrs_upsert: [attr],
+            attrs_delete: [],
+            triples_upsert: [triple],
+            triples_delete: [],
+        }
+        let committed = Storage.commit_plan(mut storage, write_app.clone(), plan)?
+        assert committed.tx_id > 0
+        let created_text = mct_q_text(mut storage, "SELECT created_at::text FROM triples WHERE app_id=$1", [pg.Param.uuid(write_aid)], 794)?
+        assert created_text.len() > 0
+        let created_val = std.text.parse_i64(created_text.clone()) catch { e => fail StorageError.Codec { message: "created_at is not bigint: ${created_text}" } }
+        assert created_val > 1000000000000
+        let row_count = mct_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1", [pg.Param.uuid(write_aid)], 795)?
+        assert row_count == "1"
+
+        // Part 2: restore_app with the zeneca fixture (byte-identical to the
+        // upstream dev-resources/zeneca-backup.zip fixture).
+        let restore_app_id = mct_new_uuid()?
+        defer mct_cleanup_app(mut storage, restore_app_id.clone())
+
+        let config_json = std.sys.Fs.read_text("test_resources/zeneca/config.json")?
+        let entity_types = ["$$users", "books", "bookshelves", "users"]
+        let files: Vec<RestoreEntityFile> = []
+        for etype in entity_types {
+            let path = "test_resources/zeneca/entities/${etype}.jsonl"
+            let lines = std.sys.Fs.read_text(path)?.lines()
+            files.push(RestoreEntityFile { etype: etype.clone(), lines })
+        }
+        let req = RestoreRequest {
+            config: RestoreConfig { app_id: restore_app_id.clone(), title: "mct-restored".clone(), creator_id: SYSTEM_CREATOR.clone(), org_id: .None },
+            config_json,
+            entity_files: files,
+            file_ids: [],
+        }
+        let summary = restore_app(mut storage, req)?
+        assert summary.app_id == restore_app_id
+        assert summary.entity_count == 441
+        assert summary.triple_count == 2855
+        assert summary.attr_count > 0
+
+        let snapshot = Storage.load_app(mut storage, restore_app_id.clone())? ?? fail StorageError.Codec { message: "restored app missing" }
+        assert snapshot.triples.len() == 2855
+
+        let restore_aid = try { pg.decode_uuid(restore_app_id.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let triple_total = mct_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1", [pg.Param.uuid(restore_aid)], 797)?
+        assert triple_total == "2855"
+        let positive_ms = mct_q_text(mut storage, "SELECT count(*) FILTER (WHERE created_at IS NOT NULL AND created_at > 1000000000000)::text FROM triples WHERE app_id=$1", [pg.Param.uuid(restore_aid)], 798)?
+        assert positive_ms != "0"
+    }
+}

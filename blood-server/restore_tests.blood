@@ -1,0 +1,588 @@
+namespace instant_blood
+
+// Restore core tests. Slice 1 covers config parsing for both the upstream
+// fixture shape and the Blood export shape, ID reminting, and validation.
+
+fn rst_find_blob(s: RestoreSchema, etype: str, label: str) -> Option<Attr> {
+    let i: u64 = 0
+    while i < s.attrs.len() {
+        let a = s.attrs[i].clone()
+        if a.value_type is .Blob && a.forward.etype == etype && a.forward.label == label {
+            return .Some(a)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn rst_find_ref(s: RestoreSchema, etype: str, label: str) -> Option<Attr> {
+    let i: u64 = 0
+    while i < s.attrs.len() {
+        let a = s.attrs[i].clone()
+        if a.value_type is .Ref && a.forward.etype == etype && a.forward.label == label {
+            return .Some(a)
+        }
+        i += 1
+    }
+    .None
+}
+
+const RST_FIXTURE_CONFIG: str = "{\"title\":\"zeneca-typed\",\"counts\":{\"$$users\":4,\"books\":392,\"bookshelves\":45,\"users\":4},\"tripleCount\":2855,\"schema\":{\"entities\":{\"users\":{\"attrs\":{\"handle\":{\"valueType\":\"string\",\"config\":{\"unique\":true,\"indexed\":true}},\"email\":{\"valueType\":\"string\",\"config\":{\"unique\":false,\"indexed\":false}},\"createdAt\":{\"valueType\":\"date\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"books\":{\"attrs\":{\"title\":{\"valueType\":\"string\",\"config\":{\"unique\":false,\"indexed\":true}},\"pageCount\":{\"valueType\":\"number\",\"config\":{\"unique\":false,\"indexed\":false}},\"isbn13\":{\"valueType\":\"string\",\"config\":{\"unique\":true,\"indexed\":false}}}},\"bookshelves\":{\"attrs\":{\"name\":{\"valueType\":\"string\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"$$files\":{\"attrs\":{\"path\":{\"valueType\":\"string\",\"config\":{\"unique\":true,\"indexed\":true},\"required\":true},\"url\":{\"valueType\":\"string\",\"config\":{\"unique\":false,\"indexed\":false},\"required\":true}}},\"$$streams\":{\"attrs\":{\"done\":{\"valueType\":\"boolean\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"$$users\":{\"attrs\":{\"email\":{\"valueType\":\"string\",\"config\":{\"unique\":true,\"indexed\":true}}}}},\"links\":{\"usersBookshelves\":{\"forward\":{\"on\":\"users\",\"label\":\"bookshelves\",\"has\":\"many\"},\"reverse\":{\"on\":\"bookshelves\",\"label\":\"users\",\"has\":\"many\"}},\"bookshelvesBooks\":{\"forward\":{\"on\":\"bookshelves\",\"label\":\"books\",\"has\":\"many\"},\"reverse\":{\"on\":\"books\",\"label\":\"bookshelves\",\"has\":\"many\"}},\"$$streams$$files\":{\"forward\":{\"on\":\"$$streams\",\"label\":\"$$files\",\"has\":\"many\"},\"reverse\":{\"on\":\"$$files\",\"label\":\"$$stream\",\"has\":\"one\",\"onDelete\":\"cascade\"}},\"$$usersLinkedPrimaryUser\":{\"forward\":{\"on\":\"$$users\",\"label\":\"linkedPrimaryUser\",\"has\":\"one\",\"onDelete\":\"cascade\"},\"reverse\":{\"on\":\"$$users\",\"label\":\"linkedGuestUsers\",\"has\":\"many\"}}}}}"
+
+const RST_BLOOD_EXPORT_CONFIG: str = "{\"title\":\"blood-export\",\"counts\":{\"goal\":1},\"tripleCount\":3,\"schema\":{\"entities\":{\"goal\":{\"attrs\":{\"title\":{\"valueType\":\"any\",\"config\":{\"unique\":false,\"indexed\":true}},\"score\":{\"valueType\":\"any\",\"config\":{\"unique\":true,\"indexed\":false,\"required\":true}}}}},\"links\":{\"goalTags\":{\"forward\":{\"on\":\"goal\",\"label\":\"tags\",\"has\":\"many\",\"required\":true},\"reverse\":{\"on\":\"tag\",\"label\":\"goals\",\"has\":\"one\"}}}}}"
+
+test "restore schema parses upstream typed config and remints ids" {
+    provide { std.sys.Host } {
+        let s = parse_restore_schema(RST_FIXTURE_CONFIG)?
+        assert s.title == "zeneca-typed"
+        assert s.triple_count == 2855
+    
+        // Every referenced entity gets an implicit id attr.
+        for et in ["users", "books", "bookshelves", "$$files", "$$streams", "$$users"] {
+            let id_a = rst_find_blob(s, et, "id") ?? fail RestoreError.Internal { message: "missing id attr" }
+            assert id_a.unique
+            assert id_a.index
+            assert id_a.required == !std.text.starts_with(et, "$")
+            assert id_a.cardinality is .One
+            assert id_a.reverse.is_none()
+            assert s.id_attrs.lookup(et) == .Some(id_a.id)
+        }
+    
+        let handle = rst_find_blob(s, "users", "handle") ?? fail RestoreError.Internal { message: "missing handle" }
+        assert handle.unique
+        assert handle.index
+        assert !handle.required
+        let books_author = rst_find_blob(s, "books", "title") ?? fail RestoreError.Internal { message: "missing title" }
+        assert books_author.index
+        assert !books_author.unique
+        let isbn = rst_find_blob(s, "books", "isbn13") ?? fail RestoreError.Internal { message: "missing isbn" }
+        assert isbn.unique
+        assert !isbn.index
+        let path = rst_find_blob(s, "$$files", "path") ?? fail RestoreError.Internal { message: "missing path" }
+        assert path.required
+        assert path.unique
+        let url = rst_find_blob(s, "$$files", "url") ?? fail RestoreError.Internal { message: "missing url" }
+        assert url.required
+        assert !url.unique
+    
+        let lib = rst_find_ref(s, "users", "bookshelves") ?? fail RestoreError.Internal { message: "missing usersBookshelves" }
+        assert lib.cardinality is .Many
+        assert !lib.unique
+        assert lib.reverse.is_some()
+        let rev = lib.reverse ?? fail RestoreError.Internal { message: "missing reverse" }
+        assert rev.etype == "bookshelves" && rev.label == "users"
+    
+        let files = rst_find_ref(s, "$$streams", "$$files") ?? fail RestoreError.Internal { message: "missing $$streams$$files" }
+        assert files.cardinality is .Many
+        assert files.unique
+        let files_rev = files.reverse ?? fail RestoreError.Internal { message: "missing files reverse" }
+        assert files_rev.etype == "$$files" && files_rev.label == "$$stream"
+    
+        let primary = rst_find_ref(s, "$$users", "linkedPrimaryUser") ?? fail RestoreError.Internal { message: "missing linkedPrimaryUser" }
+        assert primary.cardinality is .One
+        assert !primary.unique
+    
+        // All attr and ident ids are freshly minted and unique.
+        let attr_ids: Map<str, bool> = Map.new()
+        let ident_ids: Map<str, bool> = Map.new()
+        let i: u64 = 0
+        while i < s.attrs.len() {
+            let a = s.attrs[i]
+            assert attr_ids.lookup(a.id).is_none()
+            assert ident_ids.lookup(a.forward.id).is_none()
+            attr_ids.insert(a.id.clone(), true)
+            ident_ids.insert(a.forward.id.clone(), true)
+            match a.reverse {
+                .Some(r) => {
+                    assert ident_ids.lookup(r.id).is_none()
+                    ident_ids.insert(r.id.clone(), true)
+                }
+                .None => {}
+            }
+            i += 1
+        }
+    
+        let again = parse_restore_schema(RST_FIXTURE_CONFIG)?
+        let original_id = s.id_attrs.lookup("users") ?? fail RestoreError.Internal { message: "missing users id" }
+        let second_id = again.id_attrs.lookup("users") ?? fail RestoreError.Internal { message: "missing users id" }
+        assert original_id != second_id
+    }
+}
+
+test "restore schema parses Blood export config shape" {
+    provide { std.sys.Host } {
+        let s = parse_restore_schema(RST_BLOOD_EXPORT_CONFIG)?
+        assert s.title == "blood-export"
+        assert s.triple_count == 3
+        let id_a = rst_find_blob(s, "goal", "id") ?? fail RestoreError.Internal { message: "missing goal id" }
+        assert id_a.unique
+        let title = rst_find_blob(s, "goal", "title") ?? fail RestoreError.Internal { message: "missing title" }
+        assert !title.unique
+        assert title.index
+        let score = rst_find_blob(s, "goal", "score") ?? fail RestoreError.Internal { message: "missing score" }
+        assert score.unique
+        assert score.required
+        let tag_id = rst_find_blob(s, "tag", "id") ?? fail RestoreError.Internal { message: "missing tag id" }
+        assert tag_id.unique
+        let tags = rst_find_ref(s, "goal", "tags") ?? fail RestoreError.Internal { message: "missing tags" }
+        assert tags.cardinality is .Many
+        assert tags.unique
+        assert tags.required
+        let rev = tags.reverse ?? fail RestoreError.Internal { message: "missing tags reverse" }
+        assert rev.etype == "tag" && rev.label == "goals"
+    }
+}
+
+test "restore schema rejects malformed config" {
+    provide { std.sys.Host } {
+        assert (try { parse_restore_schema("not json")?; false } catch { _ => true })
+        assert (try { parse_restore_schema("{}")?; false } catch { _ => true })
+        assert (try { parse_restore_schema("{\"schema\":{\"entities\":{},\"links\":{},\"bad\":1}}")?; true } catch { _ => false })
+    }
+}
+
+test "restore validation rejects existing destination and missing identifiers" {
+    let ok = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "creator-1".clone(), org_id: .None }
+    validate_restore(ok.clone(), false)?
+
+    let existing = try { validate_restore(ok.clone(), true)?; false } catch { e => match e { .ExistingDestination => true, _ => false } }
+    assert existing
+
+    let no_app = RestoreConfig { app_id: "".clone(), title: "t".clone(), creator_id: "creator-1".clone(), org_id: .None }
+    let bad1 = try { validate_restore(no_app, false)?; false } catch { e => match e { .InvalidConfig { message } => std.text.contains(message, "required"), _ => false } }
+    assert bad1
+
+    let no_creator = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "".clone(), org_id: .None }
+    let bad2 = try { validate_restore(no_creator, false)?; false } catch { e => match e { .InvalidConfig { .. } => true, _ => false } }
+    assert bad2
+}
+
+
+const RST_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+
+fn rst_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn rst_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: RST_TEST_DATABASE_URL })?
+}
+
+fn rst_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 661, .Auto)?; true } catch { _ => false }
+}
+
+fn rst_cleanup_creator(mut storage: Storage, creator_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let cid = pg.decode_uuid(creator_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1", [pg.Param.uuid(cid)], 662, .Auto)?; true } catch { _ => false }
+}
+
+@tag("postgres")
+test "postgres restore round-trips zeneca fixture schema and triples" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let creator_id = rst_new_uuid()?
+        let app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, app_id.clone())
+        defer rst_cleanup_creator(mut storage, creator_id.clone())
+        let cid = pg.decode_uuid(creator_id.clone())?
+        let _ = storage.conn.exec("INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(cid), pg.Param.text("rst-${creator_id}@test.invalid".clone())], 650, .Auto)?
+        let config_json = std.sys.Fs.read_text("test_resources/zeneca/config.json")?
+        let entity_types = ["$$users", "books", "bookshelves", "users"]
+        let files: Vec<RestoreEntityFile> = []
+        let fixture_lines: i64 = 0
+        let fixture_ids: Map<str, bool> = Map.new()
+        for etype in entity_types {
+            let path = "test_resources/zeneca/entities/${etype}.jsonl"
+            let text = std.sys.Fs.read_text(path)?
+            let lines = text.lines()
+            for line in lines {
+                fixture_lines += 1
+                let row = std.json.Value.parse(line.clone()) ?? fail RestoreError.Internal { message: "invalid fixture line" }
+                let ent = json_get(row, "entity") ?? std.json.Value.Null
+                let eid = (json_get(ent, "id") ?? std.json.Value.Null).as_str() ?? ""
+                fixture_ids.insert(eid, true)
+            }
+            files.push(RestoreEntityFile { etype: etype.clone(), lines })
+        }
+        // Upstream fixture: 445 JSONL lines across 4 entity types, but only 441
+        // unique entity ids because $users shares ids with users.
+        assert fixture_lines == 445
+        assert fixture_ids.len() == 441
+        let req = RestoreRequest {
+            config: RestoreConfig { app_id: app_id.clone(), title: "zeneca-restored".clone(), creator_id: creator_id.clone(), org_id: .None },
+            config_json,
+            entity_files: files,
+            file_ids: [],
+        }
+        let summary = restore_app(mut storage, req)?
+        assert summary.app_id == app_id
+        assert summary.entity_count == 441
+        assert summary.triple_count == 2855
+        assert summary.attr_count > 0
+
+        let snapshot = Storage.load_app(mut storage, app_id.clone())? ?? fail RestoreError.Internal { message: "restored app missing" }
+        assert snapshot.triples.len() == 2855
+        let preserved = "1c774801-bdb5-459b-bb04-07f7964a7e77"
+        let found_handle = false
+        let found_created = false
+        for tr in snapshot.triples {
+            if tr.e == preserved {
+                if tr.v.as_str() == .Some("stopa") { found_handle = true }
+                if tr.v.encode() == "\"2021-01-07 18:50:43.447955\"" { found_created = true }
+            }
+        }
+        assert found_handle
+        assert found_created
+
+        // Differential round trip: export the restored app and compare the
+        // emitted config counts and triple count with the upstream fixture.
+        let exported_lines: Vec<str> = []
+        let exported_etypes: Vec<str> = []
+        let exported_configs: Vec<str> = []
+        let exported_ids: Map<str, bool> = Map.new()
+        let created: Map<str, i64> = Map.new()
+        let export_summary = export_app(snapshot, BackupConfig {
+            app_id: app_id.clone(),
+            backup_id: rst_new_uuid()?,
+            title: "zeneca-exported".clone(),
+            description: "round trip".clone(),
+            backup_at: "2026-01-01T00:00:00Z".clone(),
+            isn: "0".clone(),
+            entity_created_at: created,
+        }, { line, etype => {
+            let row = std.json.Value.parse(line.clone()) ?? std.json.Value.Null
+            let ent = json_get(row, "entity") ?? std.json.Value.Null
+            let eid = (json_get(ent, "id") ?? std.json.Value.Null).as_str() ?? ""
+            exported_ids.insert(eid, true)
+            exported_lines.push(line.clone())
+            exported_etypes.push(etype.clone())
+        } }, { cfg => {
+            exported_configs.push(cfg.clone())
+        } })
+        assert export_summary.entity_count == 445
+        assert export_summary.triple_count == 2855
+        assert exported_lines.len() == 445
+        assert exported_ids.len() == 441
+        assert exported_configs.len() == 1
+        let etype_counts: Map<str, i64> = Map.new()
+        for et in exported_etypes {
+            let n = match etype_counts.lookup(et.clone()) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            etype_counts.insert(et.clone(), n + 1)
+        }
+        assert etype_counts.lookup("$$users") == .Some(4)
+        assert etype_counts.lookup("books") == .Some(392)
+        assert etype_counts.lookup("bookshelves") == .Some(45)
+        assert etype_counts.lookup("users") == .Some(4)
+        let out_cfg = std.json.Value.parse(exported_configs[0]) ?? fail RestoreError.Internal { message: "invalid exported config" }
+        let fix_cfg = std.json.Value.parse(std.sys.Fs.read_text("test_resources/zeneca/config.json")?) ?? fail RestoreError.Internal { message: "invalid fixture config" }
+        let out_triples = (json_get(out_cfg.clone(), "tripleCount") ?? std.json.Value.Null).as_i64()
+        let fix_triples = (json_get(fix_cfg.clone(), "tripleCount") ?? std.json.Value.Null).as_i64()
+        assert out_triples == .Some(2855)
+        assert out_triples == fix_triples
+        let out_counts = json_get(out_cfg, "counts") ?? std.json.Value.Null
+        let fix_counts = json_get(fix_cfg, "counts") ?? std.json.Value.Null
+        for et in ["$$users", "books", "bookshelves", "users"] {
+            let a = (json_get(out_counts.clone(), et.clone()) ?? std.json.Value.Null).as_i64()
+            let b = (json_get(fix_counts.clone(), et.clone()) ?? std.json.Value.Null).as_i64()
+            assert a.is_some() && a == b
+        }
+
+        let dup = RestoreRequest {
+            config: RestoreConfig { app_id: app_id.clone(), title: "dup".clone(), creator_id: creator_id.clone(), org_id: .None },
+            config_json: std.sys.Fs.read_text("test_resources/zeneca/config.json")?,
+            entity_files: [],
+            file_ids: [],
+        }
+        let is_existing = try { restore_app(mut storage, dup)?; false } catch { e => match e { .ExistingDestination => true, _ => false } }
+        assert is_existing
+
+    }
+}
+
+const RST_ARRAY_BLOB_CONFIG: str = "{\"title\":\"array-blob\",\"counts\":{},\"tripleCount\":4,\"schema\":{\"entities\":{\"item\":{\"attrs\":{\"meta\":{\"valueType\":\"any\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"tag\":{\"attrs\":{}}},\"links\":{\"itemTags\":{\"forward\":{\"on\":\"item\",\"label\":\"tags\",\"has\":\"many\"},\"reverse\":{\"on\":\"tag\",\"label\":\"items\",\"has\":\"one\"}}}}}"
+
+@tag("postgres")
+test "postgres restore preserves one-blob arrays and splits many links" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let creator_id = rst_new_uuid()?
+        let app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, app_id.clone())
+        defer rst_cleanup_creator(mut storage, creator_id.clone())
+        let cid = pg.decode_uuid(creator_id.clone())?
+        let _ = storage.conn.exec("INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(cid), pg.Param.text("rst-${creator_id}@test.invalid".clone())], 650, .Auto)?
+        let item_id = rst_new_uuid()?
+        let tag1 = rst_new_uuid()?
+        let tag2 = rst_new_uuid()?
+        let line = "{\"entity\":{\"id\":\"${item_id}\",\"meta\":[\"x\",\"y\"],\"tags\":[\"${tag1}\",\"${tag2}\"]},\"createdAt\":1000}"
+        let req = RestoreRequest {
+            config: RestoreConfig { app_id: app_id.clone(), title: "array-blob".clone(), creator_id: creator_id.clone(), org_id: .None },
+            config_json: RST_ARRAY_BLOB_CONFIG.clone(),
+            entity_files: [RestoreEntityFile { etype: "item".clone(), lines: [line] }],
+            file_ids: [],
+        }
+        let summary = restore_app(mut storage, req)?
+        assert summary.entity_count == 1
+        assert summary.triple_count == 4
+        let snapshot = Storage.load_app(mut storage, app_id.clone())? ?? fail RestoreError.Internal { message: "restored app missing" }
+        assert snapshot.triples.len() == 4
+        let found_array = false
+        let found_tag1 = false
+        let found_tag2 = false
+        for tr in snapshot.triples {
+            if tr.v.is_array() {
+                assert tr.v.len() == 2
+                found_array = true
+            }
+            if tr.v.as_str() == .Some(tag1.clone()) { found_tag1 = true }
+            if tr.v.as_str() == .Some(tag2.clone()) { found_tag2 = true }
+        }
+        assert found_array
+        assert found_tag1
+        assert found_tag2
+    }
+}
+
+fn rst_delete_restore_job(mut storage: Storage, job_id: str) -> () needs { std.sys.Net, std.sys.Poll } {
+    let jid = pg.decode_uuid(job_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM app_restore_jobs WHERE id=$1", [pg.Param.uuid(jid)], 663, .Auto)?; true } catch { _ => false }
+}
+
+fn rst_delete_restore_jobs_with_prefix(mut storage: Storage, prefix: str) -> () needs { std.sys.Net, std.sys.Poll } {
+    let _ = try { storage.conn.exec("DELETE FROM app_restore_jobs WHERE zip_path LIKE $1", [pg.Param.text("${prefix}%")], 664, .Auto)?; true } catch { _ => false }
+}
+
+fn rst_new_job(id: str, app_id: str, creator_id: Option<str>, zip_path: str) -> NewRestoreJob {
+    NewRestoreJob {
+        id: id.clone(),
+        app_id: app_id.clone(),
+        creator_id: creator_id.clone(),
+        org_id: .None,
+        title: .Some("rst job".clone()),
+        zip_path: zip_path.clone(),
+    }
+}
+
+@tag("postgres")
+test "postgres app_restore_jobs lifecycle and state guards" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let job_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, job_id.clone())
+        let app_id = rst_new_uuid()?
+        let zip_path = "/tmp/instant-restore-uploads/${job_id}.zip"
+        let created = create_restore_job(mut storage, rst_new_job(job_id.clone(), app_id.clone(), .Some(SYSTEM_CREATOR), zip_path.clone()))?
+        assert created.id == job_id
+        assert created.app_id == app_id
+        assert (created.creator_id ?? "") == SYSTEM_CREATOR
+        assert created.org_id.is_none()
+        assert (created.title ?? "") == "rst job"
+        assert created.zip_path == zip_path
+        assert created.job_status == "waiting"
+        assert created.progress.is_none()
+        assert created.error.is_none()
+        assert created.done_at.is_none()
+        assert created.created_at.ends_with("Z")
+        assert created.updated_at.ends_with("Z")
+
+        let got = get_restore_job(mut storage, job_id.clone())?
+        match got {
+            .Some(job) => assert job.id == job_id && job.job_status == "waiting",
+            .None => assert false,
+        }
+
+        // waiting jobs cannot accept progress or complete; errored/cancel allowed.
+        assert report_restore_job_progress(mut storage, job_id.clone(), "Restored 1 triples")? == false
+        assert mark_restore_job_completed(mut storage, job_id.clone())? == false
+        assert mark_restore_job_processing(mut storage, job_id.clone())? == true
+        assert mark_restore_job_processing(mut storage, job_id.clone())? == false
+        assert report_restore_job_progress(mut storage, job_id.clone(), "Restored 10 / 20 triples")? == true
+        let processing = get_restore_job(mut storage, job_id.clone())?
+        match processing {
+            .Some(job) => {
+                assert job.job_status == "processing"
+                assert (job.progress ?? "") == "Restored 10 / 20 triples"
+                assert job.done_at.is_none()
+            },
+            .None => assert false,
+        }
+        assert mark_restore_job_completed(mut storage, job_id.clone())? == true
+        assert mark_restore_job_completed(mut storage, job_id.clone())? == false
+        assert report_restore_job_progress(mut storage, job_id.clone(), "late")? == false
+        assert cancel_restore_job(mut storage, job_id.clone())?.is_none()
+        let completed = get_restore_job(mut storage, job_id.clone())?
+        match completed {
+            .Some(job) => {
+                assert job.job_status == "completed"
+                assert job.done_at.is_some()
+            },
+            .None => assert false,
+        }
+
+        // errored from waiting
+        let err_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, err_id.clone())
+        let err_app = rst_new_uuid()?
+        let _ = create_restore_job(mut storage, rst_new_job(err_id.clone(), err_app, .None, "/tmp/err.zip".clone()))?
+        assert mark_restore_job_errored(mut storage, err_id.clone(), "zip missing")? == true
+        assert mark_restore_job_errored(mut storage, err_id.clone(), "again")? == false
+        let errored = get_restore_job(mut storage, err_id.clone())?
+        match errored {
+            .Some(job) => {
+                assert job.job_status == "errored"
+                assert (job.error ?? "") == "zip missing"
+                assert job.done_at.is_some()
+            },
+            .None => assert false,
+        }
+
+        // cancel from processing returns updated row
+        let cancel_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, cancel_id.clone())
+        let cancel_app = rst_new_uuid()?
+        let _ = create_restore_job(mut storage, rst_new_job(cancel_id.clone(), cancel_app, .None, "/tmp/cancel.zip".clone()))?
+        assert mark_restore_job_processing(mut storage, cancel_id.clone())? == true
+        let cancelled = cancel_restore_job(mut storage, cancel_id.clone())?
+        match cancelled {
+            .Some(job) => {
+                assert job.id == cancel_id
+                assert job.job_status == "cancelled"
+                assert job.done_at.is_some()
+            },
+            .None => assert false,
+        }
+        assert cancel_restore_job(mut storage, cancel_id.clone())?.is_none()
+        assert mark_restore_job_completed(mut storage, cancel_id.clone())? == false
+
+        // cancel waiting job
+        let wait_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, wait_id.clone())
+        let wait_app = rst_new_uuid()?
+        let _ = create_restore_job(mut storage, rst_new_job(wait_id.clone(), wait_app, .None, "/tmp/wait.zip".clone()))?
+        match cancel_restore_job(mut storage, wait_id.clone())? {
+            .Some(job) => assert job.job_status == "cancelled",
+            .None => assert false,
+        }
+
+        // invalid id rejected by validation, not SQL
+        let bad = try { get_restore_job(mut storage, "not-a-uuid".clone())? .is_none() } catch { e => match e { .InvalidConfig => true, _ => false } }
+        assert bad
+    }
+}
+
+@tag("postgres")
+test "postgres app_restore_jobs recent is newest-first and limited to 20" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let prefix = "rst-recent-test-"
+        rst_delete_restore_jobs_with_prefix(mut storage, prefix)
+        defer rst_delete_restore_jobs_with_prefix(mut storage, prefix)
+        let ids: Vec<str> = []
+        let i: u64 = 0
+        while i < 21 {
+            let id = rst_new_uuid()?
+            let app_id = rst_new_uuid()?
+            let zip_path = "${prefix}${std.text.show(i)}"
+            let _ = create_restore_job(mut storage, rst_new_job(id.clone(), app_id, .None, zip_path))?
+            let sec = if i < 10 { "0${std.text.show(i)}" } else { "${std.text.show(i)}" }
+            let idp = pg.decode_uuid(id.clone())?
+            let _ = storage.conn.exec(
+                "UPDATE app_restore_jobs SET created_at=$2::timestamptz WHERE id=$1",
+                [pg.Param.uuid(idp), pg.Param.text("2099-01-01T00:00:${sec}Z")],
+                665,
+                .Auto,
+            )?
+            ids.push(id)
+            i += 1
+        }
+        let recent = get_recent_restore_jobs(mut storage)?
+        assert recent.len() == 20
+        let j: u64 = 1
+        while j < recent.len() {
+            assert recent[j - 1].created_at >= recent[j].created_at
+            j += 1
+        }
+        // Our 21 jobs are dated in 2099, so the 20 newest are indices 20 down to 1.
+        assert recent[0].id == ids[20]
+        assert recent[19].id == ids[1]
+        let newest_id = ids[0].clone()
+        let oldest_found = false
+        for job in recent {
+            if job.id == newest_id { oldest_found = true }
+        }
+        assert !oldest_found
+    }
+}
+
+@tag("postgres")
+test "postgres restore upload staging path" {
+    provide { std.sys.Host } {
+        let base = match std.sys.Env.var("TMPDIR") {
+            .Some(v) => if v.len() > 0 { v } else { "/tmp".clone() },
+            .None => "/tmp".clone(),
+        }
+        let expected_dir = std.path.join(base, "instant-restore-uploads")
+        assert restore_upload_dir() == expected_dir
+        let job_id = rst_new_uuid()?
+        let payload: Vec<u8> = [80, 75, 3, 4, 9]
+        let dest = store_restore_zip(job_id.clone(), payload)?
+        assert dest == std.path.join(expected_dir, "${job_id}.zip")
+        assert std.sys.Fs.exists(dest.clone())?
+        assert std.sys.Fs.read(dest.clone())? == payload
+        std.sys.Fs.remove_tree(dest)?
+    }
+}
+
+
+const RST_FILES_CONFIG: str = "{\"title\":\"files-check\",\"counts\":{\"$$files\":1},\"tripleCount\":2,\"schema\":{\"entities\":{\"$$files\":{\"attrs\":{\"location-id\":{\"valueType\":\"string\",\"config\":{}}}}},\"links\":{}}}"
+
+fn rst_files_req(app_id: str, creator_id: str, line: str, fids: Vec<str>) -> RestoreRequest {
+    RestoreRequest {
+        config: RestoreConfig { app_id: app_id.clone(), title: "files-check".clone(), creator_id: creator_id.clone(), org_id: .None },
+        config_json: RST_FILES_CONFIG.clone(),
+        entity_files: [RestoreEntityFile { etype: "$$files".clone(), lines: [line.clone()] }],
+        file_ids: fids.clone(),
+    }
+}
+
+@tag("postgres")
+test "postgres restore rejects location-id missing from uploaded file_ids" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let creator_id = rst_new_uuid()?
+        let app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, app_id.clone())
+        defer rst_cleanup_creator(mut storage, creator_id.clone())
+        let cid = pg.decode_uuid(creator_id.clone())?
+        let _ = storage.conn.exec("INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(cid), pg.Param.text("rst-${creator_id}@test.invalid".clone())], 650, .Auto)?
+        let file_entity = rst_new_uuid()?
+        let location_id = "loc-required"
+        let line = "{\"entity\":{\"id\":\"${file_entity}\",\"location-id\":\"${location_id}\"},\"createdAt\":1000}"
+
+        // An empty upload list must still fail when a location-id is referenced.
+        let empty_missing = try { let _ = restore_app(mut storage, rst_files_req(app_id.clone(), creator_id.clone(), line.clone(), []))?; false } catch {
+            e => match e { .MissingFile { id } => id == location_id, _ => false }
+        }
+        assert empty_missing
+
+        // A non-empty upload list missing the referenced file also fails.
+        let other_missing = try { let _ = restore_app(mut storage, rst_files_req(app_id.clone(), creator_id.clone(), line.clone(), ["other-location".clone()]))?; false } catch {
+            e => match e { .MissingFile { id } => id == location_id, _ => false }
+        }
+        assert other_missing
+
+        // Restore succeeds once the referenced location-id is uploaded.
+        let summary = restore_app(mut storage, rst_files_req(app_id.clone(), creator_id.clone(), line.clone(), [location_id.clone()]))?
+        assert summary.triple_count == 2
+    }
+}

@@ -1,0 +1,543 @@
+namespace instant_blood
+
+const BJP_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+// Serialize the new tests because grab_oldest_app_backup_job operates on the
+// shared waiting queue across all apps in the test database.
+const BJP_TEST_LOCK_KEY: i64 = 742019385112
+
+fn bjp_acquire_test_lock() -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    let parsed = pg.Config.from_url(BJP_TEST_DATABASE_URL) catch { e => fail StorageError.Config { message: std.text.show(e) } }
+    let conn = pg.connect(parsed) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+    let _ = conn.exec("SELECT pg_advisory_lock($1::bigint)", [pg.Param.text(std.text.show(BJP_TEST_LOCK_KEY))], 900, .Auto) catch { e => { pg.Conn.close(move conn); fail StorageError.Database { message: std.text.show(e) } } }
+    conn
+}
+
+fn bjp_release_test_lock(move conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    let _ = conn.exec("SELECT pg_advisory_unlock($1::bigint)", [pg.Param.text(std.text.show(BJP_TEST_LOCK_KEY))], 900, .Auto) catch { e => -1 }
+    pg.Conn.close(move conn)
+}
+
+fn bjp_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn bjp_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: BJP_TEST_DATABASE_URL })?
+}
+
+fn bjp_test_uuid_param(value: str) -> pg.Param fails { StorageError } {
+    let u = try { pg.decode_uuid(value)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    pg.Param.uuid(u)
+}
+
+fn bjp_test_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL" },
+    }
+}
+
+fn bjp_q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = bjp_test_row_text(row, 0)?
+    }
+    out
+}
+
+fn bjp_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+}
+
+fn bjp_create_app(mut storage: Storage, app_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let _ = bjp_exec(mut storage, "INSERT INTO apps(id, creator_id, title) VALUES($1, $2, 'bjp test app')", [bjp_test_uuid_param(app_id)?, bjp_test_uuid_param(SYSTEM_CREATOR)?], 901)?
+}
+
+fn bjp_cleanup_app(mut storage: Storage, app_id: str) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    bjp_exec(mut storage, "DELETE FROM apps WHERE id=$1", [bjp_test_uuid_param(app_id)?], 902)?
+}
+
+fn bjp_delete_backup_job_row(mut storage: Storage, job_id: str) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    bjp_exec(mut storage, "DELETE FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id)?], 903)?
+}
+
+fn bjp_insert_triple(mut storage: Storage, app_id: str, entity_id: str, md5: str, deleted: bool, stmt: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let sql = if deleted {
+        "INSERT INTO triples(app_id, entity_id, attr_id, value, value_md5, deletion) VALUES($1, $2, NULL, '\"bjp\"'::jsonb, $3, true)"
+    } else {
+        "INSERT INTO triples(app_id, entity_id, attr_id, value, value_md5, deletion) VALUES($1, $2, NULL, '\"bjp\"'::jsonb, $3, false)"
+    }
+    let _ = bjp_exec(mut storage, sql, [bjp_test_uuid_param(app_id)?, bjp_test_uuid_param(entity_id)?, pg.Param.text(md5)], stmt)?
+}
+
+fn bjp_set_job_created_at(mut storage: Storage, job_id: str, created_at: str, stmt: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let n = bjp_exec(mut storage, "UPDATE app_backup_jobs SET created_at=$2::timestamptz WHERE id=$1", [bjp_test_uuid_param(job_id)?, pg.Param.text(created_at)], stmt)?
+    assert n == 1
+}
+
+fn bjp_insert_job_row(mut storage: Storage, job_id: str, app_id: str, status: str, worker_id: Option<str>, minutes_ago: i64, stmt: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let worker_param = match worker_id {
+        .Some(w) => pg.Param.text(w),
+        .None => pg.Param.null(),
+    }
+    let sql = "INSERT INTO app_backup_jobs(id, app_id, job_status, worker_id, created_at, updated_at) VALUES($1, $2, $3, $4, now() - make_interval(mins => $5::int), now() - make_interval(mins => $5::int))"
+    let _ = bjp_exec(mut storage, sql, [bjp_test_uuid_param(job_id)?, bjp_test_uuid_param(app_id)?, pg.Param.text(status), worker_param, pg.Param.text(std.text.show(minutes_ago))], stmt)?
+}
+
+fn bjp_try_create_job(mut storage: Storage, app_id: str, description: Option<str>) -> Result<BackupJob, BackupJobError> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    try {
+        .Ok(create_app_backup_job(mut storage, app_id, description)?)
+    } catch { e => .Err(e) }
+}
+
+fn bjp_assert_active_exists(res: Result<BackupJob, BackupJobError>) -> () {
+    match res {
+        .Err(.ActiveJobExists) => {}
+        _ => assert false,
+    }
+}
+
+fn bjp_new_backup(id: str, app_id: str, isn: Option<str>, backup_at: str, expires_at: Option<str>, description: Option<str>) -> NewBackup {
+    NewBackup {
+        id: id.clone(),
+        app_id: app_id.clone(),
+        isn: isn.clone(),
+        backup_at: backup_at.clone(),
+        storage_prefix: "bjp-prefix".clone(),
+        files_size: .Some(10),
+        db_size: .Some(20),
+        uncompressed_size: .Some(30),
+        description: description.clone(),
+        expires_at: expires_at.clone(),
+    }
+}
+
+@tag("postgres")
+test "postgres app_backup_jobs enqueue get active and duplicate guard" {
+    provide { std.sys.Host } {
+        let lock = bjp_acquire_test_lock()?
+        defer bjp_release_test_lock(move lock)
+        let storage = bjp_open_storage()?
+        defer Storage.close(move storage)
+        let aid = bjp_new_uuid()?
+        defer bjp_cleanup_app(mut storage, aid)?
+        bjp_create_app(mut storage, aid)?
+
+        bjp_insert_triple(mut storage, aid.clone(), bjp_new_uuid()?, "bjp-md5-1", false, 911)?
+        bjp_insert_triple(mut storage, aid.clone(), bjp_new_uuid()?, "bjp-md5-2", false, 912)?
+        bjp_insert_triple(mut storage, aid.clone(), bjp_new_uuid()?, "bjp-md5-3", true, 913)?
+
+        let job = create_app_backup_job(mut storage, aid.clone(), .Some("evening backup"))?
+        assert job.id.len() > 0
+        assert job.app_id == aid
+        assert job.job_status == "waiting"
+        assert (job.description ?? "") == "evening backup"
+        assert job.work_estimate == .Some(2)
+        assert job.work_completed.is_none()
+        assert job.worker_id.is_none()
+        assert job.error.is_none()
+        assert job.app_backup_id.is_none()
+        assert job.done_at.is_none()
+        assert job.created_at.ends_with("Z")
+        assert job.updated_at.ends_with("Z")
+
+        match get_app_backup_job(mut storage, aid.clone(), job.id.clone())? {
+            .Some(raw) => {
+                assert raw.id == job.id
+                assert raw.job_status == "waiting"
+                assert raw.worker_id.is_none()
+                assert raw.work_estimate == .Some(2)
+                assert raw.error.is_none()
+            }
+            .None => assert false,
+        }
+        match get_app_backup_job_for_client(mut storage, aid.clone(), job.id.clone())? {
+            .Some(client) => {
+                assert client.id == job.id
+                assert client.job_status == "waiting"
+                assert (client.description ?? "") == "evening backup"
+                assert client.work_estimate == .Some(2)
+                assert client.app_backup_id.is_none()
+            }
+            .None => assert false,
+        }
+        let active = get_active_app_backup_jobs(mut storage, aid.clone())?
+        assert active.len() == 1
+        assert active[0].id == job.id
+
+        let dup = bjp_try_create_job(mut storage, aid.clone(), .None)
+        bjp_assert_active_exists(dup)
+
+        match cancel_app_backup_job(mut storage, aid.clone(), job.id.clone())? {
+            .Some(cancelled) => {
+                assert cancelled.job_status == "cancelled"
+                assert cancelled.done_at.is_some()
+            }
+            .None => assert false,
+        }
+        assert get_active_app_backup_jobs(mut storage, aid.clone())?.len() == 0
+
+        let job2 = create_app_backup_job(mut storage, aid.clone(), .None)?
+        bjp_set_job_created_at(mut storage, job2.id.clone(), "2001-01-01T00:00:00Z", 914)?
+        match grab_oldest_app_backup_job(mut storage, "bjp-worker-1")? {
+            .Some(grabbed) => {
+                assert grabbed.id == job2.id
+                assert grabbed.job_status == "processing"
+                assert (grabbed.worker_id ?? "") == "bjp-worker-1"
+            }
+            .None => assert false,
+        }
+        let dup_processing = bjp_try_create_job(mut storage, aid.clone(), .None)
+        bjp_assert_active_exists(dup_processing)
+
+        let backup_id = bjp_new_uuid()?
+        let backup = insert_app_backup(mut storage, bjp_new_backup(backup_id.clone(), aid.clone(), .None, "2026-01-01T00:00:00Z", .Some("2030-01-01T00:00:00Z"), .Some("completed backup")))?
+        assert backup.id == backup_id
+        assert complete_app_backup_job(mut storage, "bjp-worker-1", job2.id.clone(), backup_id, 2)? == true
+
+        let job3 = create_app_backup_job(mut storage, aid.clone(), .None)?
+        bjp_set_job_created_at(mut storage, job3.id.clone(), "2001-01-02T00:00:00Z", 915)?
+        match grab_oldest_app_backup_job(mut storage, "bjp-worker-1")? {
+            .Some(grabbed) => assert grabbed.id == job3.id,
+            .None => assert false,
+        }
+        assert fail_app_backup_job(mut storage, "bjp-worker-1", job3.id.clone(), "boom")? == true
+        let job4 = create_app_backup_job(mut storage, aid.clone(), .None)?
+        assert get_active_app_backup_jobs(mut storage, aid.clone())?.len() == 1
+        assert get_active_app_backup_jobs(mut storage, aid.clone())?[0].id == job4.id
+        assert cancel_app_backup_job(mut storage, aid.clone(), job4.id.clone())?.is_some()
+    }
+}
+
+@tag("postgres")
+test "postgres app_backup_jobs claims oldest two jobs in fifo order" {
+    provide { std.sys.Host } {
+        let lock = bjp_acquire_test_lock()?
+        defer bjp_release_test_lock(move lock)
+        let storage = bjp_open_storage()?
+        defer Storage.close(move storage)
+        let aid1 = bjp_new_uuid()?
+        let aid2 = bjp_new_uuid()?
+        defer bjp_cleanup_app(mut storage, aid1)?
+        defer bjp_cleanup_app(mut storage, aid2)?
+        bjp_create_app(mut storage, aid1.clone())?
+        bjp_create_app(mut storage, aid2.clone())?
+
+        let job1 = create_app_backup_job(mut storage, aid1.clone(), .Some("first"))?
+        let job2 = create_app_backup_job(mut storage, aid2.clone(), .None)?
+        bjp_set_job_created_at(mut storage, job1.id.clone(), "2002-01-01T00:00:00Z", 921)?
+        bjp_set_job_created_at(mut storage, job2.id.clone(), "2002-01-01T00:01:00Z", 922)?
+
+        let claimed1 = grab_oldest_app_backup_job(mut storage, "bjp-worker-a")?
+        let claimed2 = grab_oldest_app_backup_job(mut storage, "bjp-worker-b")?
+        match claimed1 {
+            .Some(j1) => {
+                assert j1.id == job1.id
+                assert j1.job_status == "processing"
+                assert (j1.worker_id ?? "") == "bjp-worker-a"
+            }
+            .None => assert false,
+        }
+        match claimed2 {
+            .Some(j2) => {
+                assert j2.id == job2.id
+                assert j2.job_status == "processing"
+                assert (j2.worker_id ?? "") == "bjp-worker-b"
+                assert j2.id != job1.id
+            }
+            .None => assert false,
+        }
+        assert grab_oldest_app_backup_job(mut storage, "bjp-worker-c")?.is_none()
+
+        let active1 = get_active_app_backup_jobs(mut storage, aid1.clone())?
+        assert active1.len() == 1
+        assert active1[0].id == job1.id
+        assert active1[0].job_status == "processing"
+        let active2 = get_active_app_backup_jobs(mut storage, aid2.clone())?
+        assert active2.len() == 1
+        assert active2[0].id == job2.id
+    }
+}
+
+@tag("postgres")
+test "postgres app_backup_jobs progress complete fail cancel and app scoping" {
+    provide { std.sys.Host } {
+        let lock = bjp_acquire_test_lock()?
+        defer bjp_release_test_lock(move lock)
+        let storage = bjp_open_storage()?
+        defer Storage.close(move storage)
+        let aid = bjp_new_uuid()?
+        let other_aid = bjp_new_uuid()?
+        defer bjp_cleanup_app(mut storage, aid)?
+        defer bjp_cleanup_app(mut storage, other_aid)?
+        bjp_create_app(mut storage, aid.clone())?
+        bjp_create_app(mut storage, other_aid.clone())?
+
+        let job = create_app_backup_job(mut storage, aid.clone(), .Some("progress"))?
+        bjp_set_job_created_at(mut storage, job.id.clone(), "2003-01-01T00:00:00Z", 931)?
+        assert report_app_backup_job_progress(mut storage, "bjp-worker-other", job.id.clone(), 4)? == false
+        match grab_oldest_app_backup_job(mut storage, "bjp-worker-w")? {
+            .Some(grabbed) => assert grabbed.id == job.id,
+            .None => assert false,
+        }
+        assert report_app_backup_job_progress(mut storage, "bjp-worker-other", job.id.clone(), 5)? == false
+        assert report_app_backup_job_progress(mut storage, "bjp-worker-w", bjp_new_uuid()?, 5)? == false
+        match get_app_backup_job(mut storage, aid.clone(), job.id.clone())? {
+            .Some(raw) => assert raw.work_completed.is_none(),
+            .None => assert false,
+        }
+        assert report_app_backup_job_progress(mut storage, "bjp-worker-w", job.id.clone(), 5)? == true
+        match get_app_backup_job(mut storage, aid.clone(), job.id.clone())? {
+            .Some(raw) => assert raw.work_completed == .Some(5),
+            .None => assert false,
+        }
+
+        let backup_id = bjp_new_uuid()?
+        let _ = insert_app_backup(mut storage, bjp_new_backup(backup_id.clone(), aid.clone(), .None, "2026-02-01T00:00:00Z", .Some("2030-01-01T00:00:00Z"), .None))?
+        assert complete_app_backup_job(mut storage, "bjp-worker-other", job.id.clone(), backup_id.clone(), 2)? == false
+        assert fail_app_backup_job(mut storage, "bjp-worker-other", job.id.clone(), "wrong worker")? == false
+        match get_app_backup_job(mut storage, aid.clone(), job.id.clone())? {
+            .Some(raw) => {
+                assert raw.job_status == "processing"
+                assert raw.app_backup_id.is_none()
+            }
+            .None => assert false,
+        }
+        assert complete_app_backup_job(mut storage, "bjp-worker-w", job.id.clone(), backup_id.clone(), 2)? == true
+        match get_app_backup_job(mut storage, aid.clone(), job.id.clone())? {
+            .Some(raw) => {
+                assert raw.job_status == "completed"
+                assert (raw.app_backup_id ?? "") == backup_id
+                assert raw.work_completed == .Some(2)
+                assert raw.done_at.is_some()
+                assert raw.error.is_none()
+            }
+            .None => assert false,
+        }
+
+        let job2 = create_app_backup_job(mut storage, aid.clone(), .None)?
+        bjp_set_job_created_at(mut storage, job2.id.clone(), "2003-01-02T00:00:00Z", 932)?
+        match grab_oldest_app_backup_job(mut storage, "bjp-worker-w2")? {
+            .Some(grabbed) => assert grabbed.id == job2.id,
+            .None => assert false,
+        }
+        assert fail_app_backup_job(mut storage, "bjp-worker-w2", job2.id.clone(), "boom message")? == true
+        match get_app_backup_job(mut storage, aid.clone(), job2.id.clone())? {
+            .Some(raw) => {
+                assert raw.job_status == "errored"
+                assert (raw.error ?? "") == "boom message"
+                assert raw.done_at.is_some()
+            }
+            .None => assert false,
+        }
+        match get_app_backup_job_for_client(mut storage, aid.clone(), job2.id.clone())? {
+            .Some(client) => {
+                assert client.job_status == "errored"
+                assert client.done_at.is_some()
+            }
+            .None => assert false,
+        }
+
+        let job3 = create_app_backup_job(mut storage, aid.clone(), .Some("cancel me"))?
+        bjp_set_job_created_at(mut storage, job3.id.clone(), "2003-01-03T00:00:00Z", 933)?
+        match grab_oldest_app_backup_job(mut storage, "bjp-worker-c")? {
+            .Some(grabbed) => assert grabbed.id == job3.id,
+            .None => assert false,
+        }
+        assert cancel_app_backup_job(mut storage, other_aid.clone(), job3.id.clone())?.is_none()
+        match get_app_backup_job(mut storage, aid.clone(), job3.id.clone())? {
+            .Some(raw) => assert raw.job_status == "processing",
+            .None => assert false,
+        }
+        match cancel_app_backup_job(mut storage, aid.clone(), job3.id.clone())? {
+            .Some(cancelled) => {
+                assert cancelled.job_status == "cancelled"
+                assert cancelled.worker_id.is_none()
+                assert cancelled.done_at.is_some()
+            }
+            .None => assert false,
+        }
+        assert cancel_app_backup_job(mut storage, aid.clone(), job3.id.clone())?.is_none()
+        assert report_app_backup_job_progress(mut storage, "bjp-worker-c", job3.id.clone(), 1)? == false
+        assert complete_app_backup_job(mut storage, "bjp-worker-c", job3.id.clone(), backup_id.clone(), 1)? == false
+        assert fail_app_backup_job(mut storage, "bjp-worker-c", job3.id.clone(), "late")? == false
+
+        assert get_app_backup_job(mut storage, other_aid.clone(), job.id.clone())?.is_none()
+        assert get_app_backup_job_for_client(mut storage, other_aid.clone(), job.id.clone())?.is_none()
+        assert get_app_backup_job(mut storage, aid.clone(), job.id.clone())?.is_some()
+    }
+}
+
+@tag("postgres")
+test "postgres app_backup_jobs reclaims only stale processing jobs" {
+    provide { std.sys.Host } {
+        let lock = bjp_acquire_test_lock()?
+        defer bjp_release_test_lock(move lock)
+        let storage = bjp_open_storage()?
+        defer Storage.close(move storage)
+        let sid = bjp_new_uuid()?
+        let fid = bjp_new_uuid()?
+        let wid = bjp_new_uuid()?
+        defer bjp_cleanup_app(mut storage, sid)?
+        defer bjp_cleanup_app(mut storage, fid)?
+        defer bjp_cleanup_app(mut storage, wid)?
+        bjp_create_app(mut storage, sid.clone())?
+        bjp_create_app(mut storage, fid.clone())?
+        bjp_create_app(mut storage, wid.clone())?
+
+        let stale_id = bjp_new_uuid()?
+        let fresh_id = bjp_new_uuid()?
+        let waiting_id = bjp_new_uuid()?
+        bjp_insert_job_row(mut storage, stale_id.clone(), sid.clone(), "processing", .Some("bjp-stale"), 11, 941)?
+        bjp_insert_job_row(mut storage, fresh_id.clone(), fid.clone(), "processing", .Some("bjp-fresh"), 0, 942)?
+        bjp_insert_job_row(mut storage, waiting_id.clone(), wid.clone(), "waiting", .None, 60, 943)?
+
+        assert reclaim_stuck_app_backup_jobs(mut storage, 10)? == 1
+        match get_app_backup_job(mut storage, sid.clone(), stale_id.clone())? {
+            .Some(raw) => {
+                assert raw.job_status == "errored"
+                assert (raw.error ?? "") == "Backup timed out"
+                assert raw.done_at.is_some()
+            }
+            .None => assert false,
+        }
+        match get_app_backup_job(mut storage, fid.clone(), fresh_id.clone())? {
+            .Some(raw) => {
+                assert raw.job_status == "processing"
+                assert raw.error.is_none()
+                assert raw.done_at.is_none()
+            }
+            .None => assert false,
+        }
+        match get_app_backup_job(mut storage, wid.clone(), waiting_id.clone())? {
+            .Some(raw) => {
+                assert raw.job_status == "waiting"
+                assert raw.error.is_none()
+                assert raw.done_at.is_none()
+            }
+            .None => assert false,
+        }
+        assert reclaim_stuck_app_backup_jobs(mut storage, 10)? == 0
+    }
+}
+
+@tag("postgres")
+test "postgres app_backups insert list active filter get by id and mark deleted" {
+    provide { std.sys.Host } {
+        let lock = bjp_acquire_test_lock()?
+        defer bjp_release_test_lock(move lock)
+        let storage = bjp_open_storage()?
+        defer Storage.close(move storage)
+        let aid = bjp_new_uuid()?
+        let other_aid = bjp_new_uuid()?
+        defer bjp_cleanup_app(mut storage, aid)?
+        defer bjp_cleanup_app(mut storage, other_aid)?
+        bjp_create_app(mut storage, aid.clone())?
+        bjp_create_app(mut storage, other_aid.clone())?
+
+        let b1_id = bjp_new_uuid()?
+        let b1 = insert_app_backup(mut storage, bjp_new_backup(b1_id.clone(), aid.clone(), .None, "2026-02-01T12:34:56Z", .Some("2030-01-01T00:00:00Z"), .Some("first")))?
+        assert b1.id == b1_id
+        assert b1.app_id == aid
+        assert b1.isn.is_none()
+        assert b1.backup_at == "2026-02-01T12:34:56Z"
+        assert b1.storage_prefix == "bjp-prefix"
+        assert b1.files_size == .Some(10)
+        assert b1.db_size == .Some(20)
+        assert b1.uncompressed_size == .Some(30)
+        assert (b1.description ?? "") == "first"
+        assert (b1.expires_at ?? "") == "2030-01-01T00:00:00Z"
+        assert b1.deletion_marked_at.is_none()
+
+        let b2_id = bjp_new_uuid()?
+        let b2 = insert_app_backup(mut storage, NewBackup {
+            id: b2_id.clone(),
+            app_id: aid.clone(),
+            isn: .Some("(1,0/1)"),
+            backup_at: "2026-03-01T00:00:00Z",
+            storage_prefix: "bjp-prefix-2",
+            files_size: .None,
+            db_size: .None,
+            uncompressed_size: .None,
+            description: .None,
+            expires_at: .Some("2030-01-01T00:00:00Z"),
+        })?
+        assert (b2.isn ?? "") == "(1,0/1)"
+        assert b2.files_size.is_none()
+        assert b2.description.is_none()
+        assert b2.backup_at == "2026-03-01T00:00:00Z"
+
+        let b3_id = bjp_new_uuid()?
+        let _ = insert_app_backup(mut storage, bjp_new_backup(b3_id.clone(), aid.clone(), .None, "2026-04-01T00:00:00Z", .Some("2020-01-01T00:00:00Z"), .Some("expired")))?
+        let b4_id = bjp_new_uuid()?
+        let _ = insert_app_backup(mut storage, bjp_new_backup(b4_id.clone(), aid.clone(), .None, "2026-05-01T00:00:00Z", .None, .Some("no expiry")))?
+        let b5_id = bjp_new_uuid()?
+        let _ = insert_app_backup(mut storage, bjp_new_backup(b5_id.clone(), aid.clone(), .None, "2026-06-01T00:00:00Z", .Some("2030-01-01T00:00:00Z"), .Some("deleted soon")))?
+        assert mark_app_backup_deleted(mut storage, aid.clone(), b5_id.clone())? == true
+
+        let active = get_app_backups_by_app_id(mut storage, aid.clone())?
+        assert active.len() == 2
+        assert active[0].id == b2_id
+        assert active[1].id == b1_id
+
+        match get_app_backup_by_id(mut storage, aid.clone(), b1_id.clone())? {
+            .Some(rec) => assert rec.id == b1_id,
+            .None => assert false,
+        }
+        assert get_app_backup_by_id(mut storage, other_aid.clone(), b1_id.clone())?.is_none()
+
+        assert mark_app_backup_deleted(mut storage, other_aid.clone(), b1_id.clone())? == false
+        assert mark_app_backup_deleted(mut storage, aid.clone(), b1_id.clone())? == true
+        assert mark_app_backup_deleted(mut storage, aid.clone(), b1_id.clone())? == false
+        let marked = bjp_q_text(mut storage, "SELECT count(*)::text FROM app_backups WHERE id=$1 AND deletion_marked_at IS NOT NULL", [bjp_test_uuid_param(b1_id.clone())?], 951)?
+        assert marked == "1"
+        assert get_app_backup_by_id(mut storage, aid.clone(), b1_id.clone())?.is_none()
+        let active_after = get_app_backups_by_app_id(mut storage, aid.clone())?
+        assert active_after.len() == 1
+        assert active_after[0].id == b2_id
+        assert get_app_backup_by_id(mut storage, aid.clone(), b5_id.clone())?.is_none()
+        assert get_app_backups_by_app_id(mut storage, aid.clone())?.len() == 1
+    }
+}
+
+@tag("postgres")
+test "postgres machine-wide backup_jobs insert progress and complete helpers" {
+    provide { std.sys.Host } {
+        let lock = bjp_acquire_test_lock()?
+        defer bjp_release_test_lock(move lock)
+        let storage = bjp_open_storage()?
+        defer Storage.close(move storage)
+        let job_id = bjp_new_uuid()?
+        let machine_id = bjp_new_uuid()?
+        let max_app_id = bjp_new_uuid()?
+        defer bjp_delete_backup_job_row(mut storage, job_id)?
+
+        insert_backup_job(mut storage, job_id.clone(), "2026-04-01T10:00:00Z", machine_id.clone())?
+        let isn_text = bjp_q_text(mut storage, "SELECT isn::text FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 961)?
+        assert isn_text == "(0,0/0)"
+        let machine_text = bjp_q_text(mut storage, "SELECT machine_id::text FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 962)?
+        assert machine_text == machine_id
+        let backup_at = bjp_q_text(mut storage, "SELECT to_char(backup_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 963)?
+        assert backup_at == "2026-04-01T10:00:00Z"
+        assert bjp_q_text(mut storage, "SELECT COALESCE(max_app_id::text, 'NULL') FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 964)? == "NULL"
+
+        assert update_backup_job_progress(mut storage, job_id.clone(), .Some(max_app_id.clone()), 42, 7)? == true
+        assert bjp_q_text(mut storage, "SELECT max_app_id::text FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 965)? == max_app_id
+        assert bjp_q_text(mut storage, "SELECT triples_processed::text FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 966)? == "42"
+        assert bjp_q_text(mut storage, "SELECT apps_processed::text FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 967)? == "7"
+
+        assert update_backup_job_progress(mut storage, job_id.clone(), .None, 50, 8)? == true
+        assert bjp_q_text(mut storage, "SELECT COALESCE(max_app_id::text, 'NULL') FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 968)? == "NULL"
+        assert bjp_q_text(mut storage, "SELECT triples_processed::text FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 969)? == "50"
+        assert bjp_q_text(mut storage, "SELECT apps_processed::text FROM backup_jobs WHERE id=$1", [bjp_test_uuid_param(job_id.clone())?], 970)? == "8"
+
+        assert bjp_q_text(mut storage, "SELECT count(*)::text FROM backup_jobs WHERE id=$1 AND completed_at IS NULL", [bjp_test_uuid_param(job_id.clone())?], 971)? == "1"
+        assert complete_backup_job_row(mut storage, job_id.clone())? == true
+        assert bjp_q_text(mut storage, "SELECT count(*)::text FROM backup_jobs WHERE id=$1 AND completed_at IS NOT NULL", [bjp_test_uuid_param(job_id.clone())?], 972)? == "1"
+
+        let missing = bjp_new_uuid()?
+        assert update_backup_job_progress(mut storage, missing.clone(), .None, 1, 1)? == false
+        assert complete_backup_job_row(mut storage, missing)? == false
+    }
+}
