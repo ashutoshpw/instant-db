@@ -1,0 +1,96 @@
+namespace instant_blood
+
+fn tx_json(s: str) -> std.json.Value {
+    std.json.Value.parse(s) ?? std.json.Value.Null
+}
+
+test "add-attr and add-triple persist an entity" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gid", "g1"],
+        ["add-triple", "g1", "gtitle", "ship"]
+    ]"#)
+    let tx_id = apply_tx_steps(mut db, steps, 10)?
+    assert tx_id == 1
+    assert db.entity_exists("g1")
+    let titles = db.values_for("g1", "gtitle")
+    assert titles.len() == 1
+    assert (titles[0].as_str() ?? "") == "ship"
+}
+
+test "cardinality one update replaces the prior title" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gid", "g1"],
+        ["add-triple", "g1", "gtitle", "ship"],
+        ["add-triple", "g1", "gtitle", "launch"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 10)?
+    let titles = db.values_for("g1", "gtitle")
+    assert titles.len() == 1
+    assert (titles[0].as_str() ?? "") == "launch"
+}
+
+test "unique email rejects a second user" {
+    let db = AppDb.new("app")
+    let first = tx_json(r#"[
+        ["add-attr", {"id":"email","value-type":"blob","cardinality":"one","forward-identity":["i1","users","email"],"unique?":true,"index?":true}],
+        ["add-triple", "u1", "email", "a@example.com"]
+    ]"#)
+    apply_tx_steps(mut db, first, 1)?
+    let second = tx_json(r#"[["add-triple", "u2", "email", "a@example.com"]]"#)
+    let failed = try {
+        apply_tx_steps(mut db, second, 2)?
+        false
+    } catch {
+        ModelError.UniqueConflict { .. } => true
+        _ => ?
+    }
+    assert failed
+}
+
+test "delete-entity removes the entity triples" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-triple", "g1", "gid", "g1"],
+        ["delete-entity", "g1", "goals"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 10)?
+    assert !db.entity_exists("g1")
+}
+
+test "lookup ref resolves a unique attr" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"email","value-type":"blob","cardinality":"one","forward-identity":["i1","users","email"],"unique?":true,"index?":true}],
+        ["add-attr", {"id":"name","value-type":"blob","cardinality":"one","forward-identity":["i2","users","name"],"unique?":false,"index?":false}],
+        ["add-triple", "u1", "email", "a@example.com"],
+        ["add-triple", ["email","a@example.com"], "name", "Ada"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 10)?
+    let names = db.values_for("u1", "name")
+    assert names.len() == 1
+    assert (names[0].as_str() ?? "") == "Ada"
+}
+
+test "query sees data written by a transaction" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gid", "g1"],
+        ["add-triple", "g1", "gtitle", "ship"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 10)?
+    let triples = eval_query(db, tx_json(r#"{"goals":{}}"#))?
+    let found = false
+    for t in triples {
+        if t.a == "gtitle" && (t.v.as_str() ?? "") == "ship" { found = true }
+    }
+    assert found
+}
