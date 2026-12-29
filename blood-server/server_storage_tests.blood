@@ -1,13 +1,15 @@
 namespace instant_blood
 
-const SERVER_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p3_test?sslmode=disable"
+fn srv_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
 
 fn srv_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
     std.Uuid.v4()?.text()
 }
 
-fn srv_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
-    Storage.open(StorageConfig { url: SERVER_TEST_DATABASE_URL })?
+fn srv_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: srv_database_url() })?
 }
 
 fn srv_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {

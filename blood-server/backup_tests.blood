@@ -1,6 +1,8 @@
 namespace instant_blood
 
-const BKP_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p3_test?sslmode=disable"
+fn bkp_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
 
 fn bkp_json(s: str) -> std.json.Value {
     std.json.Value.parse(s) ?? std.json.Value.Null
@@ -35,8 +37,8 @@ fn bkp_cleanup_app(mut storage: Storage, app_id: str) -> i64 needs { std.sys.Net
     bkp_q_exec(mut storage, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 851)?
 }
 
-fn bkp_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
-    Storage.open(StorageConfig { url: BKP_TEST_DATABASE_URL })?
+fn bkp_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: bkp_database_url() })?
 }
 
 test "backup export streams sorted entities and config schema" {
