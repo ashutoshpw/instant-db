@@ -1,0 +1,391 @@
+namespace instant_blood
+
+// InstaQL evaluation over the in-memory triple store.
+
+pub enum QueryError {
+    BadQuery { message: str },
+}
+
+pub fn eval_query(db: AppDb, q: std.json.Value) -> Vec<Triple> fails { QueryError } {
+    if !q.is_object() {
+        fail .BadQuery { message: "query must be an object" }
+    }
+    let triples: Vec<Triple> = []
+    match q {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let etype = keys[i].clone()
+                let form = values[i].clone()
+                collect_form(db, etype, form, Option.None<Vec<str>>, mut triples)?
+                i += 1
+            }
+        }
+        _ => fail .BadQuery { message: "query must be an object" }
+    }
+    dedup_triples(triples)
+}
+
+priv fn collect_form(db: AppDb, etype: str, form: std.json.Value, restrict: Option<Vec<str>>, mut out: Vec<Triple>) fails { QueryError } {
+    let ids = match restrict {
+        .Some(list) => list
+        .None => db.entities_of(etype.clone())
+    }
+    let filtered = filter_entities(db, etype.clone(), form.clone(), ids)?
+    let limited = apply_limit(form.clone(), filtered)
+    for eid in limited {
+        let entity_triples = db.triples_for_entity(eid.clone())
+        for t in entity_triples {
+            out.push(t.clone())
+        }
+        collect_children(db, etype, eid, form, mut out)?
+    }
+}
+
+priv fn collect_children(db: AppDb, etype: str, eid: str, form: std.json.Value, mut out: Vec<Triple>) fails { QueryError } {
+    if !form.is_object() { return }
+    match form {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let label = keys[i].clone()
+                if label != "$" {
+                    let child_form = values[i].clone()
+                    let linked = linked_ids(db, etype, eid, label)
+                    let next_etype = link_etype(db, etype, label) ?? label.clone()
+                    collect_form(db, next_etype, child_form, .Some(linked), mut out)?
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn link_etype(db: AppDb, etype: str, label: str) -> Option<str> {
+    match db.find_fwd(etype.clone(), label.clone()) {
+        .Some(a) => match a.reverse {
+            .Some(r) => .Some(r.etype.clone())
+            .None => .Some(label.clone())
+        }
+        .None => match db.find_rev(etype, label) {
+            .Some(a) => .Some(a.forward.etype.clone())
+            .None => Option.None<str>
+        }
+    }
+}
+
+priv fn linked_ids(db: AppDb, etype: str, eid: str, label: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match db.find_fwd(etype.clone(), label.clone()) {
+        .Some(a) => {
+            let vals = db.values_for(eid.clone(), a.id)
+            for v in vals {
+                match v.as_str() {
+                    .Some(s) => {
+                        if !out.contains(s.clone()) { out.push(s.clone()) }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => match db.find_rev(etype, label) {
+            .Some(a) => {
+                let needle = json_str_val_local(eid)
+                for t in db.triples {
+                    if t.a == a.id && values_equal(t.v, needle) {
+                        if !out.contains(t.e.clone()) { out.push(t.e.clone()) }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn json_str_val_local(s: str) -> std.json.Value {
+    std.json.Value.parse(json_str(s)) ?? std.json.Value.Null
+}
+
+priv fn filter_entities(db: AppDb, etype: str, form: std.json.Value, ids: Vec<str>) -> Vec<str> fails { QueryError } {
+    let where_v = form_where(form)
+    let out: Vec<str> = []
+    for eid in ids {
+        if entity_matches(db, etype, eid, where_v)? {
+            out.push(eid.clone())
+        }
+    }
+    out
+}
+
+priv fn form_where(form: std.json.Value) -> std.json.Value {
+    match json_get(form, "$") {
+        .Some(opts) => json_get(opts, "where") ?? std.json.Value.parse("{}") ?? std.json.Value.Null
+        .None => std.json.Value.parse("{}") ?? std.json.Value.Null
+    }
+}
+
+priv fn apply_limit(form: std.json.Value, move ids: Vec<str>) -> Vec<str> {
+    match json_get(form, "$") {
+        .Some(opts) => {
+            let limit = match json_get(opts.clone(), "limit") {
+                .Some(v) => v.as_u64() ?? 0
+                .None => match json_get(opts.clone(), "first") {
+                    .Some(v) => v.as_u64() ?? 0
+                    .None => match json_get(opts, "last") {
+                        .Some(v) => v.as_u64() ?? 0
+                        .None => 0
+                    }
+                }
+            }
+            if limit == 0 || ids.len() <= limit { return ids }
+            let out: Vec<str> = []
+            let i: u64 = 0
+            while i < limit {
+                out.push(ids[i].clone())
+                i += 1
+            }
+            out
+        }
+        .None => ids
+    }
+}
+
+priv fn entity_matches(db: AppDb, etype: str, eid: str, where_v: std.json.Value) -> bool fails { QueryError } {
+    if where_v.is_null() { return true }
+    if !where_v.is_object() { return true }
+    match where_v {
+        .Object { keys, values } => {
+            if keys.len() == 0 { return true }
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let expected = values[i].clone()
+                if key == "and" {
+                    if !match_and(db, etype, eid, expected)? { return false }
+                } else if key == "or" {
+                    if !match_or(db, etype, eid, expected)? { return false }
+                } else if !field_matches(db, etype, eid, key, expected)? {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn match_and(db: AppDb, etype: str, eid: str, clauses: std.json.Value) -> bool fails { QueryError } {
+    if !clauses.is_array() { fail .BadQuery { message: "and must be an array" } }
+    let i: u64 = 0
+    while i < clauses.len() {
+        let clause = clauses.at(i) catch {
+            NotFound {} => fail .BadQuery { message: "and clause missing" }
+        }
+        if !entity_matches(db, etype, eid, clause)? { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn match_or(db: AppDb, etype: str, eid: str, clauses: std.json.Value) -> bool fails { QueryError } {
+    if !clauses.is_array() { fail .BadQuery { message: "or must be an array" } }
+    if clauses.len() == 0 { return false }
+    let i: u64 = 0
+    while i < clauses.len() {
+        let clause = clauses.at(i) catch {
+            NotFound {} => fail .BadQuery { message: "or clause missing" }
+        }
+        if entity_matches(db, etype, eid, clause)? { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn field_matches(db: AppDb, etype: str, eid: str, field: str, expected: std.json.Value) -> bool fails { QueryError } {
+    if field == "id" {
+        return value_matches(json_str_val_local(eid), expected)
+    }
+    match db.find_fwd(etype.clone(), field.clone()) {
+        .Some(a) => {
+            let vals = db.values_for(eid.clone(), a.id)
+            if expected.is_object() {
+                return object_pred_matches(vals, expected)
+            }
+            for v in vals {
+                if values_equal(v, expected) { return true }
+            }
+            false
+        }
+        .None => match db.find_rev(etype.clone(), field.clone()) {
+            .Some(a) => {
+                let linked = linked_ids(db, etype, eid, field)
+                if expected.is_str() {
+                    let want = expected.as_str() ?? ""
+                    for id in linked {
+                        if id == want { return true }
+                    }
+                    false
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+    }
+}
+
+priv fn object_pred_matches(vals: Vec<std.json.Value>, expected: std.json.Value) -> bool {
+    match json_get(expected.clone(), "$$in") {
+        .Some(list) => in_list(vals.clone(), list)
+        .None => match json_get(expected.clone(), "in") {
+            .Some(list) => in_list(vals.clone(), list)
+            .None => match json_get(expected.clone(), "$$not") {
+                .Some(neg) => {
+                    for v in vals.clone() {
+                        if values_equal(v, neg) { return false }
+                    }
+                    true
+                }
+                .None => match json_get(expected.clone(), "$$ne") {
+                    .Some(neg) => {
+                        for v in vals.clone() {
+                            if values_equal(v, neg) { return false }
+                        }
+                        vals.len() > 0
+                    }
+                    .None => match json_get(expected.clone(), "$$isNull") {
+                        .Some(flag) => {
+                            let want_null = flag.as_bool() ?? false
+                            if want_null { vals.len() == 0 } else { vals.len() > 0 }
+                        }
+                        .None => cmp_matches(vals, expected)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn in_list(vals: Vec<std.json.Value>, list: std.json.Value) -> bool {
+    if !list.is_array() { return false }
+    for v in vals {
+        let i: u64 = 0
+        while i < list.len() {
+            let item = list.at(i) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            if values_equal(v, item) { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn cmp_matches(vals: Vec<std.json.Value>, expected: std.json.Value) -> bool {
+    for v in vals {
+        if let_cmp(v, expected) { return true }
+    }
+    false
+}
+
+priv fn let_cmp(v: std.json.Value, expected: std.json.Value) -> bool {
+    match json_get(expected.clone(), "$$gt") {
+        .Some(bound) => cmp_num(v.clone(), bound) > 0
+        .None => match json_get(expected.clone(), "$$gte") {
+            .Some(bound) => cmp_num(v.clone(), bound) >= 0
+            .None => match json_get(expected.clone(), "$$lt") {
+                .Some(bound) => cmp_num(v.clone(), bound) < 0
+                .None => match json_get(expected.clone(), "$$lte") {
+                    .Some(bound) => cmp_num(v.clone(), bound) <= 0
+                    .None => match json_get(expected.clone(), "$$like") {
+                        .Some(pat) => like_match(v, pat, true)
+                        .None => match json_get(expected, "$$ilike") {
+                            .Some(pat) => like_match(v, pat, false)
+                            .None => false
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cmp_num(a: std.json.Value, b: std.json.Value) -> i64 {
+    let af = a.as_f64() ?? 0.0
+    let bf = b.as_f64() ?? 0.0
+    if af < bf { -1 } else if af > bf { 1 } else { 0 }
+}
+
+priv fn like_match(v: std.json.Value, pat: std.json.Value, case_sensitive: bool) -> bool {
+    let text = match v.as_str() {
+        .Some(s) => s.clone()
+        .None => return false
+    }
+    let pattern = match pat.as_str() {
+        .Some(s) => s.clone()
+        .None => return false
+    }
+    let hay = if case_sensitive { text } else { ascii_lower(text) }
+    let needle = if case_sensitive { pattern } else { ascii_lower(pattern) }
+    like_walk(hay, needle)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn like_walk(hay: str, pattern: str) -> bool {
+    like_at(hay, pattern, 0, 0)
+}
+
+priv fn like_at(hay: str, pattern: str, hi: u64, pi: u64) -> bool {
+    if pi >= pattern.len() { return hi >= hay.len() }
+    let pc = pattern.byte(pi)
+    if pc == 0x25 { // %
+        let skip: u64 = 0
+        while hi + skip <= hay.len() {
+            if like_at(hay, pattern, hi + skip, pi + 1) { return true }
+            skip += 1
+        }
+        false
+    } else if pc == 0x5f { // _
+        if hi >= hay.len() { return false }
+        like_at(hay, pattern, hi + 1, pi + 1)
+    } else {
+        if hi >= hay.len() { return false }
+        if hay.byte(hi) != pc { return false }
+        like_at(hay, pattern, hi + 1, pi + 1)
+    }
+}
+
+priv fn value_matches(actual: std.json.Value, expected: std.json.Value) -> bool {
+    if expected.is_object() {
+        let vals: Vec<std.json.Value> = [actual.clone()]
+        object_pred_matches(vals, expected)
+    } else {
+        values_equal(actual, expected)
+    }
+}
+
+priv fn dedup_triples(triples: Vec<Triple>) -> Vec<Triple> {
+    let out: Vec<Triple> = []
+    for t in triples {
+        let seen = false
+        for u in out {
+            if u.e == t.e && u.a == t.a && values_equal(u.v, t.v) {
+                seen = true
+            }
+        }
+        if !seen { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn query_error_message(e: QueryError) -> str {
+    match e {
+        .BadQuery { message } => message.clone()
+    }
+}
