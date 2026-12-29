@@ -33,6 +33,29 @@ then M2/M3/M6 in parallel; M4 after M3; M5 after M1+M3; M7 last.
 - Blood debugging: when hitting ownership, linearity, or capability errors, check
   `blood guide` and read the actual package signatures (especially the `pg` package) before guessing.
 
+## Post-M1 workflow (recorded 2026-12-29)
+
+1. When milestone 1 is done and tested, push `feat/blood-server-rewrite` and open its
+   pull request on `ashutoshpw/instant-db`. While PR #1 is still open, use
+   `cursor/blood-core-server-7908` as the base; otherwise use `main`. Then stop and
+   wait. An external reviewer will build and test it and either request changes or
+   merge it.
+2. Once milestone 1 is merged into `main`, switch from sequential milestones to
+   parallel work. Split the remaining features into small, independent pieces. Start
+   with InstaQL query features, auth, the admin HTTP API, presence and rooms, and
+   file storage. Leave CEL permissions until auth and InstaQL have landed; leave TLS
+   and multi-core handling for later.
+3. Give each piece its own git worktree and branch from the latest `main`, and its
+   own subagent on `aistack/coding-pro`. Run at most three pieces in parallel. Keep
+   each piece small and mostly in its own files, with minimal edits to shared files
+   like `server.blood`. Give each subagent only the files and API notes it needs.
+4. Each piece ends as its own pull request against `main` of `ashutoshpw/instant-db`
+   (never `instantdb/instant`), with focused commits and passing tests. Do not merge
+   pull requests; report each pull request link in the thread.
+5. If the reviewer requests changes, fix them on that same branch and push. After a
+   pull request is merged, update the other open branches from `main` and rerun
+   their tests.
+
 ## Shared interfaces (v1)
 
 These names/signatures are the contract between milestones. Milestone 1 may refine

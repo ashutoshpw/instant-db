@@ -1,17 +1,182 @@
 namespace instant_blood
 
+// Restore pipeline. Slice 1 parses an upstream/Blood backup config (schema
+// only) and remints attribute/ident ids while preserving app-owned entity ids.
+
 @derive(Eq, Show)
-pub enum RestoreError { InvalidConfig { message: str }, ExistingDestination, MissingAttribute { id: str }, InvalidEntity { id: str } }
+pub enum RestoreError {
+    InvalidConfig { message: str },
+    ExistingDestination,
+    MissingAttribute { id: str },
+    InvalidEntity { id: str },
+    MissingCreator,
+    UnsupportedOrg,
+    Database { message: str },
+    Internal { message: str },
+}
+
 pub struct RestoreConfig { pub app_id: str, pub title: str, pub creator_id: str }
+
+pub struct RestoreSchema {
+    pub title: str,
+    pub attrs: Vec<Attr>,
+    pub id_attrs: Map<str, str>,
+    pub triple_count: i64,
+}
 
 pub fn validate_restore(config: RestoreConfig, existing: bool) fails { RestoreError } {
     if existing { fail .ExistingDestination }
-    if config.app_id.len() == 0 || config.creator_id.len() == 0 { fail .InvalidConfig { message: "app and creator are required" } }
+    if config.app_id.len() == 0 || config.creator_id.len() == 0 {
+        fail .InvalidConfig { message: "app and creator are required" }
+    }
 }
 
-// Logical restore remints no IDs in this first local implementation: UUIDs are
-// app-owned and references remain stable. Destination collision is rejected.
-pub fn restore_snapshot(config: RestoreConfig, snapshot: AppSnapshot, existing: bool) -> AppSnapshot fails { RestoreError } {
-    validate_restore(config, existing)?
-    AppSnapshot { app_id: config.app_id, attrs: snapshot.attrs, triples: snapshot.triples, tx_id: snapshot.tx_id }
+priv fn rst_uuid() -> str needs { std.sys.Random } fails { RestoreError } {
+    let u = std.Uuid.v4() catch { e => fail .Internal { message: std.text.show(e) } }
+    u.text()
+}
+
+priv fn rst_obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn rst_req_str(v: std.json.Value, key: str, ctx: str) -> str fails { RestoreError } {
+    match json_str_field(v, key) {
+        .Some(s) => s.clone(),
+        .None => fail .InvalidConfig { message: "missing ${ctx}.${key}" },
+    }
+}
+
+priv fn rst_attr_flag(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match json_get(v.clone(), "config") {
+        .Some(cfg) => {
+            if cfg.is_object() { json_bool_field(cfg, key, fallback) } else { json_bool_field(v, key, fallback) }
+        }
+        .None => json_bool_field(v, key, fallback),
+    }
+}
+
+priv fn rst_attr_required(v: std.json.Value) -> bool {
+    match json_get(v.clone(), "required") {
+        .Some(rv) => rv.as_bool() ?? false,
+        .None => rst_attr_flag(v, "required", false),
+    }
+}
+
+priv fn rst_ensure_id_attr(mut attrs: Vec<Attr>, mut id_attrs: Map<str, str>, etype: str) -> () needs { std.sys.Random } fails { RestoreError } {
+    match id_attrs.lookup(etype.clone()) {
+        .Some(_) => {}
+        .None => {
+            let attr_id = rst_uuid()?
+            let ident_id = rst_uuid()?
+            id_attrs.insert(etype.clone(), attr_id.clone())
+            attrs.push(Attr {
+                id: attr_id,
+                value_type: .Blob,
+                cardinality: .One,
+                forward: Ident { id: ident_id, etype: etype.clone(), label: "id".clone() },
+                reverse: .None,
+                unique: true,
+                index: true,
+                required: true,
+                inferred_types: [],
+            })
+        }
+    }
+}
+
+// Parses config.json from either an upstream backup (typed valueType values)
+// or a Blood export (valueType "any"). Every attr and ident UUID is reminted;
+// entity UUIDs live in the JSONL rows and are preserved. Missing implicit `id`
+// attributes are synthesized for every entity type.
+pub fn parse_restore_schema(config_json: str) -> RestoreSchema needs { std.sys.Random } fails { RestoreError } {
+    let root = std.json.Value.parse(config_json) catch { e => fail .InvalidConfig { message: "invalid config json: ${std.text.show(e)}" } }
+    if !root.is_object() { fail .InvalidConfig { message: "config must be a JSON object" } }
+    let title = json_str_field(root.clone(), "title") ?? ""
+    let triple_count = match json_get(root.clone(), "tripleCount") {
+        .Some(n) => n.as_i64() ?? 0,
+        .None => 0,
+    }
+    let schema_v = json_get(root.clone(), "schema") ?? fail .InvalidConfig { message: "config.schema is required" }
+
+    let attrs: Vec<Attr> = []
+    let id_attrs: Map<str, str> = Map.new()
+
+    let entities_v = json_get(schema_v.clone(), "entities") ?? fail .InvalidConfig { message: "schema.entities is required" }
+    for entry in rst_obj_entries(entities_v) {
+        let etype = entry.0
+        let entity_v = entry.1
+        rst_ensure_id_attr(mut attrs, mut id_attrs, etype.clone())?
+        let entity_attrs_v = json_get(entity_v.clone(), "attrs") ?? fail .InvalidConfig { message: "entity ${etype} attrs are required" }
+        for attr_entry in rst_obj_entries(entity_attrs_v) {
+            let label = attr_entry.0
+            let attr_v = attr_entry.1
+            // Typed valueType metadata (string/number/boolean/date/any) is
+            // accepted; Blood stores it as a blob attribute.
+            let attr_id = rst_uuid()?
+            let ident_id = rst_uuid()?
+            let unique = rst_attr_flag(attr_v.clone(), "unique", false)
+            let index = rst_attr_flag(attr_v.clone(), "indexed", false)
+            let required = rst_attr_required(attr_v)
+            attrs.push(Attr {
+                id: attr_id,
+                value_type: .Blob,
+                cardinality: .One,
+                forward: Ident { id: ident_id, etype: etype.clone(), label: label.clone() },
+                reverse: .None,
+                unique,
+                index,
+                required,
+                inferred_types: [],
+            })
+        }
+    }
+
+    let links_v = match json_get(schema_v.clone(), "links") {
+        .Some(v) => v,
+        .None => fail .InvalidConfig { message: "schema.links is required" },
+    }
+    for link_entry in rst_obj_entries(links_v) {
+        let link_name = link_entry.0
+        let link_v = link_entry.1
+        let fwd_v = json_get(link_v.clone(), "forward") ?? fail .InvalidConfig { message: "link ${link_name} forward is required" }
+        let rev_v = json_get(link_v.clone(), "reverse") ?? fail .InvalidConfig { message: "link ${link_name} reverse is required" }
+        let f_on = rst_req_str(fwd_v.clone(), "on", "forward")?
+        let f_label = rst_req_str(fwd_v.clone(), "label", "forward")?
+        let f_has = rst_req_str(fwd_v.clone(), "has", "forward")?
+        let r_on = rst_req_str(rev_v.clone(), "on", "reverse")?
+        let r_label = rst_req_str(rev_v.clone(), "label", "reverse")?
+        let r_has = rst_req_str(rev_v.clone(), "has", "reverse")?
+        if f_has != "one" && f_has != "many" { fail .InvalidConfig { message: "link ${link_name} forward.has must be one or many" } }
+        if r_has != "one" && r_has != "many" { fail .InvalidConfig { message: "link ${link_name} reverse.has must be one or many" } }
+        rst_ensure_id_attr(mut attrs, mut id_attrs, f_on.clone())?
+        rst_ensure_id_attr(mut attrs, mut id_attrs, r_on.clone())?
+        let attr_id = rst_uuid()?
+        let f_ident_id = rst_uuid()?
+        let r_ident_id = rst_uuid()?
+        attrs.push(Attr {
+            id: attr_id,
+            value_type: .Ref,
+            cardinality: if f_has == "many" { .Many } else { .One },
+            forward: Ident { id: f_ident_id, etype: f_on.clone(), label: f_label.clone() },
+            reverse: .Some(Ident { id: r_ident_id, etype: r_on.clone(), label: r_label.clone() }),
+            unique: r_has == "one",
+            index: false,
+            required: json_bool_field(fwd_v, "required", false),
+            inferred_types: [],
+        })
+    }
+
+    RestoreSchema { title, attrs, id_attrs, triple_count }
 }

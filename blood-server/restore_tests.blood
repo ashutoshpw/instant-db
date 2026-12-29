@@ -1,0 +1,158 @@
+namespace instant_blood
+
+// Restore core tests. Slice 1 covers config parsing for both the upstream
+// fixture shape and the Blood export shape, ID reminting, and validation.
+
+fn rst_find_blob(s: RestoreSchema, etype: str, label: str) -> Option<Attr> {
+    let i: u64 = 0
+    while i < s.attrs.len() {
+        let a = s.attrs[i].clone()
+        if a.value_type is .Blob && a.forward.etype == etype && a.forward.label == label {
+            return .Some(a)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn rst_find_ref(s: RestoreSchema, etype: str, label: str) -> Option<Attr> {
+    let i: u64 = 0
+    while i < s.attrs.len() {
+        let a = s.attrs[i].clone()
+        if a.value_type is .Ref && a.forward.etype == etype && a.forward.label == label {
+            return .Some(a)
+        }
+        i += 1
+    }
+    .None
+}
+
+const RST_FIXTURE_CONFIG: str = "{\"title\":\"zeneca-typed\",\"counts\":{\"$$users\":4,\"books\":392,\"bookshelves\":45,\"users\":4},\"tripleCount\":2855,\"schema\":{\"entities\":{\"users\":{\"attrs\":{\"handle\":{\"valueType\":\"string\",\"config\":{\"unique\":true,\"indexed\":true}},\"email\":{\"valueType\":\"string\",\"config\":{\"unique\":false,\"indexed\":false}},\"createdAt\":{\"valueType\":\"date\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"books\":{\"attrs\":{\"title\":{\"valueType\":\"string\",\"config\":{\"unique\":false,\"indexed\":true}},\"pageCount\":{\"valueType\":\"number\",\"config\":{\"unique\":false,\"indexed\":false}},\"isbn13\":{\"valueType\":\"string\",\"config\":{\"unique\":true,\"indexed\":false}}}},\"bookshelves\":{\"attrs\":{\"name\":{\"valueType\":\"string\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"$$files\":{\"attrs\":{\"path\":{\"valueType\":\"string\",\"config\":{\"unique\":true,\"indexed\":true},\"required\":true},\"url\":{\"valueType\":\"string\",\"config\":{\"unique\":false,\"indexed\":false},\"required\":true}}},\"$$streams\":{\"attrs\":{\"done\":{\"valueType\":\"boolean\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"$$users\":{\"attrs\":{\"email\":{\"valueType\":\"string\",\"config\":{\"unique\":true,\"indexed\":true}}}}},\"links\":{\"usersBookshelves\":{\"forward\":{\"on\":\"users\",\"label\":\"bookshelves\",\"has\":\"many\"},\"reverse\":{\"on\":\"bookshelves\",\"label\":\"users\",\"has\":\"many\"}},\"bookshelvesBooks\":{\"forward\":{\"on\":\"bookshelves\",\"label\":\"books\",\"has\":\"many\"},\"reverse\":{\"on\":\"books\",\"label\":\"bookshelves\",\"has\":\"many\"}},\"$$streams$$files\":{\"forward\":{\"on\":\"$$streams\",\"label\":\"$$files\",\"has\":\"many\"},\"reverse\":{\"on\":\"$$files\",\"label\":\"$$stream\",\"has\":\"one\",\"onDelete\":\"cascade\"}},\"$$usersLinkedPrimaryUser\":{\"forward\":{\"on\":\"$$users\",\"label\":\"linkedPrimaryUser\",\"has\":\"one\",\"onDelete\":\"cascade\"},\"reverse\":{\"on\":\"$$users\",\"label\":\"linkedGuestUsers\",\"has\":\"many\"}}}}}"
+
+const RST_BLOOD_EXPORT_CONFIG: str = "{\"title\":\"blood-export\",\"counts\":{\"goal\":1},\"tripleCount\":3,\"schema\":{\"entities\":{\"goal\":{\"attrs\":{\"title\":{\"valueType\":\"any\",\"config\":{\"unique\":false,\"indexed\":true}},\"score\":{\"valueType\":\"any\",\"config\":{\"unique\":true,\"indexed\":false,\"required\":true}}}}},\"links\":{\"goalTags\":{\"forward\":{\"on\":\"goal\",\"label\":\"tags\",\"has\":\"many\",\"required\":true},\"reverse\":{\"on\":\"tag\",\"label\":\"goals\",\"has\":\"one\"}}}}}"
+
+test "restore schema parses upstream typed config and remints ids" {
+    provide { std.sys.Host } {
+        let s = parse_restore_schema(RST_FIXTURE_CONFIG)?
+        assert s.title == "zeneca-typed"
+        assert s.triple_count == 2855
+    
+        // Every referenced entity gets an implicit id attr.
+        for et in ["users", "books", "bookshelves", "$$files", "$$streams", "$$users"] {
+            let id_a = rst_find_blob(s, et, "id") ?? fail RestoreError.Internal { message: "missing id attr" }
+            assert id_a.unique
+            assert id_a.index
+            assert id_a.required
+            assert id_a.cardinality is .One
+            assert id_a.reverse.is_none()
+            assert s.id_attrs.lookup(et) == .Some(id_a.id)
+        }
+    
+        let handle = rst_find_blob(s, "users", "handle") ?? fail RestoreError.Internal { message: "missing handle" }
+        assert handle.unique
+        assert handle.index
+        assert !handle.required
+        let books_author = rst_find_blob(s, "books", "title") ?? fail RestoreError.Internal { message: "missing title" }
+        assert books_author.index
+        assert !books_author.unique
+        let isbn = rst_find_blob(s, "books", "isbn13") ?? fail RestoreError.Internal { message: "missing isbn" }
+        assert isbn.unique
+        assert !isbn.index
+        let path = rst_find_blob(s, "$$files", "path") ?? fail RestoreError.Internal { message: "missing path" }
+        assert path.required
+        assert path.unique
+        let url = rst_find_blob(s, "$$files", "url") ?? fail RestoreError.Internal { message: "missing url" }
+        assert url.required
+        assert !url.unique
+    
+        let lib = rst_find_ref(s, "users", "bookshelves") ?? fail RestoreError.Internal { message: "missing usersBookshelves" }
+        assert lib.cardinality is .Many
+        assert !lib.unique
+        assert lib.reverse.is_some()
+        let rev = lib.reverse ?? fail RestoreError.Internal { message: "missing reverse" }
+        assert rev.etype == "bookshelves" && rev.label == "users"
+    
+        let files = rst_find_ref(s, "$$streams", "$$files") ?? fail RestoreError.Internal { message: "missing $$streams$$files" }
+        assert files.cardinality is .Many
+        assert files.unique
+        let files_rev = files.reverse ?? fail RestoreError.Internal { message: "missing files reverse" }
+        assert files_rev.etype == "$$files" && files_rev.label == "$$stream"
+    
+        let primary = rst_find_ref(s, "$$users", "linkedPrimaryUser") ?? fail RestoreError.Internal { message: "missing linkedPrimaryUser" }
+        assert primary.cardinality is .One
+        assert !primary.unique
+    
+        // All attr and ident ids are freshly minted and unique.
+        let attr_ids: Map<str, bool> = Map.new()
+        let ident_ids: Map<str, bool> = Map.new()
+        let i: u64 = 0
+        while i < s.attrs.len() {
+            let a = s.attrs[i]
+            assert attr_ids.lookup(a.id).is_none()
+            assert ident_ids.lookup(a.forward.id).is_none()
+            attr_ids.insert(a.id.clone(), true)
+            ident_ids.insert(a.forward.id.clone(), true)
+            match a.reverse {
+                .Some(r) => {
+                    assert ident_ids.lookup(r.id).is_none()
+                    ident_ids.insert(r.id.clone(), true)
+                }
+                .None => {}
+            }
+            i += 1
+        }
+    
+        let again = parse_restore_schema(RST_FIXTURE_CONFIG)?
+        let original_id = s.id_attrs.lookup("users") ?? fail RestoreError.Internal { message: "missing users id" }
+        let second_id = again.id_attrs.lookup("users") ?? fail RestoreError.Internal { message: "missing users id" }
+        assert original_id != second_id
+    }
+}
+
+test "restore schema parses Blood export config shape" {
+    provide { std.sys.Host } {
+        let s = parse_restore_schema(RST_BLOOD_EXPORT_CONFIG)?
+        assert s.title == "blood-export"
+        assert s.triple_count == 3
+        let id_a = rst_find_blob(s, "goal", "id") ?? fail RestoreError.Internal { message: "missing goal id" }
+        assert id_a.unique
+        let title = rst_find_blob(s, "goal", "title") ?? fail RestoreError.Internal { message: "missing title" }
+        assert !title.unique
+        assert title.index
+        let score = rst_find_blob(s, "goal", "score") ?? fail RestoreError.Internal { message: "missing score" }
+        assert score.unique
+        assert score.required
+        let tag_id = rst_find_blob(s, "tag", "id") ?? fail RestoreError.Internal { message: "missing tag id" }
+        assert tag_id.unique
+        let tags = rst_find_ref(s, "goal", "tags") ?? fail RestoreError.Internal { message: "missing tags" }
+        assert tags.cardinality is .Many
+        assert tags.unique
+        assert tags.required
+        let rev = tags.reverse ?? fail RestoreError.Internal { message: "missing tags reverse" }
+        assert rev.etype == "tag" && rev.label == "goals"
+    }
+}
+
+test "restore schema rejects malformed config" {
+    provide { std.sys.Host } {
+        assert (try { parse_restore_schema("not json")?; false } catch { _ => true })
+        assert (try { parse_restore_schema("{}")?; false } catch { _ => true })
+        assert (try { parse_restore_schema("{\"schema\":{\"entities\":{},\"links\":{},\"bad\":1}}")?; true } catch { _ => false })
+    }
+}
+
+test "restore validation rejects existing destination and missing identifiers" {
+    let ok = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "creator-1".clone() }
+    validate_restore(ok.clone(), false)?
+
+    let existing = try { validate_restore(ok.clone(), true)?; false } catch { e => match e { .ExistingDestination => true, _ => false } }
+    assert existing
+
+    let no_app = RestoreConfig { app_id: "".clone(), title: "t".clone(), creator_id: "creator-1".clone() }
+    let bad1 = try { validate_restore(no_app, false)?; false } catch { e => match e { .InvalidConfig { message } => std.text.contains(message, "required"), _ => false } }
+    assert bad1
+
+    let no_creator = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "".clone() }
+    let bad2 = try { validate_restore(no_creator, false)?; false } catch { e => match e { .InvalidConfig { .. } => true, _ => false } }
+    assert bad2
+}
