@@ -19,6 +19,8 @@ Read this file first when resuming.
 - [x] `restore.blood:110` + `:461`: don't set `is_required=true` on reserved `$` attrs outside the system catalog (`92_editable_attrs.up.sql` rejects it with `required_set_on_reserved_attrs`). (synthesized id attrs and inserted attrs both clear required for `$` etypes)
 - [x] Small: exit with a non-zero code when startup is refused. (`serve` exits 1 after missing `INSTANT_BLOOD_DB_URL` or storage-open failure; verified compiled binary exits 1)
 
+Verification: `BLOOD_CC=clang-18 ./scripts/test.sh` passes on the fresh migrated database (124 migrations; 49/49 tests; release build; live and restart integration).
+
 ## Milestones
 
 | # | Milestone | Spec | Owner | Status |
