@@ -1,6 +1,6 @@
 namespace instant_blood
 
-const TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+const TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p1_test?sslmode=disable"
 
 fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
     std.Uuid.v4()?.text()

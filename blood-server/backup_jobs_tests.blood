@@ -1,6 +1,6 @@
 namespace instant_blood
 
-const BJP_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+const BJP_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p1_test?sslmode=disable"
 // Serialize the new tests because grab_oldest_app_backup_job operates on the
 // shared waiting queue across all apps in the test database.
 const BJP_TEST_LOCK_KEY: i64 = 742019385112
