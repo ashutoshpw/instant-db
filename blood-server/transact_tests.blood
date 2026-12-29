@@ -260,6 +260,27 @@ test "invalid mode is rejected as a bad step without partial writes" {
     assert !db.entity_exists("g2")
 }
 
+test "create mode resolves attributes added in the same transaction" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = AppDb.new("app")
+        let user_setup = tx_json(r#"[
+            ["add-attr", {"id":"uid","value-type":"blob","cardinality":"one","forward-identity":["i1","users","id"],"unique?":true,"index?":false}],
+            ["add-attr", {"id":"uname","value-type":"blob","cardinality":"one","forward-identity":["i2","users","name"],"unique?":false,"index?":false}],
+            ["add-triple", "e1", "uid", "e1", {"mode":"create"}],
+            ["add-triple", "e1", "uname", "user", {"mode":"create"}]
+        ]"#)
+        apply_tx_steps(mut db, user_setup, 1)?
+        let profile_tx = tx_json("[[\"add-attr\",{\"id\":\"pid\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"i3\",\"profiles\",\"id\"],\"unique?\":true,\"index?\":false}],[\"add-attr\",{\"id\":\"pname\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"i4\",\"profiles\",\"name\"],\"unique?\":false,\"index?\":false}],[\"${op}\",\"e1\",\"pid\",\"e1\",{\"mode\":\"create\"}],[\"${op}\",\"e1\",\"pname\",\"profile\",{\"mode\":\"create\"}]]")
+        let tx_id = apply_tx_steps(mut db, profile_tx, 2)?
+        assert tx_id == 2
+        let user_names = db.values_for("e1", "uname")
+        assert (user_names[0].as_str() ?? "") == "user"
+        let profile_names = db.values_for("e1", "pname")
+        assert (profile_names[0].as_str() ?? "") == "profile"
+    }
+}
+
 test "create mode allows the same entity id under a different entity type" {
     let db = AppDb.new("app")
     let setup = tx_json(r#"[
