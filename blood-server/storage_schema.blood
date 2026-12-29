@@ -35,10 +35,218 @@ CREATE INDEX IF NOT EXISTS vae_index ON triples(app_id,value,attr_id,entity_id) 
 CREATE INDEX IF NOT EXISTS attrs_app_id ON attrs(app_id);
 CREATE INDEX IF NOT EXISTS idents_app_id ON idents(app_id);
 CREATE INDEX IF NOT EXISTS triples_app_id ON triples(app_id);
-CREATE TABLE IF NOT EXISTS app_backups(id uuid PRIMARY KEY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, storage_prefix text NOT NULL, backup_at timestamptz NOT NULL DEFAULT now(), isn boolean NOT NULL DEFAULT false, description text, expires_at timestamptz, deletion_marked_at timestamptz, sizes jsonb);
-CREATE TABLE IF NOT EXISTS backup_jobs(id uuid PRIMARY KEY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, job_status text NOT NULL DEFAULT 'waiting', progress text, created_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz, error text);
-CREATE TABLE IF NOT EXISTS app_backup_jobs(id uuid PRIMARY KEY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, backup_id uuid REFERENCES app_backups(id) ON DELETE SET NULL, job_status text NOT NULL DEFAULT 'waiting', progress text, owner text, created_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz, error text);
-CREATE UNIQUE INDEX IF NOT EXISTS app_backup_jobs_one_active ON app_backup_jobs(app_id) WHERE job_status IN ('waiting','processing');
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'isn') THEN
+    CREATE TYPE isn AS (slot_num int, lsn pg_lsn);
+  END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS app_backups(
+  id uuid PRIMARY KEY,
+  app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+  isn isn,
+  backup_at timestamptz NOT NULL,
+  storage_prefix text NOT NULL,
+  files_size bigint,
+  db_size bigint,
+  uncompressed_size bigint,
+  description text,
+  expires_at timestamptz,
+  deletion_marked_at timestamptz
+);
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS isn isn;
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS backup_at timestamptz;
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS storage_prefix text;
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS files_size bigint;
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS db_size bigint;
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS uncompressed_size bigint;
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS description text;
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+ALTER TABLE app_backups ADD COLUMN IF NOT EXISTS deletion_marked_at timestamptz;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
+    WHERE a.attrelid = 'app_backups'::regclass AND a.attname = 'isn' AND t.typname <> 'isn'
+  ) THEN
+    ALTER TABLE app_backups ALTER COLUMN isn DROP NOT NULL;
+    ALTER TABLE app_backups ALTER COLUMN isn DROP DEFAULT;
+    ALTER TABLE app_backups ALTER COLUMN isn TYPE isn USING NULL::isn;
+  END IF;
+END $$;
+ALTER TABLE app_backups DROP COLUMN IF EXISTS sizes;
+ALTER TABLE app_backups ALTER COLUMN backup_at DROP DEFAULT;
+UPDATE app_backups SET backup_at = now() WHERE backup_at IS NULL;
+UPDATE app_backups SET storage_prefix = COALESCE(storage_prefix, 'legacy/' || id::text) WHERE storage_prefix IS NULL;
+ALTER TABLE app_backups ALTER COLUMN backup_at SET NOT NULL;
+ALTER TABLE app_backups ALTER COLUMN storage_prefix SET NOT NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'app_backups'::regclass AND conname = 'app_backups_app_id_fkey'
+  ) THEN
+    ALTER TABLE app_backups
+      ADD CONSTRAINT app_backups_app_id_fkey
+      FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS app_backups_app_id_idx ON app_backups(app_id);
+
+CREATE TABLE IF NOT EXISTS backup_jobs(
+  id uuid PRIMARY KEY,
+  isn isn NOT NULL,
+  backup_at timestamptz NOT NULL,
+  machine_id uuid NOT NULL,
+  max_app_id uuid,
+  triples_processed bigint,
+  apps_processed bigint,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  completed_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS isn isn;
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS backup_at timestamptz;
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS machine_id uuid;
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS max_app_id uuid;
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS triples_processed bigint;
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS apps_processed bigint;
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS completed_at timestamptz;
+ALTER TABLE backup_jobs ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
+    WHERE a.attrelid = 'backup_jobs'::regclass AND a.attname = 'isn' AND t.typname <> 'isn'
+  ) THEN
+    ALTER TABLE backup_jobs ALTER COLUMN isn DROP NOT NULL;
+    ALTER TABLE backup_jobs ALTER COLUMN isn DROP DEFAULT;
+    ALTER TABLE backup_jobs ALTER COLUMN isn TYPE isn USING NULL::isn;
+  END IF;
+END $$;
+ALTER TABLE backup_jobs DROP COLUMN IF EXISTS app_id;
+ALTER TABLE backup_jobs DROP COLUMN IF EXISTS job_status;
+ALTER TABLE backup_jobs DROP COLUMN IF EXISTS progress;
+ALTER TABLE backup_jobs DROP COLUMN IF EXISTS done_at;
+ALTER TABLE backup_jobs DROP COLUMN IF EXISTS error;
+DELETE FROM backup_jobs WHERE isn IS NULL OR backup_at IS NULL OR machine_id IS NULL;
+ALTER TABLE backup_jobs ALTER COLUMN isn SET NOT NULL;
+ALTER TABLE backup_jobs ALTER COLUMN backup_at SET NOT NULL;
+ALTER TABLE backup_jobs ALTER COLUMN machine_id SET NOT NULL;
+ALTER TABLE backup_jobs ALTER COLUMN created_at SET DEFAULT now();
+ALTER TABLE backup_jobs ALTER COLUMN created_at SET NOT NULL;
+ALTER TABLE backup_jobs ALTER COLUMN updated_at SET DEFAULT now();
+ALTER TABLE backup_jobs ALTER COLUMN updated_at SET NOT NULL;
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS trigger AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS update_updated_at_trigger ON backup_jobs;
+CREATE TRIGGER update_updated_at_trigger
+BEFORE UPDATE ON backup_jobs
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at_column();
+
+CREATE TABLE IF NOT EXISTS app_backup_jobs(
+  id uuid PRIMARY KEY,
+  app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+  app_backup_id uuid REFERENCES app_backups(id) ON DELETE SET NULL,
+  worker_id text,
+  job_status text NOT NULL DEFAULT 'waiting',
+  description text,
+  error text,
+  work_estimate bigint,
+  work_completed bigint,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  done_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS app_backup_id uuid;
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS worker_id text;
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS job_status text NOT NULL DEFAULT 'waiting';
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS description text;
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS error text;
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS work_estimate bigint;
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS work_completed bigint;
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS done_at timestamptz;
+ALTER TABLE app_backup_jobs ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_attribute
+    WHERE attrelid = 'app_backup_jobs'::regclass AND attname = 'backup_id' AND NOT attisdropped
+  ) THEN
+    EXECUTE 'UPDATE app_backup_jobs j
+             SET app_backup_id = j.backup_id
+             WHERE j.app_backup_id IS NULL
+               AND EXISTS (SELECT 1 FROM app_backups b WHERE b.id = j.backup_id)';
+    ALTER TABLE app_backup_jobs DROP COLUMN backup_id;
+  END IF;
+END $$;
+ALTER TABLE app_backup_jobs DROP COLUMN IF EXISTS progress;
+ALTER TABLE app_backup_jobs DROP COLUMN IF EXISTS owner;
+UPDATE app_backup_jobs SET job_status = 'waiting' WHERE job_status IS NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'app_backup_jobs'::regclass AND conname = 'app_backup_jobs_app_backup_id_fkey'
+  ) THEN
+    ALTER TABLE app_backup_jobs
+      ADD CONSTRAINT app_backup_jobs_app_backup_id_fkey
+      FOREIGN KEY (app_backup_id) REFERENCES app_backups(id) ON DELETE SET NULL;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'app_backup_jobs'::regclass AND conname = 'app_backup_jobs_app_id_fkey'
+  ) THEN
+    ALTER TABLE app_backup_jobs
+      ADD CONSTRAINT app_backup_jobs_app_id_fkey
+      FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE;
+  END IF;
+END $$;
+ALTER TABLE app_backup_jobs ALTER COLUMN job_status SET DEFAULT 'waiting';
+ALTER TABLE app_backup_jobs ALTER COLUMN job_status SET NOT NULL;
+ALTER TABLE app_backup_jobs ALTER COLUMN created_at SET DEFAULT now();
+ALTER TABLE app_backup_jobs ALTER COLUMN created_at SET NOT NULL;
+ALTER TABLE app_backup_jobs ALTER COLUMN updated_at SET DEFAULT now();
+ALTER TABLE app_backup_jobs ALTER COLUMN updated_at SET NOT NULL;
+DROP TRIGGER IF EXISTS update_updated_at_trigger ON app_backup_jobs;
+CREATE TRIGGER update_updated_at_trigger
+BEFORE UPDATE ON app_backup_jobs
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at_column();
+DROP INDEX IF EXISTS app_backup_jobs_one_active;
+CREATE INDEX IF NOT EXISTS app_backup_jobs_app_id_idx ON app_backup_jobs(app_id);
+DO $$
+DECLARE idxdef text;
+BEGIN
+  SELECT indexdef INTO idxdef
+  FROM pg_indexes
+  WHERE schemaname = current_schema() AND indexname = 'app_backup_jobs_one_in_flight_per_app';
+  IF idxdef IS NOT NULL AND (idxdef NOT LIKE 'CREATE UNIQUE INDEX%' OR idxdef NOT LIKE '%waiting%' OR idxdef NOT LIKE '%processing%') THEN
+    EXECUTE 'DROP INDEX app_backup_jobs_one_in_flight_per_app';
+  END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS app_backup_jobs_one_in_flight_per_app ON app_backup_jobs(app_id) WHERE job_status IN ('waiting','processing');
+DO $$
+DECLARE idxdef text;
+BEGIN
+  SELECT indexdef INTO idxdef
+  FROM pg_indexes
+  WHERE schemaname = current_schema() AND indexname = 'app_backup_jobs_next_waiting';
+  IF idxdef IS NOT NULL AND (idxdef NOT LIKE '%created_at%' OR idxdef NOT LIKE '%worker_id IS NULL%' OR idxdef NOT LIKE '%waiting%') THEN
+    EXECUTE 'DROP INDEX app_backup_jobs_next_waiting';
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS app_backup_jobs_next_waiting ON app_backup_jobs(created_at) WHERE worker_id IS NULL AND job_status = 'waiting';
 CREATE TABLE IF NOT EXISTS app_restore_jobs(id uuid PRIMARY KEY, app_id uuid NOT NULL, creator_id uuid REFERENCES instant_users(id) ON DELETE SET NULL, org_id uuid, title text, zip_path text NOT NULL, job_status text NOT NULL DEFAULT 'waiting', progress text, error text, created_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS app_restore_jobs_app_id ON app_restore_jobs(app_id);
 CREATE TABLE IF NOT EXISTS transactions(id BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
