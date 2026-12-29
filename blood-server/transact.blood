@@ -149,7 +149,9 @@ priv fn entity_exists_for_attr(db: AppDb, steps: std.json.Value, eid: str, aid: 
             let etype = attr.forward.etype.clone()
             for t in db.triples {
                 if t.e == eid {
-                    match validation_attr_for_id(db, steps, t.a.clone())? {
+                    // Existing triples belong to pre-transaction attributes, not
+                    // optimistic same-transaction add/delete-attr changes.
+                    match db.attrs.lookup(t.a.clone()) {
                         .Some(t_attr) => {
                             if t_attr.forward.etype == etype {
                                 return true
@@ -161,7 +163,7 @@ priv fn entity_exists_for_attr(db: AppDb, steps: std.json.Value, eid: str, aid: 
             }
             false
         }
-        .None => db.entity_exists(eid)
+        .None => fail .UnknownAttr { id: aid.clone() }
     }
 }
 

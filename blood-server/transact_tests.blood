@@ -16,6 +16,18 @@ fn modes_seed_db() -> AppDb fails { ModelError } {
     db
 }
 
+fn delete_attr_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"gstatus","value-type":"blob","cardinality":"one","forward-identity":["i3","goals","status"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gtitle", "ship"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
 test "add-attr and add-triple persist an entity" {
     let db = AppDb.new("app")
     let steps = tx_json(r#"[
@@ -313,4 +325,56 @@ test "create mode allows the same entity id under a different entity type" {
     }
     assert err.contains("Creating entities that exist: e1")
     assert db.tx_id == 2
+}
+
+test "create mode rejects existing entity after same-transaction delete-attr" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = delete_attr_seed_db()?
+        let steps = tx_json("[[\"delete-attr\",\"gtitle\"],[\"${op}\",\"g1\",\"gstatus\",\"active\",{\"mode\":\"create\"}]]")
+        let err = try {
+            apply_tx_steps(mut db, steps, 2)?
+            ""
+        } catch {
+            ModelError.BadStep { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert err.contains("Creating entities that exist: g1")
+        assert db.tx_id == 1
+        assert db.values_for("g1", "gtitle").len() == 1
+        assert db.values_for("g1", "gstatus").len() == 0
+    }
+}
+
+test "update mode succeeds after same-transaction delete-attr" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = delete_attr_seed_db()?
+        let steps = tx_json("[[\"delete-attr\",\"gtitle\"],[\"${op}\",\"g1\",\"gstatus\",\"active\",{\"mode\":\"update\"}]]")
+        let tx_id = apply_tx_steps(mut db, steps, 2)?
+        assert tx_id == 2
+        assert db.values_for("g1", "gtitle").len() == 0
+        let statuses = db.values_for("g1", "gstatus")
+        assert statuses.len() == 1
+        assert (statuses[0].as_str() ?? "") == "active"
+    }
+}
+
+test "create mode rejects attributes deleted in the same transaction" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = modes_seed_db()?
+        let steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"created\",{\"mode\":\"create\"}],[\"delete-attr\",\"gtitle\"]]")
+        let err = try {
+            apply_tx_steps(mut db, steps, 2)?
+            ""
+        } catch {
+            ModelError.UnknownAttr { id } => id.clone()
+            _ => "unexpected error"
+        }
+        assert err == "gtitle"
+        assert db.tx_id == 1
+        assert !db.entity_exists("g2")
+        assert db.attrs.lookup("gtitle").is_some()
+    }
 }
