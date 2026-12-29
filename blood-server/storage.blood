@@ -45,7 +45,7 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
     let aid = try { pg.decode_uuid(app_id)? } catch { e => fail .Codec { message: std.text.show(e) } }
     let app_rows = storage.conn.query("SELECT id FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 101, .Auto) catch { e => fail sql_error(e) }
     if app_rows.rows.len() == 0 { return .None }
-    let attr_rows = storage.conn.query("SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,required FROM attrs WHERE app_id=$1 AND deletion_marked_at IS NULL ORDER BY id", [pg.Param.uuid(aid)], 102, .Auto) catch { e => fail sql_error(e) }
+    let attr_rows = storage.conn.query("SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,is_required FROM attrs WHERE app_id=$1 AND deletion_marked_at IS NULL ORDER BY id", [pg.Param.uuid(aid)], 102, .Auto) catch { e => fail sql_error(e) }
     let attrs: Vec<Attr> = []
     for row in attr_rows.rows {
         let id = uuid_text(row_text(row, 0)?)?
@@ -72,7 +72,8 @@ pub fn Storage.commit_snapshot(mut storage: Storage, db: AppDb) -> i64 needs { s
     let aid = try { pg.decode_uuid(db.id)? } catch { e => fail .Codec { message: std.text.show(e) } }
     let txid = db.tx_id
     let result = try storage.conn.tx(|mut c: pg.Conn| -> i64 {
-        let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING", [pg.Param.uuid(aid), pg.Param.uuid(std.Uuid.nil()), pg.Param.text("Blood app")], 201, .Auto)?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR)?
+         let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING", [pg.Param.uuid(aid), pg.Param.uuid(creator), pg.Param.text("Blood app")], 201, .Auto)?
         let _ = c.exec("DELETE FROM triples WHERE app_id=$1", [pg.Param.uuid(aid)], 202, .Auto)?
         let _ = c.exec("DELETE FROM idents WHERE app_id=$1", [pg.Param.uuid(aid)], 203, .Auto)?
         let _ = c.exec("DELETE FROM attrs WHERE app_id=$1", [pg.Param.uuid(aid)], 204, .Auto)?
