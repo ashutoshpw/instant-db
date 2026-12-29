@@ -383,25 +383,30 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
         }
     }
 
-    // Validate that every file present in the upload is referenced by a
-    // `$files` `location-id` triple; orphan uploads fail the restore.
-    let location_ids: Map<str, bool> = Map.new()
+    // Validate that every `$files` `location-id` triple references a file
+    // included in the restore upload; a missing file fails the restore,
+    // including when `file_ids` is empty.
+    let file_id_set: Map<str, bool> = Map.new()
+    for fid in req.file_ids {
+        file_id_set.insert(fid.clone(), true)
+    }
     let files_attr_key = rst_attr_key("$$files".clone(), "location-id".clone())
     let files_location_attr_id = attr_ids.lookup(files_attr_key) ?? ""
-    let i: u64 = 0
-    while i < triples.len() {
-        let t = triples[i]
-        if files_location_attr_id.len() > 0 && t.a == files_location_attr_id {
-            match t.v.as_str() {
-                .Some(s) => { location_ids.insert(s.clone(), true) }
-                .None => {}
+    if files_location_attr_id.len() > 0 {
+        let i: u64 = 0
+        while i < triples.len() {
+            let t = triples[i]
+            if t.a == files_location_attr_id {
+                match t.v.as_str() {
+                    .Some(s) => {
+                        if file_id_set.lookup(s.clone()).is_none() {
+                            fail .MissingFile { id: s.clone() }
+                        }
+                    }
+                    .None => {}
+                }
             }
-        }
-        i += 1
-    }
-    for fid in req.file_ids {
-        if location_ids.lookup(fid.clone()).is_none() {
-            fail .MissingFile { id: fid.clone() }
+            i += 1
         }
     }
 

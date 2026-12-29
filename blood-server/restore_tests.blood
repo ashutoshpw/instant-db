@@ -541,3 +541,48 @@ test "postgres restore upload staging path" {
         std.sys.Fs.remove_tree(dest)?
     }
 }
+
+
+const RST_FILES_CONFIG: str = "{\"title\":\"files-check\",\"counts\":{\"$$files\":1},\"tripleCount\":2,\"schema\":{\"entities\":{\"$$files\":{\"attrs\":{\"location-id\":{\"valueType\":\"string\",\"config\":{}}}}},\"links\":{}}}"
+
+fn rst_files_req(app_id: str, creator_id: str, line: str, fids: Vec<str>) -> RestoreRequest {
+    RestoreRequest {
+        config: RestoreConfig { app_id: app_id.clone(), title: "files-check".clone(), creator_id: creator_id.clone(), org_id: .None },
+        config_json: RST_FILES_CONFIG.clone(),
+        entity_files: [RestoreEntityFile { etype: "$$files".clone(), lines: [line.clone()] }],
+        file_ids: fids.clone(),
+    }
+}
+
+@tag("postgres")
+test "postgres restore rejects location-id missing from uploaded file_ids" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let creator_id = rst_new_uuid()?
+        let app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, app_id.clone())
+        defer rst_cleanup_creator(mut storage, creator_id.clone())
+        let cid = pg.decode_uuid(creator_id.clone())?
+        let _ = storage.conn.exec("INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(cid), pg.Param.text("rst-${creator_id}@test.invalid".clone())], 650, .Auto)?
+        let file_entity = rst_new_uuid()?
+        let location_id = "loc-required"
+        let line = "{\"entity\":{\"id\":\"${file_entity}\",\"location-id\":\"${location_id}\"},\"createdAt\":1000}"
+
+        // An empty upload list must still fail when a location-id is referenced.
+        let empty_missing = try { let _ = restore_app(mut storage, rst_files_req(app_id.clone(), creator_id.clone(), line.clone(), []))?; false } catch {
+            e => match e { .MissingFile { id } => id == location_id, _ => false }
+        }
+        assert empty_missing
+
+        // A non-empty upload list missing the referenced file also fails.
+        let other_missing = try { let _ = restore_app(mut storage, rst_files_req(app_id.clone(), creator_id.clone(), line.clone(), ["other-location".clone()]))?; false } catch {
+            e => match e { .MissingFile { id } => id == location_id, _ => false }
+        }
+        assert other_missing
+
+        // Restore succeeds once the referenced location-id is uploaded.
+        let summary = restore_app(mut storage, rst_files_req(app_id.clone(), creator_id.clone(), line.clone(), [location_id.clone()]))?
+        assert summary.triple_count == 2
+    }
+}
