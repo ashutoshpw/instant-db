@@ -234,3 +234,195 @@ test "postgres restore round-trips zeneca fixture schema and triples" {
 
     }
 }
+
+fn rst_delete_restore_job(mut storage: Storage, job_id: str) -> () needs { std.sys.Net, std.sys.Poll } {
+    let jid = pg.decode_uuid(job_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM app_restore_jobs WHERE id=$1", [pg.Param.uuid(jid)], 663, .Auto)?; true } catch { _ => false }
+}
+
+fn rst_delete_restore_jobs_with_prefix(mut storage: Storage, prefix: str) -> () needs { std.sys.Net, std.sys.Poll } {
+    let _ = try { storage.conn.exec("DELETE FROM app_restore_jobs WHERE zip_path LIKE $1", [pg.Param.text("${prefix}%")], 664, .Auto)?; true } catch { _ => false }
+}
+
+fn rst_new_job(id: str, app_id: str, creator_id: Option<str>, zip_path: str) -> NewRestoreJob {
+    NewRestoreJob {
+        id: id.clone(),
+        app_id: app_id.clone(),
+        creator_id: creator_id.clone(),
+        org_id: .None,
+        title: .Some("rst job".clone()),
+        zip_path: zip_path.clone(),
+    }
+}
+
+@tag("postgres")
+test "postgres app_restore_jobs lifecycle and state guards" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let job_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, job_id.clone())
+        let app_id = rst_new_uuid()?
+        let zip_path = "/tmp/instant-restore-uploads/${job_id}.zip"
+        let created = create_restore_job(mut storage, rst_new_job(job_id.clone(), app_id.clone(), .Some(SYSTEM_CREATOR), zip_path.clone()))?
+        assert created.id == job_id
+        assert created.app_id == app_id
+        assert (created.creator_id ?? "") == SYSTEM_CREATOR
+        assert created.org_id.is_none()
+        assert (created.title ?? "") == "rst job"
+        assert created.zip_path == zip_path
+        assert created.job_status == "waiting"
+        assert created.progress.is_none()
+        assert created.error.is_none()
+        assert created.done_at.is_none()
+        assert created.created_at.ends_with("Z")
+        assert created.updated_at.ends_with("Z")
+
+        let got = get_restore_job(mut storage, job_id.clone())?
+        match got {
+            .Some(job) => assert job.id == job_id && job.job_status == "waiting",
+            .None => assert false,
+        }
+
+        // waiting jobs cannot accept progress or complete; errored/cancel allowed.
+        assert report_restore_job_progress(mut storage, job_id.clone(), "Restored 1 triples")? == false
+        assert mark_restore_job_completed(mut storage, job_id.clone())? == false
+        assert mark_restore_job_processing(mut storage, job_id.clone())? == true
+        assert mark_restore_job_processing(mut storage, job_id.clone())? == false
+        assert report_restore_job_progress(mut storage, job_id.clone(), "Restored 10 / 20 triples")? == true
+        let processing = get_restore_job(mut storage, job_id.clone())?
+        match processing {
+            .Some(job) => {
+                assert job.job_status == "processing"
+                assert (job.progress ?? "") == "Restored 10 / 20 triples"
+                assert job.done_at.is_none()
+            },
+            .None => assert false,
+        }
+        assert mark_restore_job_completed(mut storage, job_id.clone())? == true
+        assert mark_restore_job_completed(mut storage, job_id.clone())? == false
+        assert report_restore_job_progress(mut storage, job_id.clone(), "late")? == false
+        assert cancel_restore_job(mut storage, job_id.clone())?.is_none()
+        let completed = get_restore_job(mut storage, job_id.clone())?
+        match completed {
+            .Some(job) => {
+                assert job.job_status == "completed"
+                assert job.done_at.is_some()
+            },
+            .None => assert false,
+        }
+
+        // errored from waiting
+        let err_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, err_id.clone())
+        let err_app = rst_new_uuid()?
+        let _ = create_restore_job(mut storage, rst_new_job(err_id.clone(), err_app, .None, "/tmp/err.zip".clone()))?
+        assert mark_restore_job_errored(mut storage, err_id.clone(), "zip missing")? == true
+        assert mark_restore_job_errored(mut storage, err_id.clone(), "again")? == false
+        let errored = get_restore_job(mut storage, err_id.clone())?
+        match errored {
+            .Some(job) => {
+                assert job.job_status == "errored"
+                assert (job.error ?? "") == "zip missing"
+                assert job.done_at.is_some()
+            },
+            .None => assert false,
+        }
+
+        // cancel from processing returns updated row
+        let cancel_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, cancel_id.clone())
+        let cancel_app = rst_new_uuid()?
+        let _ = create_restore_job(mut storage, rst_new_job(cancel_id.clone(), cancel_app, .None, "/tmp/cancel.zip".clone()))?
+        assert mark_restore_job_processing(mut storage, cancel_id.clone())? == true
+        let cancelled = cancel_restore_job(mut storage, cancel_id.clone())?
+        match cancelled {
+            .Some(job) => {
+                assert job.id == cancel_id
+                assert job.job_status == "cancelled"
+                assert job.done_at.is_some()
+            },
+            .None => assert false,
+        }
+        assert cancel_restore_job(mut storage, cancel_id.clone())?.is_none()
+        assert mark_restore_job_completed(mut storage, cancel_id.clone())? == false
+
+        // cancel waiting job
+        let wait_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, wait_id.clone())
+        let wait_app = rst_new_uuid()?
+        let _ = create_restore_job(mut storage, rst_new_job(wait_id.clone(), wait_app, .None, "/tmp/wait.zip".clone()))?
+        match cancel_restore_job(mut storage, wait_id.clone())? {
+            .Some(job) => assert job.job_status == "cancelled",
+            .None => assert false,
+        }
+
+        // invalid id rejected by validation, not SQL
+        let bad = try { get_restore_job(mut storage, "not-a-uuid".clone())? .is_none() } catch { e => match e { .InvalidConfig => true, _ => false } }
+        assert bad
+    }
+}
+
+@tag("postgres")
+test "postgres app_restore_jobs recent is newest-first and limited to 20" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let prefix = "rst-recent-test-"
+        rst_delete_restore_jobs_with_prefix(mut storage, prefix)
+        defer rst_delete_restore_jobs_with_prefix(mut storage, prefix)
+        let ids: Vec<str> = []
+        let i: u64 = 0
+        while i < 21 {
+            let id = rst_new_uuid()?
+            let app_id = rst_new_uuid()?
+            let zip_path = "${prefix}${std.text.show(i)}"
+            let _ = create_restore_job(mut storage, rst_new_job(id.clone(), app_id, .None, zip_path))?
+            let sec = if i < 10 { "0${std.text.show(i)}" } else { "${std.text.show(i)}" }
+            let idp = pg.decode_uuid(id.clone())?
+            let _ = storage.conn.exec(
+                "UPDATE app_restore_jobs SET created_at=$2::timestamptz WHERE id=$1",
+                [pg.Param.uuid(idp), pg.Param.text("2099-01-01T00:00:${sec}Z")],
+                665,
+                .Auto,
+            )?
+            ids.push(id)
+            i += 1
+        }
+        let recent = get_recent_restore_jobs(mut storage)?
+        assert recent.len() == 20
+        let j: u64 = 1
+        while j < recent.len() {
+            assert recent[j - 1].created_at >= recent[j].created_at
+            j += 1
+        }
+        // Our 21 jobs are dated in 2099, so the 20 newest are indices 20 down to 1.
+        assert recent[0].id == ids[20]
+        assert recent[19].id == ids[1]
+        let newest_id = ids[0].clone()
+        let oldest_found = false
+        for job in recent {
+            if job.id == newest_id { oldest_found = true }
+        }
+        assert !oldest_found
+    }
+}
+
+@tag("postgres")
+test "postgres restore upload staging path" {
+    provide { std.sys.Host } {
+        let base = match std.sys.Env.var("TMPDIR") {
+            .Some(v) => if v.len() > 0 { v } else { "/tmp".clone() },
+            .None => "/tmp".clone(),
+        }
+        let expected_dir = std.path.join(base, "instant-restore-uploads")
+        assert restore_upload_dir() == expected_dir
+        let job_id = rst_new_uuid()?
+        let payload: Vec<u8> = [80, 75, 3, 4, 9]
+        let dest = store_restore_zip(job_id.clone(), payload)?
+        assert dest == std.path.join(expected_dir, "${job_id}.zip")
+        assert std.sys.Fs.exists(dest.clone())?
+        assert std.sys.Fs.read(dest.clone())? == payload
+        std.sys.Fs.remove_tree(dest)?
+    }
+}

@@ -39,6 +39,7 @@ BEGIN
     AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.proname='update_updated_at_column' AND n.nspname=ANY(current_schemas(false)))
     AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='backup_jobs' AND n.nspname=ANY(current_schemas(false)))
     AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='app_backup_jobs' AND n.nspname=ANY(current_schemas(false)))
+    AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='app_restore_jobs' AND n.nspname=ANY(current_schemas(false)))
     AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_one_in_flight_per_app' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%app_id%' AND indexdef LIKE '%waiting%' AND indexdef LIKE '%processing%')
     AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_next_waiting' AND indexdef LIKE '%created_at%' AND indexdef LIKE '%worker_id IS NULL%' AND indexdef LIKE '%waiting%')
     AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backups_app_id_idx')
@@ -80,6 +81,7 @@ BEGIN
     AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.proname='update_updated_at_column' AND n.nspname=ANY(current_schemas(false)))
     AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='backup_jobs' AND n.nspname=ANY(current_schemas(false)))
     AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='app_backup_jobs' AND n.nspname=ANY(current_schemas(false)))
+    AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='app_restore_jobs' AND n.nspname=ANY(current_schemas(false)))
     AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_one_in_flight_per_app' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%app_id%' AND indexdef LIKE '%waiting%' AND indexdef LIKE '%processing%')
     AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backup_jobs_next_waiting' AND indexdef LIKE '%created_at%' AND indexdef LIKE '%worker_id IS NULL%' AND indexdef LIKE '%waiting%')
     AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND indexname='app_backups_app_id_idx')
@@ -333,8 +335,52 @@ BEGIN
   END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS app_backup_jobs_next_waiting ON app_backup_jobs(created_at) WHERE worker_id IS NULL AND job_status = 'waiting';
-CREATE TABLE IF NOT EXISTS app_restore_jobs(id uuid PRIMARY KEY, app_id uuid NOT NULL, creator_id uuid REFERENCES instant_users(id) ON DELETE SET NULL, org_id uuid, title text, zip_path text NOT NULL, job_status text NOT NULL DEFAULT 'waiting', progress text, error text, created_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
-CREATE INDEX IF NOT EXISTS app_restore_jobs_app_id ON app_restore_jobs(app_id);
+CREATE TABLE IF NOT EXISTS app_restore_jobs(
+  id uuid PRIMARY KEY,
+  app_id uuid NOT NULL,
+  creator_id uuid REFERENCES instant_users(id) ON DELETE SET NULL,
+  org_id uuid,
+  title text,
+  zip_path text NOT NULL,
+  job_status text NOT NULL DEFAULT 'waiting',
+  progress text,
+  error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  done_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE app_restore_jobs ADD COLUMN IF NOT EXISTS creator_id uuid;
+ALTER TABLE app_restore_jobs ADD COLUMN IF NOT EXISTS org_id uuid;
+ALTER TABLE app_restore_jobs ADD COLUMN IF NOT EXISTS title text;
+ALTER TABLE app_restore_jobs ADD COLUMN IF NOT EXISTS progress text;
+ALTER TABLE app_restore_jobs ADD COLUMN IF NOT EXISTS error text;
+ALTER TABLE app_restore_jobs ADD COLUMN IF NOT EXISTS done_at timestamptz;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+    WHERE c.conrelid = 'app_restore_jobs'::regclass
+      AND c.contype = 'f'
+      AND a.attname = 'creator_id'
+  ) THEN
+    ALTER TABLE app_restore_jobs ADD CONSTRAINT app_restore_jobs_creator_id_fkey FOREIGN KEY (creator_id) REFERENCES instant_users(id) ON DELETE SET NULL;
+  END IF;
+END $$;
+ALTER TABLE app_restore_jobs ALTER COLUMN job_status SET DEFAULT 'waiting';
+ALTER TABLE app_restore_jobs ALTER COLUMN job_status SET NOT NULL;
+ALTER TABLE app_restore_jobs ALTER COLUMN created_at SET DEFAULT now();
+ALTER TABLE app_restore_jobs ALTER COLUMN created_at SET NOT NULL;
+ALTER TABLE app_restore_jobs ALTER COLUMN updated_at SET DEFAULT now();
+ALTER TABLE app_restore_jobs ALTER COLUMN updated_at SET NOT NULL;
+DROP INDEX IF EXISTS app_restore_jobs_app_id;
+CREATE INDEX IF NOT EXISTS app_restore_jobs_app_id_idx ON app_restore_jobs(app_id);
+DROP TRIGGER IF EXISTS update_updated_at_trigger ON app_restore_jobs;
+CREATE TRIGGER update_updated_at_trigger
+BEFORE UPDATE ON app_restore_jobs
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at_column();
 CREATE TABLE IF NOT EXISTS transactions(id BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
 
 $blood_bootstrap_ddl$;

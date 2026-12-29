@@ -236,3 +236,52 @@ composite binding.
 - `restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary needs { Net, Poll, Random } fails { RestoreError }`
 - Flow: `parse_restore_schema` -> destination exists check (`apps.id`) -> `validate_restore` -> creator exists (`instant_users.id`) -> parse JSONL entity lines (`{"entity":{...},"createdAt":ms}`, attribute arrays expand per value, `id` triple emitted from `entity.id`, unknown attr fails) -> `$files` `location-id` validation against `file_ids` (`MissingFile`) -> one `storage.conn.tx` inserting `apps`, `attrs`, `idents`, batched `triples` (500 rows/statement, `to_timestamp($ms/1000.0)`, `md5(v.encode())`, flags derived from attrs) -> on error best-effort `DELETE FROM apps WHERE id=$1` and map pg error.
 - Signatures used: `pg.Param.{uuid,text}`, `pg.decode_uuid`, `pg.decode_i64`, `std.fs` not needed in engine (JSONL lines already supplied; zip extraction is caller concern). `Storage.conn` is pub; `pg.Conn.tx(|mut c: pg.Conn| -> RestoreSummary { ... })`.
+
+### Task 7b — restore engine and `app_restore_jobs` lifecycle (done)
+
+`restore.blood` now implements the full restore engine and restore-job CRUD
+against the upstream `123_app_restore_jobs.up.sql` schema. The bootstrap DDL
+upgrades pre-existing local tables in place (missing columns, creator FK,
+status defaults/not-null, `app_restore_jobs_app_id_idx`, and the
+`update_updated_at_trigger` trigger).
+
+Engine behavior (from Task 7a Slice 2) covers typed upstream configs and Blood
+export configs, reminted attr/ident UUIDs, preserved entity UUIDs, synthesized
+and parsed implicit `id` attrs and links, `$files` `location-id` validation
+(`MissingFile`), batched triple inserts, and cleanup by `DELETE FROM apps` on
+transaction failure. Restore-job behavior mirrors upstream
+`instant.db.app-restore-jobs`: staged zips live under
+`<TMPDIR-or-/tmp>/instant-restore-uploads/<job-id>.zip`, recent jobs are
+newest-first limited to 20, transitions are `waiting -> processing ->
+completed`, `waiting|processing -> errored|cancelled`, progress is accepted only
+while `processing` (also the cancellation checkpoint), and timestamps are
+returned as UTC `YYYY-MM-DDTHH:MM:SSZ` text. The admin projection exposes
+`id, app_id, title, job_status, progress, error, created_at, done_at,
+updated_at`.
+
+Exported types: `RestoreRequest`, `RestoreConfig`, `RestoreEntityFile`,
+`RestoreTriple`, `RestoreSchema`, `RestoreSummary`, `RestoreError`,
+`RestoreJob`, `NewRestoreJob`, `RestoreJobAdmin`.
+
+Exported restore-job functions (all read/mutate `mut storage: Storage`, need
+`std.sys.Net, std.sys.Poll`, fail `RestoreError`; `create_restore_job` also
+needs `std.sys.Random`? no — caller supplies id):
+
+- `job_to_admin(job: RestoreJob) -> RestoreJobAdmin`
+- `create_restore_job(mut storage, input: NewRestoreJob) -> RestoreJob`
+- `get_restore_job(mut storage, id: str) -> Option<RestoreJob>`
+- `get_recent_restore_jobs(mut storage) -> Vec<RestoreJob>`
+- `mark_restore_job_processing(mut storage, id: str) -> bool`
+- `mark_restore_job_completed(mut storage, id: str) -> bool`
+- `mark_restore_job_errored(mut storage, id: str, error_message: str) -> bool`
+- `report_restore_job_progress(mut storage, id: str, progress: str) -> bool`
+- `cancel_restore_job(mut storage, id: str) -> Option<RestoreJob>`
+- `restore_upload_dir() -> str` (needs `std.sys.Env`)
+- `store_restore_zip(job_id: str, zip_bytes: Vec<u8>) -> str` (needs
+  `std.sys.Env, std.sys.Fs`, fails `std.sys.IoError`)
+
+`org_id` is stored as a plain UUID column with no FK because the Blood
+bootstrap does not create `orgs`; org restores remain rejected by
+`validate_restore`. `restore_tests.blood` covers schema parsing, validation,
+zeneca fixture round-trip, job lifecycle/state guards, recent-job ordering and
+limit, and upload staging under `TMPDIR`.

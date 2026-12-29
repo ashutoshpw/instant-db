@@ -437,3 +437,198 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// app_restore_jobs lifecycle (Task 7b). Mirrors upstream
+// instant.db.app-restore-jobs: the admin route stages the uploaded zip under
+// `<tmpdir>/instant-restore-uploads/<job-id>.zip`, inserts a waiting job, and
+// drives the state machine waiting -> processing -> completed | errored |
+// cancelled. Timestamps use the same UTC `YYYY-MM-DDTHH:MM:SSZ` text format as
+// backup.blood.
+// ---------------------------------------------------------------------------
+
+pub struct RestoreJob {
+    pub id: str,
+    pub app_id: str,
+    pub creator_id: Option<str>,
+    pub org_id: Option<str>,
+    pub title: Option<str>,
+    pub zip_path: str,
+    pub job_status: str,
+    pub progress: Option<str>,
+    pub error: Option<str>,
+    pub created_at: str,
+    pub done_at: Option<str>,
+    pub updated_at: str,
+}
+
+pub struct NewRestoreJob {
+    pub id: str,
+    pub app_id: str,
+    pub creator_id: Option<str>,
+    pub org_id: Option<str>,
+    pub title: Option<str>,
+    pub zip_path: str,
+}
+
+pub struct RestoreJobAdmin {
+    pub id: str,
+    pub app_id: str,
+    pub title: Option<str>,
+    pub job_status: str,
+    pub progress: Option<str>,
+    pub error: Option<str>,
+    pub created_at: str,
+    pub done_at: Option<str>,
+    pub updated_at: str,
+}
+
+pub fn job_to_admin(job: RestoreJob) -> RestoreJobAdmin {
+    RestoreJobAdmin {
+        id: job.id.clone(),
+        app_id: job.app_id.clone(),
+        title: job.title.clone(),
+        job_status: job.job_status.clone(),
+        progress: job.progress.clone(),
+        error: job.error.clone(),
+        created_at: job.created_at.clone(),
+        done_at: job.done_at.clone(),
+        updated_at: job.updated_at.clone(),
+    }
+}
+
+priv fn rst_uuid_param(value: str, field: str) -> pg.Param fails { RestoreError } {
+    let decoded = pg.decode_uuid(value) catch { e => fail .InvalidConfig { message: "invalid ${field}: ${std.text.show(e)}" } }
+    pg.Param.uuid(decoded)
+}
+
+priv fn rst_opt_uuid_param(value: Option<str>, field: str) -> pg.Param fails { RestoreError } {
+    match value {
+        .Some(s) => rst_uuid_param(s, field)?,
+        .None => pg.Param.ext(pg.UUID, false, .None),
+    }
+}
+
+priv fn rst_opt_text_param(value: Option<str>) -> pg.Param {
+    match value {
+        .Some(s) => pg.Param.text(s),
+        .None => pg.Param.null(),
+    }
+}
+
+priv fn rst_row_opt_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fails { RestoreError } {
+    match row[i] {
+        .Some(bytes) => .Some(try { std.bytes.to_str(bytes)? } catch { e => fail .Internal { message: std.text.show(e) } }),
+        .None => .None,
+    }
+}
+
+const RST_JOB_COLS: str = "id::text, app_id::text, creator_id::text, org_id::text, title, zip_path, job_status, progress, error, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(done_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+
+priv fn rst_decode_job_row(row: Vec<Option<Vec<u8>>>) -> RestoreJob fails { RestoreError } {
+    RestoreJob {
+        id: rst_row_text(row, 0)?,
+        app_id: rst_row_text(row, 1)?,
+        creator_id: rst_row_opt_text(row, 2)?,
+        org_id: rst_row_opt_text(row, 3)?,
+        title: rst_row_opt_text(row, 4)?,
+        zip_path: rst_row_text(row, 5)?,
+        job_status: rst_row_text(row, 6)?,
+        progress: rst_row_opt_text(row, 7)?,
+        error: rst_row_opt_text(row, 8)?,
+        created_at: rst_row_text(row, 9)?,
+        done_at: rst_row_opt_text(row, 10)?,
+        updated_at: rst_row_text(row, 11)?,
+    }
+}
+
+pub fn create_restore_job(mut storage: Storage, input: NewRestoreJob) -> RestoreJob needs { std.sys.Net, std.sys.Poll } fails { RestoreError } {
+    let id_param = rst_uuid_param(input.id.clone(), "id")?
+    let app_param = rst_uuid_param(input.app_id.clone(), "app_id")?
+    let creator_param = rst_opt_uuid_param(input.creator_id.clone(), "creator_id")?
+    let org_param = rst_opt_uuid_param(input.org_id.clone(), "org_id")?
+    let title_param = rst_opt_text_param(input.title.clone())
+    let zip_param = pg.Param.text(input.zip_path.clone())
+    let sql = "INSERT INTO app_restore_jobs(id, app_id, creator_id, org_id, title, zip_path, job_status) VALUES($1, $2, $3, $4, $5, $6, 'waiting') RETURNING ${RST_JOB_COLS}"
+    let res = storage.conn.query(sql, [id_param, app_param, creator_param, org_param, title_param, zip_param], 630, .Auto) catch { e => fail rst_sql_error(e) }
+    let out: Option<RestoreJob> = .None
+    for row in res.rows {
+        out = .Some(rst_decode_job_row(row)?)
+    }
+    match out {
+        .Some(job) => job,
+        .None => fail .Internal { message: "insert app_restore_job returned no row" },
+    }
+}
+
+pub fn get_restore_job(mut storage: Storage, id: str) -> Option<RestoreJob> needs { std.sys.Net, std.sys.Poll } fails { RestoreError } {
+    let id_param = rst_uuid_param(id, "id")?
+    let sql = "SELECT ${RST_JOB_COLS} FROM app_restore_jobs WHERE id=$1 LIMIT 1"
+    let res = storage.conn.query(sql, [id_param], 631, .Auto) catch { e => fail rst_sql_error(e) }
+    let out: Option<RestoreJob> = .None
+    for row in res.rows {
+        out = .Some(rst_decode_job_row(row)?)
+    }
+    out
+}
+
+pub fn get_recent_restore_jobs(mut storage: Storage) -> Vec<RestoreJob> needs { std.sys.Net, std.sys.Poll } fails { RestoreError } {
+    let sql = "SELECT ${RST_JOB_COLS} FROM app_restore_jobs ORDER BY created_at DESC LIMIT 20"
+    let res = storage.conn.query(sql, [], 632, .Auto) catch { e => fail rst_sql_error(e) }
+    let out: Vec<RestoreJob> = []
+    for row in res.rows {
+        out.push(rst_decode_job_row(row)?)
+    }
+    out
+}
+
+pub fn mark_restore_job_processing(mut storage: Storage, id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { RestoreError } {
+    let id_param = rst_uuid_param(id, "id")?
+    let n = storage.conn.exec("UPDATE app_restore_jobs SET job_status='processing' WHERE id=$1 AND job_status='waiting'", [id_param], 633, .Auto) catch { e => fail rst_sql_error(e) }
+    n > 0
+}
+
+pub fn mark_restore_job_completed(mut storage: Storage, id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { RestoreError } {
+    let id_param = rst_uuid_param(id, "id")?
+    let n = storage.conn.exec("UPDATE app_restore_jobs SET job_status='completed', done_at=now() WHERE id=$1 AND job_status='processing'", [id_param], 634, .Auto) catch { e => fail rst_sql_error(e) }
+    n > 0
+}
+
+pub fn mark_restore_job_errored(mut storage: Storage, id: str, error_message: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { RestoreError } {
+    let id_param = rst_uuid_param(id, "id")?
+    let n = storage.conn.exec("UPDATE app_restore_jobs SET job_status='errored', error=$2, done_at=now() WHERE id=$1 AND job_status IN ('waiting','processing')", [id_param, pg.Param.text(error_message)], 635, .Auto) catch { e => fail rst_sql_error(e) }
+    n > 0
+}
+
+pub fn report_restore_job_progress(mut storage: Storage, id: str, progress: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { RestoreError } {
+    let id_param = rst_uuid_param(id, "id")?
+    let n = storage.conn.exec("UPDATE app_restore_jobs SET progress=$2 WHERE id=$1 AND job_status='processing'", [id_param, pg.Param.text(progress)], 636, .Auto) catch { e => fail rst_sql_error(e) }
+    n > 0
+}
+
+pub fn cancel_restore_job(mut storage: Storage, id: str) -> Option<RestoreJob> needs { std.sys.Net, std.sys.Poll } fails { RestoreError } {
+    let id_param = rst_uuid_param(id, "id")?
+    let sql = "UPDATE app_restore_jobs SET job_status='cancelled', done_at=now() WHERE id=$1 AND job_status IN ('waiting','processing') RETURNING ${RST_JOB_COLS}"
+    let res = storage.conn.query(sql, [id_param], 637, .Auto) catch { e => fail rst_sql_error(e) }
+    let out: Option<RestoreJob> = .None
+    for row in res.rows {
+        out = .Some(rst_decode_job_row(row)?)
+    }
+    out
+}
+
+pub fn restore_upload_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.len() > 0 { v } else { "/tmp".clone() },
+        .None => "/tmp".clone(),
+    }
+    std.path.join(base, "instant-restore-uploads")
+}
+
+pub fn store_restore_zip(job_id: str, zip_bytes: Vec<u8>) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = restore_upload_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let dest = std.path.join(dir, "${job_id}.zip")
+    std.sys.Fs.write(dest.clone(), zip_bytes)?
+    dest
+}
