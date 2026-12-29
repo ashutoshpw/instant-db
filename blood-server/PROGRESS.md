@@ -343,3 +343,20 @@ limit, and upload staging under `TMPDIR`.
   transaction rollback instead of deleting `apps` by id (avoiding deletion of a
   concurrently created app); bootstrap now adds missing `triples.t bigint NOT
   NULL DEFAULT 0` so upstream-migrated databases become ready and writable.
+
+## Next
+
+- The `BOOTSTRAP_SQL` readiness check rejects an upstream-migrated schema (it
+  requires Blood-only `triples.t`/`deletion`/`size` and extra attrs columns);
+  accept upstream-shaped schemas while still refusing partial/unknown ones.
+- Upstream `triples.created_at` is `bigint` milliseconds, not `timestamptz`;
+  fix the created_at SQL in `restore.blood` and test it against the
+  upstream-migrated database.
+- Migrations-backed test: use `instant_blood_mig_test` with the minimal
+  `69_attrs_etype_label_data.up.sql` attrs DDL (full upstream replay is blocked
+  on PG12: role lacks `CREATE EXTENSION pgcrypto`, and migration 64 needs
+  PG16 `pg_input_is_valid`), write one attr+triple through `Storage`, then
+  restore `server/dev-resources/zeneca-backup.zip`.
+- InstaQL core bugs for M2: `last` returns first N entities (`query.blood:136-148`);
+  create mode overwrites existing entities (`transact.blood:93-96`); deep-merge
+  is shallow (`transact.blood:178-179`).
