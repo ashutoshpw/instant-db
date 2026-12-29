@@ -1,11 +1,13 @@
 namespace instant_blood
 
 // Compatibility tests against the upstream-migration schema in the dedicated
-// instant_blood_p1_mig_test database.
+// migration test database.
 //
 // scripts/test.sh provisions this fresh database by applying every upstream
 // migration in server/resources/migrations/*.up.sql in numeric order.
-const MCT_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p1_mig_test?sslmode=disable"
+fn mct_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_MIG_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_mig_test?sslmode=disable"
+}
 
 fn mct_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
     std.Uuid.v4()?.text()
@@ -36,8 +38,8 @@ fn mct_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.s
     let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 791, .Auto)?; true } catch { _ => false }
 }
 
-fn mct_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
-    Storage.open(StorageConfig { url: MCT_DATABASE_URL })?
+fn mct_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: mct_database_url() })?
 }
 
 @tag("postgres")

@@ -28,7 +28,7 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 const serverBin = process.env.INSTANT_BLOOD_BIN || resolve(scriptDir, '..', 'instant-blood');
 const dbUrl =
   process.env.INSTANT_BLOOD_DB_URL ||
-  'postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p1_test?sslmode=disable';
+  'postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable';
 
 const servers = [];
 const clients = [];
