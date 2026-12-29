@@ -127,15 +127,15 @@ before other milestones start.
   3. load an app's data from Postgres
   4. wire save/load into the server
   5. add restart-persistence test
-  6. backups (6a schema bootstrap + bounded streaming export + tests in progress;
-     6b jobs/backup CRUD)
+  6. backups (6a schema bootstrap + bounded streaming export + tests; 6b jobs/backup
+     CRUD)
   7. restore
   8. remaining review findings (clone, schema/differential/memory/tests/docs)
 - Done: task 1 `1c5feef6`, task 2 `1c391e77`, task 3 `f325b6ee`, task 4 `da0fe3e7`,
   task 5 `19f84066`; 6a schema alignment `9b7b01ac` (app_backups/backup_jobs/app_backup_jobs
-  match upstream 118/121/122/123, includes local legacy-column upgrade). 6a export
-  (`backup.blood` streaming consumer callback + config/schema defs + `backup_tests.blood`)
-  is committed separately when verified.
+  match upstream 118/121/122/123, includes local legacy-column upgrade) and 6a export
+  `8a5cf437` (`backup.blood` streaming consumer callback + config/schema defs +
+  `backup_tests.blood`); 6b jobs/backup CRUD `515d80a9` (details below).
 - Earlier `aistack/codex-mini` and `aistack/coding-pro` M1 subagents were cancelled
   mid-fix. Existing commits `f09c5dbc`, `306f6cf5`, `12cebb64`, plus uncommitted
   `server.blood`/`storage.blood` edits are useful WIP to continue (not complete).
@@ -148,3 +148,60 @@ before other milestones start.
 - Current verification: `blood test --engine vm` (20/20) and `BLOOD_CC=clang-18 blood build --dev` pass.
   Upstream differential execution and sustained-load measurement were not feasible in this subagent pass.
 - Specs list all upstream source files inspected per area.
+
+### Task 6b — backup and backup-job CRUD (`515d80a9`, done)
+
+`backup.blood` now exposes Postgres persistence for `app_backups`,
+`app_backup_jobs`, and machine-wide `backup_jobs`; timestamps are returned as
+deterministic UTC text (`YYYY-MM-DDTHH:MM:SSZ`). `backup_jobs_tests.blood` adds
+six `@tag("postgres")` tests covering enqueue/get/active/duplicate guard, FIFO
+claims, progress/complete/fail/cancel/scoping, stale-job reclaim, `app_backups`
+CRUD/filter/soft-delete, and machine-wide helpers. Full default `blood test`
+suite passes 37/37 (run repeatedly without env overrides).
+
+`storage_schema.blood` also wraps `BOOTSTRAP_SQL` DDL in an advisory-xact-locked
+readiness guard so concurrent `Storage.open` calls skip redundant DDL and avoid
+AccessExclusiveLock deadlocks. The new tests serialize on an advisory lock
+because `grab_oldest_app_backup_job` operates on the shared waiting queue.
+
+Exported types/fields:
+
+- `BackupJobError { Database { message: str }, Codec { message: str }, ActiveJobExists, NotFound }`
+- `NewBackup { id: str, app_id: str, isn: Option<str>, backup_at: str, storage_prefix: str, files_size: Option<i64>, db_size: Option<i64>, uncompressed_size: Option<i64>, description: Option<str>, expires_at: Option<str> }`
+- `BackupRecord { id: str, app_id: str, isn: Option<str>, backup_at: str, storage_prefix: str, files_size: Option<i64>, db_size: Option<i64>, uncompressed_size: Option<i64>, description: Option<str>, expires_at: Option<str>, deletion_marked_at: Option<str> }`
+- `BackupJob { id: str, app_id: str, app_backup_id: Option<str>, worker_id: Option<str>, job_status: str, description: Option<str>, error: Option<str>, work_estimate: Option<i64>, work_completed: Option<i64>, created_at: str, updated_at: str, done_at: Option<str> }`
+- `BackupJobClient { id: str, app_id: str, app_backup_id: Option<str>, job_status: str, description: Option<str>, work_estimate: Option<i64>, work_completed: Option<i64>, created_at: str, updated_at: str, done_at: Option<str> }` (deliberately omits raw `error` and `worker_id`)
+
+Exported functions (all `fails { BackupJobError }`, reading/mutating `mut
+storage: Storage`, with `std.sys.Net, std.sys.Poll` needs unless noted):
+
+- `job_to_client(job: BackupJob) -> BackupJobClient` (no needs/fails)
+- `insert_app_backup(mut storage, input: NewBackup) -> BackupRecord`
+- `get_app_backups_by_app_id(mut storage, app_id: str) -> Vec<BackupRecord>`
+- `get_app_backup_by_id(mut storage, app_id: str, backup_id: str) -> Option<BackupRecord>`
+- `mark_app_backup_deleted(mut storage, app_id: str, backup_id: str) -> bool`
+- `create_app_backup_job(mut storage, app_id: str, description: Option<str>) -> BackupJob` (also needs `std.sys.Random`)
+- `get_app_backup_job(mut storage, app_id: str, job_id: str) -> Option<BackupJob>`
+- `get_app_backup_job_for_client(mut storage, app_id: str, job_id: str) -> Option<BackupJobClient>`
+- `get_active_app_backup_jobs(mut storage, app_id: str) -> Vec<BackupJobClient>`
+- `grab_oldest_app_backup_job(mut storage, worker_id: str) -> Option<BackupJob>`
+- `report_app_backup_job_progress(mut storage, worker_id: str, job_id: str, work_completed: i64) -> bool`
+- `complete_app_backup_job(mut storage, worker_id: str, job_id: str, app_backup_id: str, work_completed: i64) -> bool`
+- `fail_app_backup_job(mut storage, worker_id: str, job_id: str, error_message: str) -> bool`
+- `cancel_app_backup_job(mut storage, app_id: str, job_id: str) -> Option<BackupJob>`
+- `reclaim_stuck_app_backup_jobs(mut storage, threshold_minutes: i64) -> i64`
+- `insert_backup_job(mut storage, id: str, backup_at: str, machine_id: str) -> ()`
+- `update_backup_job_progress(mut storage, id: str, max_app_id: Option<str>, triple_count: i64, app_count: i64) -> bool`
+- `complete_backup_job_row(mut storage, id: str) -> bool`
+
+Deliberately skipped for Task 6b (wire when runtime/admin integration needs
+them): backup feature-flag gating, ephemeral-app handling, and max-triples
+gating. `work_estimate` approximates active work with
+`count(*) FROM triples WHERE app_id = $1 AND NOT deletion` because
+`attr_sketches` is not available in this rewrite.
+
+Composite `isn` limitation: Blood callers cannot construct Postgres composite
+values, so `NewBackup.isn` and `BackupRecord.isn` are text-mapped
+(`$3::isn`/`isn::text`) and `insert_backup_job` uses the fixed literal
+`'(0,0/0)'::isn`. Real machine-wide LSNs require a later SQL update or typed
+composite binding.
