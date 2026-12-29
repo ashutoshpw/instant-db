@@ -9,8 +9,8 @@ Read this file first when resuming.
 - [x] `restore.blood:386-405`: fail on `$files` `location-id` missing from `file_ids` (including empty `file_ids`) + test.
 - [x] `server.blood:19-28`: remove `DATABASE_URL` fallback; require `INSTANT_BLOOD_DB_URL`.
 - [x] `storage_schema.blood:109-116`: refuse unsupported existing schemas before any DDL; guard lines 163-165 and 216-224 destructive steps.
-- [ ] `storage.blood:241` + `restore.blood:424`: write attr `etype`/`label`/`reverse_*`; add migrations-backed write/restore test.
-- [ ] Record InstaQL core bugs (`last`, create overwrite, shallow deep-merge) in `PROGRESS.md`.
+- [x] `storage.blood:241` + `restore.blood:424`: write attr `etype`/`label`/`reverse_*`; add migrations-backed write/restore test.
+- [x] Record InstaQL core bugs (`last`, create overwrite, shallow deep-merge) in `PROGRESS.md`.
 
 ## Milestones
 
@@ -336,27 +336,32 @@ limit, and upload staging under `TMPDIR`.
   is the standalone sustained-load harness documented in `README.md`; its latest
   run passed with flat RSS and 1 Postgres connection.
 - Test totals: `restore_tests.blood` has 9 tests (4 VM + 5 Postgres, the last
-  covering `.One` blob arrays and `many` link splitting); full suite is 47
-  tests passing with `BLOOD_CC=clang-18 blood test`.
+  covering `.One` blob arrays and `many` link splitting); full suite is 49
+  tests passing with `BLOOD_CC=clang-18 ./scripts/test.sh`.
 - Review fixes: restore now splits JSON arrays only for `many` links (a `.One`
   blob array is stored as one JSONB triple); failed restores rely on
   transaction rollback instead of deleting `apps` by id (avoiding deletion of a
   concurrently created app); bootstrap now adds missing `triples.t bigint NOT
   NULL DEFAULT 0` so upstream-migrated databases become ready and writable.
 
-## Next
+## Schema compatibility (done in d5ec265b, e421d661)
 
-- The `BOOTSTRAP_SQL` readiness check rejects an upstream-migrated schema (it
-  requires Blood-only `triples.t`/`deletion`/`size` and extra attrs columns);
-  accept upstream-shaped schemas while still refusing partial/unknown ones.
-- Upstream `triples.created_at` is `bigint` milliseconds, not `timestamptz`;
-  fix the created_at SQL in `restore.blood` and test it against the
-  upstream-migrated database.
-- Migrations-backed test: use `instant_blood_mig_test` with the minimal
-  `69_attrs_etype_label_data.up.sql` attrs DDL (full upstream replay is blocked
-  on PG12: role lacks `CREATE EXTENSION pgcrypto`, and migration 64 needs
-  PG16 `pg_input_is_valid`), write one attr+triple through `Storage`, then
-  restore `server/dev-resources/zeneca-backup.zip`.
+- The `BOOTSTRAP_SQL` readiness check accepts both fresh Blood and
+  upstream-migrated schemas: it requires the 11 shared `triples` columns and
+  treats Blood-only `t`/`deletion`/`size` as optional while still refusing
+  partial/unknown schemas.
+- `triples.created_at` is written as raw bigint milliseconds on upstream
+  schemas and as `timestamptz` on Blood schemas; `t`/`deletion` are only
+  written when present. `storage.blood` commit upserts do the same.
+- Migrations-backed test: `migrations_compat_tests.blood` runs against
+  `instant_blood_mig_test` with the minimal `69_attrs_etype_label_data.up.sql`
+  attrs DDL, writes one attr+triple through `Storage.commit_plan`, then
+  restores the zeneca fixture (`test_resources/zeneca`, byte-identical to
+  `server/dev-resources/zeneca-backup.zip`) with `restore_app` (2855 triples,
+  441 entities, bigint ms timestamps). Full replay of
+  `server/resources/migrations/*.up.sql` from scratch is blocked on PG12: the
+  role lacks `CREATE EXTENSION pgcrypto`, and migration 64 needs PG16
+  `pg_input_is_valid`.
 - InstaQL core bugs for M2: `last` returns first N entities (`query.blood:136-148`);
   create mode overwrites existing entities (`transact.blood:93-96`); deep-merge
   is shallow (`transact.blood:178-179`).
