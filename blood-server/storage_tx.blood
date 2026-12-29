@@ -1,9 +1,131 @@
 namespace instant_blood
 
-// Transaction planning seam shared with later protocol integration. The current
-// protocol still validates against AppDb first; Storage.commit_snapshot performs
-// the atomic SQL boundary after validation.
-pub struct TransactionPlan { pub db: AppDb }
-pub struct CommitResult { pub tx_id: i64, pub snapshot: AppSnapshot }
+// Transaction planning seam shared with later protocol integration. The
+// protocol validates against AppDb first; Storage.commit_plan persists the
+// planned delta atomically in one SQL transaction.
+pub struct TripleKey { pub e: str, pub a: str, pub v: std.json.Value }
 
-pub fn TransactionPlan.from_db(db: AppDb) -> TransactionPlan { TransactionPlan { db } }
+pub struct TransactionPlan {
+    pub app_id: str,
+    pub attrs_upsert: Vec<Attr>,
+    pub attrs_delete: Vec<str>,
+    pub triples_upsert: Vec<Triple>,
+    pub triples_delete: Vec<TripleKey>,
+}
+
+pub struct CommitResult { pub app_id: str, pub tx_id: i64 }
+
+fn value_type_equal(a: ValueType, b: ValueType) -> bool {
+    match a {
+        .Ref => b is .Ref,
+        .Blob => b is .Blob,
+    }
+}
+
+fn cardinality_equal(a: Cardinality, b: Cardinality) -> bool {
+    match a {
+        .One => b is .One,
+        .Many => b is .Many,
+    }
+}
+
+fn ident_equal(a: Ident, b: Ident) -> bool {
+    a.id == b.id && a.etype == b.etype && a.label == b.label
+}
+
+fn attr_equal(a: Attr, b: Attr) -> bool {
+    value_type_equal(a.value_type, b.value_type) &&
+        cardinality_equal(a.cardinality, b.cardinality) &&
+        a.unique == b.unique && a.index == b.index && a.required == b.required &&
+        ident_equal(a.forward, b.forward) &&
+        match a.reverse {
+            .Some(ar) => match b.reverse {
+                .Some(br) => ident_equal(ar, br),
+                .None => false,
+            },
+            .None => b.reverse is .None,
+        }
+}
+
+fn attr_id_present(attrs: Vec<Attr>, id: str) -> bool {
+    for attr in attrs {
+        if attr.id == id { return true }
+    }
+    false
+}
+
+fn attr_in_changed(changed: Vec<Attr>, id: str) -> bool {
+    for attr in changed {
+        if attr.id == id { return true }
+    }
+    false
+}
+
+fn triple_matches(a: Triple, e: str, attr: str, v: std.json.Value) -> bool {
+    a.e == e && a.a == attr && values_equal(a.v, v)
+}
+
+fn triple_exists(triples: Vec<Triple>, e: str, attr: str, v: std.json.Value) -> bool {
+    for t in triples {
+        if t.e == e && t.a == attr && values_equal(t.v, v) { return true }
+    }
+    false
+}
+
+pub fn TransactionPlan.from_db(db: AppDb) -> TransactionPlan {
+    let attrs: Vec<Attr> = []
+    for attr in db.attrs.values() {
+        attrs.push(attr.clone())
+    }
+    TransactionPlan {
+        app_id: db.id.clone(),
+        attrs_upsert: attrs,
+        attrs_delete: [],
+        triples_upsert: db.triples.clone(),
+        triples_delete: [],
+    }
+}
+
+pub fn TransactionPlan.between(before: AppDb, after: AppDb) -> TransactionPlan {
+    let attrs_upsert: Vec<Attr> = []
+    for attr in after.attrs.values() {
+        let changed = true
+        match before.attrs.get_view(attr.id) {
+            .Some(old) => changed = !attr_equal(old, attr),
+            .None => changed = true,
+        }
+        if changed { attrs_upsert.push(attr.clone()) }
+    }
+    let attrs_delete: Vec<str> = []
+    for attr in before.attrs.values() {
+        if !attr_id_present(after.attrs.values(), attr.id) {
+            attrs_delete.push(attr.id.clone())
+        }
+    }
+    let triples_upsert: Vec<Triple> = []
+    for triple in after.triples {
+        let found_same_t = false
+        for old in before.triples {
+            if old.e == triple.e && old.a == triple.a && values_equal(old.v, triple.v) && old.t == triple.t {
+                found_same_t = true
+                break
+            }
+        }
+        if !found_same_t || attr_in_changed(attrs_upsert, triple.a) {
+            triples_upsert.push(triple.clone())
+        }
+    }
+    let triples_delete: Vec<TripleKey> = []
+    for old in before.triples {
+        if !triple_exists(after.triples, old.e, old.a, old.v) {
+            triples_delete.push(TripleKey { e: old.e.clone(), a: old.a.clone(), v: old.v.clone() })
+        }
+    }
+    TransactionPlan {
+        app_id: after.id.clone(),
+        attrs_upsert,
+        attrs_delete,
+        triples_upsert,
+        triples_delete,
+    }
+}

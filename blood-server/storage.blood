@@ -26,7 +26,7 @@ pub fn Storage.close(move storage: Storage) needs { std.sys.Net, std.sys.Poll } 
 
 priv fn row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
     match row[i] {
-        .Some(bytes) => try { std.bytes.to_str(bytes) } catch { e => fail .Codec { message: std.text.show(e) } },
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail .Codec { message: std.text.show(e) } },
         .None => fail .Codec { message: "unexpected NULL" },
     }
 }
@@ -38,9 +38,25 @@ priv fn value_json(s: str) -> std.json.Value fails { StorageError } {
 }
 priv fn sql_error(e: pg.Error) -> StorageError {
     match e {
-        .Server(s) => if s.is_unique() || s.is_check() || s.is_foreign_key() || s.is_not_null() { .Constraint { message: s.message } } else { .Database { message: s.message } },
+        .Server(s) => if s.is_unique() || s.is_check() || s.is_foreign_key() || s.is_not_null() { .Constraint { message: s.message.clone() } } else { .Database { message: s.message.clone() } },
+        .Codec(message) => .Codec { message: message.clone() },
         other => .Database { message: std.text.show(other) },
     }
+}
+
+priv fn pg_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { pg.Error } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail pg.Error.Protocol(std.text.show(e)) },
+        .None => fail pg.Error.Protocol("unexpected NULL"),
+    }
+}
+
+priv fn pg_bool_param(value: bool) -> pg.Param {
+    pg.Param.text(if value { "t" } else { "f" })
+}
+
+priv fn sql_null_uuid() -> pg.Param {
+    pg.Param.ext(pg.UUID, false, .None)
 }
 
 pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
@@ -68,33 +84,83 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
     .Some(AppSnapshot { app_id: app_id.clone(), attrs, triples, tx_id: max_t })
 }
 
-// Replaces an app snapshot inside one SQL transaction. This is deliberately
-// domain-shaped: callers validate/clone their in-memory AppDb before invoking it.
-pub fn Storage.commit_snapshot(mut storage: Storage, db: AppDb) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { StorageError } {
-    let aid = try { pg.decode_uuid(db.id)? } catch { e => fail .Codec { message: std.text.show(e) } }
-    let txid = db.tx_id
-    let result = try storage.conn.tx(|mut c: pg.Conn| -> i64 {
+// Persists a planned delta inside one SQL transaction. All deletes run before
+// inserts, every failure aborts and rolls back the entire transaction, and no
+// in-memory state is mutated.
+pub fn Storage.commit_plan(mut storage: Storage, app_id: str, plan: TransactionPlan) -> CommitResult needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    if plan.app_id != app_id {
+        fail .Codec { message: "transaction plan app_id does not match target app_id" }
+    }
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail .Codec { message: std.text.show(e) } }
+    let result = try {
+        storage.conn.tx(|mut c: pg.Conn| -> i64 {
         let creator = pg.decode_uuid(SYSTEM_CREATOR)?
-         let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING", [pg.Param.uuid(aid), pg.Param.uuid(creator), pg.Param.text("Blood app")], 201, .Auto)?
-        let _ = c.exec("DELETE FROM triples WHERE app_id=$1", [pg.Param.uuid(aid)], 202, .Auto)?
-        let _ = c.exec("DELETE FROM idents WHERE app_id=$1", [pg.Param.uuid(aid)], 203, .Auto)?
-        let _ = c.exec("DELETE FROM attrs WHERE app_id=$1", [pg.Param.uuid(aid)], 204, .Auto)?
-        for attr in db.attrs.values() {
-            let av = if attr.value_type is .Ref { "ref" } else { "blob" }
-            let ac = if attr.cardinality is .Many { "many" } else { "one" }
+        let app_n = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING", [pg.Param.uuid(aid), pg.Param.uuid(creator), pg.Param.text("Blood app")], 201, .Auto)?
+        let _ = app_n
+        let tx_rows = c.query("INSERT INTO transactions(app_id) VALUES($1) RETURNING id", [pg.Param.uuid(aid)], 202, .Auto)?
+        let txid: i64 = 0
+        for row in tx_rows.rows {
+            txid = pg.decode_i64(pg_row_text(row, 0)?)?
+        }
+        if txid == 0 { fail pg.Error.Protocol("transaction id was not allocated") }
+
+        for key in plan.triples_delete {
+            let eu = pg.decode_uuid(key.e)?
+            let au = pg.decode_uuid(key.a)?
+            let js = key.v.encode()
+            let _ = c.exec("DELETE FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3 AND value_md5=md5($4)", [pg.Param.uuid(aid), pg.Param.uuid(eu), pg.Param.uuid(au), pg.Param.text(js)], 203, .Auto)?
+        }
+        for attr_id in plan.attrs_delete {
+            let au = pg.decode_uuid(attr_id)?
+            let _ = c.exec("DELETE FROM attrs WHERE app_id=$1 AND id=$2", [pg.Param.uuid(aid), pg.Param.uuid(au)], 204, .Auto)?
+        }
+
+        for attr in plan.attrs_upsert {
             let au = pg.decode_uuid(attr.id)?
             let fi = pg.decode_uuid(attr.forward.id)?
-            let _ = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,required) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(av), pg.Param.text(ac), pg.Param.text(if attr.unique { "true" } else { "false" }), pg.Param.text(if attr.index { "true" } else { "false" }), pg.Param.uuid(fi), pg.Param.text(if attr.required { "true" } else { "false" })], 205, .Auto)?
-            let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(fi), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(attr.forward.etype), pg.Param.text(attr.forward.label)], 206, .Auto)?
+            let vt = if attr.value_type is .Ref { "ref" } else { "blob" }
+            let card = if attr.cardinality is .Many { "many" } else { "one" }
+            let rev_param = match attr.reverse.clone() {
+                .Some(ident) => pg.Param.uuid(pg.decode_uuid(ident.id)?),
+                .None => sql_null_uuid(),
+            }
+            let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL) ON CONFLICT(id) DO UPDATE SET value_type=EXCLUDED.value_type,cardinality=EXCLUDED.cardinality,is_unique=EXCLUDED.is_unique,is_indexed=EXCLUDED.is_indexed,forward_ident=EXCLUDED.forward_ident,reverse_ident=EXCLUDED.reverse_ident,is_required=EXCLUDED.is_required,deletion_marked_at=NULL WHERE attrs.app_id=EXCLUDED.app_id", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt), pg.Param.text(card), pg_bool_param(attr.unique), pg_bool_param(attr.index), pg.Param.uuid(fi), rev_param, pg_bool_param(attr.required)], 205, .Auto)?
+            if n != 1 { fail pg.Error.Protocol("attr upsert did not affect exactly one row") }
+            let _ = c.exec("DELETE FROM idents WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid), pg.Param.uuid(au)], 206, .Auto)?
         }
-        for triple in db.triples {
+        for attr in plan.attrs_upsert {
+            let au = pg.decode_uuid(attr.id)?
+            let fi = pg.decode_uuid(attr.forward.id)?
+            let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(fi), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(attr.forward.etype), pg.Param.text(attr.forward.label)], 207, .Auto)?
+            match attr.reverse.clone() {
+                .Some(ident) => {
+                    let ri = pg.decode_uuid(ident.id)?
+                    let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(ri), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(ident.etype), pg.Param.text(ident.label)], 208, .Auto)?
+                },
+                .None => {}
+            }
+        }
+
+        for triple in plan.triples_upsert {
             let eu = pg.decode_uuid(triple.e)?
             let au = pg.decode_uuid(triple.a)?
             let js = triple.v.encode()
-            let j = pg.Jsonb.parse(js)?
-            let _ = c.exec("INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,t) VALUES($1,$2,$3,$4,md5($4::text),$5)", [pg.Param.uuid(aid), pg.Param.uuid(eu), pg.Param.uuid(au), j.to_param(), pg.Param.text(std.text.show(triple.t))], 207, .Auto)?
+            let t = std.text.show(triple.t)
+            let n = c.exec("INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae,t,deletion) SELECT $1,$2,$3,$4::text::jsonb,md5($4::text), (a.cardinality='one'), (a.value_type='ref'), a.is_unique, a.is_indexed, (a.value_type='ref'), $5::bigint, false FROM attrs a WHERE a.app_id=$1 AND a.id=$3 AND a.deletion_marked_at IS NULL ON CONFLICT (app_id,entity_id,attr_id,value_md5) DO UPDATE SET value=EXCLUDED.value,ea=EXCLUDED.ea,eav=EXCLUDED.eav,av=EXCLUDED.av,ave=EXCLUDED.ave,vae=EXCLUDED.vae,t=EXCLUDED.t,deletion=false", [pg.Param.uuid(aid), pg.Param.uuid(eu), pg.Param.uuid(au), pg.Param.text(js), pg.Param.text(t)], 209, .Auto)?
+            if n != 1 { fail pg.Error.Protocol("triple upsert did not affect exactly one row") }
         }
         txid
-    }) catch { e => fail sql_error(e) }
-    result
+        })?
+    } catch { e => fail sql_error(e) }
+    let tx_id: i64 = result
+    CommitResult { app_id: app_id.clone(), tx_id }
+}
+
+// Compatibility entry point for existing callers: commits the whole snapshot as
+// one planned transaction and returns its durable transaction id.
+pub fn Storage.commit_snapshot(mut storage: Storage, db: AppDb) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { StorageError } {
+    let app_id = db.id.clone()
+    let plan = TransactionPlan.from_db(db)
+    let result = Storage.commit_plan(move storage, app_id, plan)?
+    result.tx_id
 }

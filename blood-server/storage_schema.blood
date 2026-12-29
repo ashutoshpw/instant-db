@@ -7,7 +7,7 @@ namespace instant_blood
 pub const SYSTEM_CREATOR: str = "a1111111-1111-1111-1111-111111111ca7"
 pub const SYSTEM_CATALOG_APP: str = "a1111111-1111-1111-1111-111111111ca7"
 pub const BOOTSTRAP_SQL: str = r#"
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+-- pgcrypto is owned by the upstream migration chain; this subset does not require it.
 CREATE TABLE IF NOT EXISTS instant_users(id uuid PRIMARY KEY, email text NOT NULL UNIQUE, created_at timestamptz DEFAULT now());
 INSERT INTO instant_users(id,email) VALUES('a1111111-1111-1111-1111-111111111ca7','blood-system@localhost') ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS apps(id uuid PRIMARY KEY, creator_id uuid NOT NULL REFERENCES instant_users(id) ON DELETE CASCADE, title text NOT NULL, created_at timestamptz DEFAULT now());
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS app_backup_jobs(id uuid PRIMARY KEY, app_id uuid NOT 
 CREATE UNIQUE INDEX IF NOT EXISTS app_backup_jobs_one_active ON app_backup_jobs(app_id) WHERE job_status IN ('waiting','processing');
 CREATE TABLE IF NOT EXISTS app_restore_jobs(id uuid PRIMARY KEY, app_id uuid NOT NULL, creator_id uuid REFERENCES instant_users(id) ON DELETE SET NULL, org_id uuid, title text, zip_path text NOT NULL, job_status text NOT NULL DEFAULT 'waiting', progress text, error text, created_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS app_restore_jobs_app_id ON app_restore_jobs(app_id);
+CREATE TABLE IF NOT EXISTS transactions(id BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
 "#
 
 pub fn bootstrap(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } { let _ = c.simple_query(BOOTSTRAP_SQL)? }
