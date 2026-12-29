@@ -7,7 +7,7 @@ Read this file first when resuming.
 
 | # | Milestone | Spec | Owner | Status |
 |---|-----------|------|-------|--------|
-| 1 | Durable Postgres storage, backups and restore | `specs/storage.md` | storage subagent | adapter implemented; runtime wiring pending |
+| 1 | Durable Postgres storage, backups and restore | `specs/storage.md` | storage subagent | complete; acceptance review and PR pending |
 | 2 | Remaining InstaQL and transactions (`$fields`, cursors, aggregates, ordering, cascade deletes, schema changes, indexing) | `specs/instaql-tx.md` | TBD | spec done, blocked on M1 |
 | 3 | Auth (magic codes, guests, OAuth, refresh tokens) | `specs/auth.md` | TBD | spec done, blocked on M1 |
 | 4 | CEL permission rules on every query/write | `specs/permissions.md` | TBD | spec done, blocked on M3 |
@@ -158,18 +158,26 @@ before other milestones start.
   task 5 `19f84066`; 6a schema alignment `9b7b01ac` (app_backups/backup_jobs/app_backup_jobs
   match upstream 118/121/122/123, includes local legacy-column upgrade) and 6a export
   `8a5cf437` (`backup.blood` streaming consumer callback + config/schema defs +
-  `backup_tests.blood`); 6b jobs/backup CRUD `515d80a9` (details below).
-- Earlier `aistack/codex-mini` and `aistack/coding-pro` M1 subagents were cancelled
-  mid-fix. Existing commits `f09c5dbc`, `306f6cf5`, `12cebb64`, plus uncommitted
-  `server.blood`/`storage.blood` edits are useful WIP to continue (not complete).
-- M1 implementation started from research specs; package dependency `pg` was added in
-  `blood-server/package.blood` and `package.lock`.
-- Added `storage.blood`, `storage_schema.blood`, `storage_tx` remains a coordinator integration seam,
-  plus `backup.blood`, `restore.blood`, and `clone.blood`. The schema is an idempotent compatibility
-  bootstrap rather than the full upstream migration chain; production-only triggers/WAL/file sweeps
-  are deferred and must not be treated as parity.
-- Current verification: `blood test --engine vm` (20/20) and `BLOOD_CC=clang-18 blood build --dev` pass.
-  Upstream differential execution and sustained-load measurement were not feasible in this subagent pass.
+  `backup_tests.blood`); 6b jobs/backup CRUD `515d80a9`; clone `bc419af4`; memory
+  harness fix `1aa417b4`; docs `92264de7`; restore schema `d1dedbe7`, engine
+  `aab86f87`, restore jobs `121e24ba`; Task 8 docs/differential checks in the
+  current commit.
+- Package dependency `pg` was added in `blood-server/package.blood` and
+  `package.lock`.
+- Modules: `storage.blood`, `storage_schema.blood` (idempotent compatibility
+  bootstrap matching the relevant upstream tables), `backup.blood`, `restore.blood`,
+  `clone.blood`; `storage_tx` remains a coordinator integration seam in
+  `transact.blood`. The schema is an idempotent compatibility bootstrap rather than
+  the full upstream migration chain; production-only triggers/WAL/file sweeps are
+  deferred and must not be treated as parity.
+- Current verification: `blood check` passes; full `BLOOD_CC=clang-18 blood test`
+  passes 46/46 (including Postgres tests) and `scripts/test.sh` covers unit tests,
+  live WebSocket integration, and Postgres restart persistence. The memory harness
+  report is recorded in `README.md` (0.0 KB/round RMS slope, 1 Postgres connection).
+- Differential verification uses the upstream zeneca backup fixture (export/restore
+  round trip below) and upstream source/DDL as behavior reference. Running the
+  upstream Clojure/Aurora server side-by-side is not available in this environment,
+  so no live upstream-vs-Blood protocol differential harness was executed.
 - Specs list all upstream source files inspected per area.
 
 ### Task 6b — backup and backup-job CRUD (`515d80a9`, done)
@@ -264,8 +272,7 @@ Exported types: `RestoreRequest`, `RestoreConfig`, `RestoreEntityFile`,
 `RestoreJob`, `NewRestoreJob`, `RestoreJobAdmin`.
 
 Exported restore-job functions (all read/mutate `mut storage: Storage`, need
-`std.sys.Net, std.sys.Poll`, fail `RestoreError`; `create_restore_job` also
-needs `std.sys.Random`? no — caller supplies id):
+`std.sys.Net, std.sys.Poll`, fail `RestoreError`; callers supply job ids):
 
 - `job_to_admin(job: RestoreJob) -> RestoreJobAdmin`
 - `create_restore_job(mut storage, input: NewRestoreJob) -> RestoreJob`
@@ -285,3 +292,39 @@ bootstrap does not create `orgs`; org restores remain rejected by
 `validate_restore`. `restore_tests.blood` covers schema parsing, validation,
 zeneca fixture round-trip, job lifecycle/state guards, recent-job ordering and
 limit, and upload staging under `TMPDIR`.
+
+### Task 8 — differential fixture tests, clone, memory, integration, docs (done)
+
+- Restore/export differential assertions live in
+  `restore_tests.blood`'s zeneca round-trip test. The extracted
+  `test_resources/zeneca/` fixture is byte-identical to
+  `server/dev-resources/zeneca-backup.zip`. It parses as 445 JSONL lines with
+  441 unique entity ids (four `$users` ids are shared with `users`) and 2855
+  triples. After `restore_app`, exporting the loaded snapshot yields the same
+  445 lines, 441 unique ids, 2855 triples, per-etype counts (`$$users` 4,
+  `books` 392, `bookshelves` 45, `users` 4), and matching config counts and
+  `tripleCount` as the upstream fixture config. Export now groups entities by
+  `(entity id, etype)` so shared `users`/`$users` ids stay in separate JSONL
+  lines instead of colliding in one entity object.
+- Legacy fixture limitation: `server/resources/sample_triples/zeneca.json` has
+  3386 rows (76 `db/*` schema-meta rows + 3310 data rows) with non-UUID entity
+  and attr ids, while `restore_app` expects the UUID-based typed config/JSONL
+  backup format. It is therefore not a direct restore input; the zip fixture
+  above is the round-trip corpus.
+- Restore-job schema notes: `app_restore_jobs` mirrors upstream migration 123
+  (`no apps FK`; creator FK to `instant_users(id) ON DELETE SET NULL`;
+  `org_id` plain UUID with no FK because `orgs` is absent from the Blood
+  bootstrap; `app_restore_jobs_app_id_idx` and updated-at trigger installed).
+- `restore.blood` staging uses `<TMPDIR-or-/tmp>/instant-restore-uploads/<job-id>.zip`
+  (`store_restore_zip` reads `TMPDIR` and creates the directory).
+- `clone.blood` provides read-only local/test Postgres pool cloning
+  (`default_transaction_read_only=on`); RDS copy-on-write orchestration is
+  deferred. `Storage.open_read_only` supports read-only opens.
+- Integration coverage: `scripts/test.sh` runs the full Blood test suite,
+  builds the release binary, starts an in-memory server for `integration/live.mjs`,
+  then stops it and runs `integration/restart.mjs` against the same Postgres
+  database URL to verify persistence across restarts. `integration/memory.mjs`
+  is the standalone sustained-load harness documented in `README.md`; its latest
+  run passed with flat RSS and 1 Postgres connection.
+- Test totals: `restore_tests.blood` has 8 tests (4 VM + 4 Postgres); full
+  suite is 46 tests passing with `BLOOD_CC=clang-18 blood test`.

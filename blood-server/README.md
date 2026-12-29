@@ -18,7 +18,9 @@ The default test/runtime mode remains process-local memory. A durable Blood Post
 
 `Storage.open(StorageConfig { url })` accepts the same `postgres://` URL described in the milestone spec. `load_app` returns deleted-filtered rows and `commit_snapshot` rolls back all SQL writes on any error. The server uses PostgreSQL by default, reading `INSTANT_BLOOD_DB_URL` or `DATABASE_URL`; set `INSTANT_BLOOD_IN_MEMORY=1` to opt out explicitly for unit tests and local demos.
 
-`backup.blood` exposes a sink-based JSONL export and `app_backups` / backup-job CRUD. `restore.blood` validates destination ownership/collision and restores a snapshot. `clone.blood` provides the local read-only interface; RDS orchestration is explicitly deferred.
+`backup.blood` exposes a sink-based JSONL export and `app_backups` / backup-job CRUD. `restore.blood` validates destination ownership/collision, parses both upstream typed restore configs and Blood export configs, and restores attrs, idents, and triples in one transaction (reminting attr and ident UUIDs while preserving entity UUIDs; partial apps are removed on failure). It also implements the `app_restore_jobs` lifecycle and upload staging at `<TMPDIR-or-/tmp>/instant-restore-uploads/<job-id>.zip`. The bootstrap's `app_restore_jobs` table mirrors upstream migration 123 except `org_id` has no foreign key to `orgs` (not created by this bootstrap) and `app_id` has no foreign key to `apps`, matching upstream; org restores remain rejected. The upstream `checked_data_type` schema metadata is accepted by the parser but has no Blood `Attr` field to persist.
+
+`clone.blood` provides the local read-only PostgreSQL clone interface; RDS orchestration is explicitly deferred.
 
 Every session is treated as admin. There is no permission check.
 
@@ -108,8 +110,8 @@ The Postgres-backed sustained-load harness (8 warmup + 32 measured rounds, 12 go
 
 - Permissions / CEL rules
 - Auth (users, magic codes, guests, OAuth, refresh tokens)
-- Runtime server wiring to select PostgreSQL from `INSTANT_BLOOD_DB_URL` / `DATABASE_URL` (adapter exists; integration remains coordinator work)
 - WAL, logical replication, object-store backup workers, and RDS clone orchestration
+- Restoring the legacy non-UUID `server/resources/sample_triples/zeneca.json` export directly (it contains schema-meta rows and non-UUID ids; restore expects UUID entity/attr ids)
 - Dashboard and admin HTTP API
 - Presence, rooms, topics, streams, sync tables
 - Schema migrations and indexing jobs

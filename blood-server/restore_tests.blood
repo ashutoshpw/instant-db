@@ -192,11 +192,25 @@ test "postgres restore round-trips zeneca fixture schema and triples" {
         let config_json = std.sys.Fs.read_text("test_resources/zeneca/config.json")?
         let entity_types = ["$$users", "books", "bookshelves", "users"]
         let files: Vec<RestoreEntityFile> = []
+        let fixture_lines: i64 = 0
+        let fixture_ids: Map<str, bool> = Map.new()
         for etype in entity_types {
             let path = "test_resources/zeneca/entities/${etype}.jsonl"
             let text = std.sys.Fs.read_text(path)?
-            files.push(RestoreEntityFile { etype: etype.clone(), lines: text.lines() })
+            let lines = text.lines()
+            for line in lines {
+                fixture_lines += 1
+                let row = std.json.Value.parse(line.clone()) ?? fail RestoreError.Internal { message: "invalid fixture line" }
+                let ent = json_get(row, "entity") ?? std.json.Value.Null
+                let eid = (json_get(ent, "id") ?? std.json.Value.Null).as_str() ?? ""
+                fixture_ids.insert(eid, true)
+            }
+            files.push(RestoreEntityFile { etype: etype.clone(), lines })
         }
+        // Upstream fixture: 445 JSONL lines across 4 entity types, but only 441
+        // unique entity ids because $users shares ids with users.
+        assert fixture_lines == 445
+        assert fixture_ids.len() == 441
         let req = RestoreRequest {
             config: RestoreConfig { app_id: app_id.clone(), title: "zeneca-restored".clone(), creator_id: creator_id.clone(), org_id: .None },
             config_json,
@@ -222,6 +236,62 @@ test "postgres restore round-trips zeneca fixture schema and triples" {
         }
         assert found_handle
         assert found_created
+
+        // Differential round trip: export the restored app and compare the
+        // emitted config counts and triple count with the upstream fixture.
+        let exported_lines: Vec<str> = []
+        let exported_etypes: Vec<str> = []
+        let exported_configs: Vec<str> = []
+        let exported_ids: Map<str, bool> = Map.new()
+        let created: Map<str, i64> = Map.new()
+        let export_summary = export_app(snapshot, BackupConfig {
+            app_id: app_id.clone(),
+            backup_id: rst_new_uuid()?,
+            title: "zeneca-exported".clone(),
+            description: "round trip".clone(),
+            backup_at: "2026-01-01T00:00:00Z".clone(),
+            isn: "0".clone(),
+            entity_created_at: created,
+        }, { line, etype => {
+            let row = std.json.Value.parse(line.clone()) ?? std.json.Value.Null
+            let ent = json_get(row, "entity") ?? std.json.Value.Null
+            let eid = (json_get(ent, "id") ?? std.json.Value.Null).as_str() ?? ""
+            exported_ids.insert(eid, true)
+            exported_lines.push(line.clone())
+            exported_etypes.push(etype.clone())
+        } }, { cfg => {
+            exported_configs.push(cfg.clone())
+        } })
+        assert export_summary.entity_count == 445
+        assert export_summary.triple_count == 2855
+        assert exported_lines.len() == 445
+        assert exported_ids.len() == 441
+        assert exported_configs.len() == 1
+        let etype_counts: Map<str, i64> = Map.new()
+        for et in exported_etypes {
+            let n = match etype_counts.lookup(et.clone()) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            etype_counts.insert(et.clone(), n + 1)
+        }
+        assert etype_counts.lookup("$$users") == .Some(4)
+        assert etype_counts.lookup("books") == .Some(392)
+        assert etype_counts.lookup("bookshelves") == .Some(45)
+        assert etype_counts.lookup("users") == .Some(4)
+        let out_cfg = std.json.Value.parse(exported_configs[0]) ?? fail RestoreError.Internal { message: "invalid exported config" }
+        let fix_cfg = std.json.Value.parse(std.sys.Fs.read_text("test_resources/zeneca/config.json")?) ?? fail RestoreError.Internal { message: "invalid fixture config" }
+        let out_triples = (json_get(out_cfg.clone(), "tripleCount") ?? std.json.Value.Null).as_i64()
+        let fix_triples = (json_get(fix_cfg.clone(), "tripleCount") ?? std.json.Value.Null).as_i64()
+        assert out_triples == .Some(2855)
+        assert out_triples == fix_triples
+        let out_counts = json_get(out_cfg, "counts") ?? std.json.Value.Null
+        let fix_counts = json_get(fix_cfg, "counts") ?? std.json.Value.Null
+        for et in ["$$users", "books", "bookshelves", "users"] {
+            let a = (json_get(out_counts.clone(), et.clone()) ?? std.json.Value.Null).as_i64()
+            let b = (json_get(fix_counts.clone(), et.clone()) ?? std.json.Value.Null).as_i64()
+            assert a.is_some() && a == b
+        }
 
         let dup = RestoreRequest {
             config: RestoreConfig { app_id: app_id.clone(), title: "dup".clone(), creator_id: creator_id.clone(), org_id: .None },

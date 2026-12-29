@@ -78,6 +78,7 @@ pub struct BackupExportSummary { pub entity_count: i64, pub triple_count: i64, p
 
 priv struct BkpTripleKey {
     pub e: str,
+    pub et: str,
     pub a: str,
     pub vj: str,
     pub idx: u64,
@@ -106,6 +107,14 @@ priv fn cmp_str(a: str, b: str) -> std.Ordering {
 
 priv fn bkp_cmp_triple_key(a: BkpTripleKey, b: BkpTripleKey) -> std.Ordering {
     match cmp_str(a.e, b.e) {
+        .Equal => {}
+        other => return other,
+    }
+    // An entity id can carry attrs from more than one entity type (for
+    // example a users entity and its $users auth entity share an id).
+    // Upstream writes one JSONL line per (entity id, etype); keep those
+    // groups separate so labels never collide in a single entity object.
+    match cmp_str(a.et, b.et) {
         .Equal => {}
         other => return other,
     }
@@ -348,7 +357,11 @@ pub fn export_app(snapshot: AppSnapshot, config: BackupConfig, emit_entity: (str
     let ti: u64 = 0
     while ti < snapshot.triples.len() {
         let tr = snapshot.triples[ti]
-        keys.push(BkpTripleKey { e: tr.e.clone(), a: tr.a.clone(), vj: tr.v.encode(), idx: ti })
+        let et = match attrs.lookup(tr.a.clone()) {
+            .Some(attr) => attr.forward.etype.clone(),
+            .None => "".clone(),
+        }
+        keys.push(BkpTripleKey { e: tr.e.clone(), et, a: tr.a.clone(), vj: tr.v.encode(), idx: ti })
         ti += 1
     }
     keys.sort_by { a, b => bkp_cmp_triple_key(a, b) }
@@ -357,14 +370,17 @@ pub fn export_app(snapshot: AppSnapshot, config: BackupConfig, emit_entity: (str
     let triple_count: i64 = 0
     let counts: Map<str, i64> = Map.new()
     let current_e = ""
+    let current_et = ""
     let current_indices: Vec<u64> = []
     let ki: u64 = 0
     while ki < keys.len() {
         let key_e = keys[ki].e.clone()
+        let key_et = keys[ki].et.clone()
         if current_indices.len() == 0 {
             current_e = key_e
+            current_et = key_et
             current_indices.push(keys[ki].idx)
-        } else if key_e == current_e {
+        } else if key_e == current_e && key_et == current_et {
             current_indices.push(keys[ki].idx)
         } else {
             let res = bkp_build_entity(snapshot, attrs, current_indices, config)
@@ -377,6 +393,7 @@ pub fn export_app(snapshot: AppSnapshot, config: BackupConfig, emit_entity: (str
             }
             current_indices.clear()
             current_e = key_e
+            current_et = key_et
             current_indices.push(keys[ki].idx)
         }
         ki += 1
