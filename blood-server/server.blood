@@ -10,6 +10,7 @@ pub struct Conn {
     pub upgraded: bool,
     pub session: Session,
     pub closed: bool,
+    pub cleaned: bool,
 }
 
 pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
@@ -50,7 +51,7 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
             }
             ei += 1
         }
-        flush_and_reap(mut poller, mut conns)?
+        flush_and_reap(mut poller, mut store, mut conns)?
     }
 }
 
@@ -101,6 +102,7 @@ priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns:
                     upgraded: false,
                     session: Session.new(sid.text()),
                     closed: false,
+                    cleaned: false,
                 })
             }
         }
@@ -252,9 +254,28 @@ priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: ht
     for reply in result.replies {
         queue_text(mut conns, idx, reply)
     }
+    let peers = result.peer_messages
+    let pi: u64 = 0
+    while pi < peers.len() {
+        deliver_peer_message(mut conns, idx, peers[pi])
+        pi += 1
+    }
     match result.refresh_app {
         .Some(app_id) => broadcast_refresh(store, mut conns, app_id, idx)
         .None => {}
+    }
+}
+
+priv fn deliver_peer_message(mut conns: Vec<Conn>, sender_idx: u64, msg: PeerMessage) {
+    if msg.app_id.len() == 0 || msg.session_id.len() == 0 {
+        return
+    }
+    let i: u64 = 0
+    while i < conns.len() {
+        if i != sender_idx && conns[i].upgraded && !conns[i].closed && conns[i].session.app_id == msg.app_id && conns[i].session.id == msg.session_id {
+            queue_text(mut conns, i, msg.text.clone())
+        }
+        i += 1
     }
 }
 
@@ -293,10 +314,55 @@ priv fn write_conn(mut conns: Vec<Conn>, idx: u64) needs { std.os.Libc } fails {
     drop_prefix(mut conns[idx].outbuf, n)
 }
 
-priv fn flush_and_reap(mut poller: std.sys.Poller, mut conns: Vec<Conn>) needs { std.os.Libc, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+priv fn cleanup_closed_rooms(mut store: Store, mut conns: Vec<Conn>, idx: u64) {
+    if conns[idx].cleaned {
+        return
+    }
+    conns[idx].cleaned = true
+    if conns[idx].session.app_id.len() == 0 || conns[idx].session.id.len() == 0 {
+        return
+    }
+    let app_id = conns[idx].session.app_id.clone()
+    let session_id = conns[idx].session.id.clone()
+    let changes = store.rooms.disconnect(app_id.clone(), session_id)
+    let ci: u64 = 0
+    while ci < changes.len() {
+        let change_app = changes[ci].app_id.clone()
+        let change_room = changes[ci].room_id.clone()
+        let members = changes[ci].members.clone()
+        let refresh = match store.rooms.room_refresh_json(change_app.clone(), change_room.clone()) {
+            .Some(text) => text
+            .None => ""
+        }
+        if refresh.len() > 0 {
+            let mi: u64 = 0
+            while mi < members.len() {
+                let member_id = members[mi].clone()
+                let ni: u64 = 0
+                while ni < conns.len() {
+                    if ni != idx && conns[ni].upgraded && !conns[ni].closed && conns[ni].session.app_id == change_app && conns[ni].session.id == member_id {
+                        queue_text(mut conns, ni, refresh.clone())
+                    }
+                    ni += 1
+                }
+                mi += 1
+            }
+        }
+        ci += 1
+    }
+}
+
+priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>) needs { std.os.Libc, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let c: u64 = 0
+    while c < conns.len() {
+        if conns[c].closed && !conns[c].cleaned {
+            cleanup_closed_rooms(mut store, mut conns, c)
+        }
+        c += 1
+    }
     let i: u64 = 0
     while i < conns.len() {
-        if !conns[i].closed && conns[i].outbuf.len() > 0 {
+        if conns[i].outbuf.len() > 0 {
             write_conn(mut conns, i)?
         }
         i += 1
