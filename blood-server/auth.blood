@@ -1,0 +1,175 @@
+namespace instant_blood
+
+// App-scoped user identity and refresh-token helpers for the Blood server.
+// Tokens are opaque UUIDs to clients and are only stored as their upstream
+// compatible SHA-256 hash.
+
+@derive(Eq, Show)
+pub struct User {
+    pub id: str,
+    pub email: Option<str>,
+    pub image_url: Option<str>,
+    pub type: str,
+    pub is_guest: bool,
+}
+
+// Matches upstream `instant.model.app-user-refresh-token/hash-token`:
+// coerce/trim a UUID, serialize its 16 bytes big-endian (MostSignificantBits
+// then LeastSignificantBits), SHA-256, lowercase hex.
+pub fn hash_token(token: str) -> Option<str> {
+    let parsed = std.Uuid.parse(std.text.trim(token)) catch {
+        std.Malformed { .. } => return Option.None<str>,
+    }
+    let bytes: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    std.bytes.store_u64_be_slice(mut bytes, 0, parsed.hi)
+    std.bytes.store_u64_be_slice(mut bytes, 8, parsed.lo)
+    let digest = std.crypto.sha256(bytes)
+    Option.Some(std.enc.hex_32(digest))
+}
+
+pub fn user_to_json(user: User) -> str {
+    let User { id, email, image_url, type, is_guest } = user
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, id)
+    match email {
+        .Some(value) => {
+            out.push_str(",\"email\":")
+            json_escape_into(mut out, value)
+        }
+        .None => {}
+    }
+    match image_url {
+        .Some(value) => {
+            out.push_str(",\"imageURL\":")
+            json_escape_into(mut out, value)
+        }
+        .None => {}
+    }
+    out.push_str(",\"type\":")
+    json_escape_into(mut out, type)
+    out.push_str(",\"isGuest\":")
+    out.push_str(if is_guest { "true" } else { "false" })
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+fn auth_uuid_param(value: str) -> Option<std.Uuid> {
+    let parsed = pg.decode_uuid(value) catch { _ => return Option.None<std.Uuid> }
+    Option.Some(parsed)
+}
+
+fn auth_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> {
+    match row[i] {
+        .Some(bytes) => {
+            let value = std.bytes.to_str(bytes) catch {
+                _ => return Option.None<str>,
+            }
+            Option.Some(value)
+        }
+        .None => Option.None<str>,
+    }
+}
+
+// Test/helper insertion of an app-scoped user. Returns false on invalid ids,
+// duplicate keys, or database errors so callers fail closed.
+pub fn create_app_user(
+    mut storage: Storage,
+    app_id: str,
+    user_id: str,
+    email: Option<str>,
+    user_type: str,
+    image_url: Option<str>,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let uid = match auth_uuid_param(user_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let email_param = match email {
+        .Some(value) => pg.Param.text(value),
+        .None => pg.Param.null(),
+    }
+    let image_param = match image_url {
+        .Some(value) => pg.Param.text(value),
+        .None => pg.Param.null(),
+    }
+    let inserted = storage.conn.exec(
+        "INSERT INTO blood_app_users(id,app_id,email,type,image_url) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING",
+        [pg.Param.uuid(uid), pg.Param.uuid(aid), email_param, pg.Param.text(user_type), image_param],
+        601,
+        .Auto,
+    ) catch {
+        _ => return false,
+    }
+    inserted > 0
+}
+
+// Test/helper token insertion. Only the hash of the raw token reaches storage;
+// returns that hash on success and None on malformed input or database errors.
+pub fn create_refresh_token(mut storage: Storage, app_id: str, user_id: str, token: str) -> Option<str> needs { std.sys.Net, std.sys.Poll } {
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    let uid = match auth_uuid_param(user_id) {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    let hashed = match hash_token(token) {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    let inserted = storage.conn.exec(
+        "INSERT INTO blood_app_refresh_tokens(app_id,hashed_token,user_id) VALUES($1,$2,$3) ON CONFLICT(app_id,hashed_token) DO NOTHING",
+        [pg.Param.uuid(aid), pg.Param.text(hashed.clone()), pg.Param.uuid(uid)],
+        602,
+        .Auto,
+    ) catch {
+        _ => return Option.None<str>,
+    }
+    if inserted <= 0 { return Option.None<str> }
+    Option.Some(hashed)
+}
+
+// Resolves a raw refresh token within one app. Missing, malformed, revoked,
+// or other-app tokens resolve to None; database errors also fail closed.
+pub fn resolve_refresh_token(mut storage: Storage, app_id: str, token: str) -> Option<User> needs { std.sys.Net, std.sys.Poll } {
+    let hashed = match hash_token(token) {
+        .Some(value) => value,
+        .None => return Option.None<User>,
+    }
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return Option.None<User>,
+    }
+    let res = storage.conn.query(
+        "SELECT u.id,u.email,u.type,u.image_url FROM blood_app_refresh_tokens t JOIN blood_app_users u ON u.id=t.user_id AND u.app_id=t.app_id WHERE t.app_id=$1 AND t.hashed_token=$2 LIMIT 1",
+        [pg.Param.uuid(aid), pg.Param.text(hashed)],
+        603,
+        .Auto,
+    ) catch {
+        _ => return Option.None<User>,
+    }
+    for row in res.rows {
+        let id = match auth_row_text(row.clone(), 0) {
+            .Some(value) => value,
+            .None => return Option.None<User>,
+        }
+        let user_type = match auth_row_text(row.clone(), 2) {
+            .Some(value) => value,
+            .None => return Option.None<User>,
+        }
+        return Option.Some(User {
+            id,
+            email: auth_row_text(row.clone(), 1),
+            image_url: auth_row_text(row, 3),
+            is_guest: user_type == "guest",
+            type: user_type,
+        })
+    }
+    Option.None<User>
+}

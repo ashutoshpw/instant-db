@@ -1,0 +1,208 @@
+namespace instant_blood
+
+const AUTH_T_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p2_test?sslmode=disable"
+
+fn auth_t_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn auth_t_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: AUTH_T_DATABASE_URL })?
+}
+
+fn auth_t_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL" },
+    }
+}
+
+fn auth_t_q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = auth_t_row_text(row, 0)?
+    }
+    out
+}
+
+fn auth_t_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn auth_t_create_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let creator = try { pg.decode_uuid(SYSTEM_CREATOR.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let _ = auth_t_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'auth-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 611)?
+}
+
+fn auth_t_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 612, .Auto)?; true } catch { _ => false }
+}
+
+test "refresh token hash matches upstream vector and trims whitespace" {
+    let token = "11111111-1111-2222-3333-444444444444"
+    let expected = "57fea355960f3df60a5fc60728a86465f487992683bb0215f4729f604f08bff8"
+    assert hash_token(token) == Option.Some(expected.clone())
+    assert hash_token("  11111111-1111-2222-3333-444444444444 \n") == Option.Some(expected.clone())
+    assert hash_token("not-a-uuid").is_none()
+    assert hash_token("11111111111122223333444444444444").is_none()
+    assert hash_token("").is_none()
+}
+
+test "user json includes identity fields and omits missing optional fields" {
+    let guest = User { id: "u1".clone(), email: .None, image_url: .None, type: "guest".clone(), is_guest: true }
+    let guest_json = user_to_json(guest)
+    assert guest_json.contains("\"id\":\"u1\"")
+    assert guest_json.contains("\"type\":\"guest\"")
+    assert guest_json.contains("\"isGuest\":true")
+    assert !guest_json.contains("email")
+    assert !guest_json.contains("imageURL")
+    assert !guest_json.contains("refresh")
+
+    let user = User { id: "u2".clone(), email: .Some("a@example.com".clone()), image_url: .Some("https://img.example/a.png".clone()), type: "user".clone(), is_guest: false }
+    let user_json = user_to_json(user)
+    assert user_json.contains("\"email\":\"a@example.com\"")
+    assert user_json.contains("\"imageURL\":\"https://img.example/a.png\"")
+    assert user_json.contains("\"type\":\"user\"")
+    assert user_json.contains("\"isGuest\":false")
+}
+
+@tag("postgres")
+test "postgres resolves guest and user refresh tokens and stores only hashes" {
+    provide { std.sys.Host } {
+        let storage = auth_t_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_id.clone())
+        auth_t_create_app(mut storage, app_id.clone())?
+
+        let guest_id = auth_t_new_uuid()?
+        let guest_token = auth_t_new_uuid()?
+        assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
+        let guest_hash = match create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()) {
+            .Some(h) => h,
+            .None => fail StorageError.Codec { message: "failed to create guest refresh token" },
+        }
+        let expected_hash = match hash_token(guest_token.clone()) {
+            .Some(h) => h,
+            .None => fail StorageError.Codec { message: "failed to hash guest token" },
+        }
+        assert guest_hash == expected_hash
+        assert guest_hash != guest_token
+
+        let stored_hash = auth_t_q_text(mut storage, "SELECT hashed_token FROM blood_app_refresh_tokens WHERE app_id=$1", [pg.Param.uuid(pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } })], 613)?
+        assert stored_hash == expected_hash
+        assert stored_hash != guest_token
+
+        let guest = match resolve_refresh_token(mut storage, app_id.clone(), guest_token.clone()) {
+            .Some(u) => u,
+            .None => fail StorageError.Codec { message: "guest token did not resolve" },
+        }
+        assert guest.id == guest_id
+        assert guest.type == "guest"
+        assert guest.is_guest
+        assert guest.email.is_none()
+        assert guest.image_url.is_none()
+
+        let user_id = auth_t_new_uuid()?
+        let user_token = auth_t_new_uuid()?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .Some("alice@example.com".clone()), "user".clone(), .Some("https://img.example/alice.png".clone()))
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), user_token.clone()).is_some()
+        let user = match resolve_refresh_token(mut storage, app_id.clone(), user_token.clone()) {
+            .Some(u) => u,
+            .None => fail StorageError.Codec { message: "user token did not resolve" },
+        }
+        assert user.id == user_id
+        assert user.type == "user"
+        assert !user.is_guest
+        assert user.email == Option.Some("alice@example.com".clone())
+        assert user.image_url == Option.Some("https://img.example/alice.png".clone())
+
+        // Re-inserting the same token for the same app is a no-op conflict.
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), user_token.clone()).is_none()
+    }
+}
+
+@tag("postgres")
+test "postgres refresh tokens are app-scoped and reject unknown revoked or malformed tokens" {
+    provide { std.sys.Host } {
+        let storage = auth_t_open_storage()?
+        defer Storage.close(move storage)
+        let app_a = auth_t_new_uuid()?
+        let app_b = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_a.clone())
+        defer auth_t_cleanup_app(mut storage, app_b.clone())
+        auth_t_create_app(mut storage, app_a.clone())?
+        auth_t_create_app(mut storage, app_b.clone())?
+
+        let user_a = auth_t_new_uuid()?
+        let token_a = auth_t_new_uuid()?
+        assert create_app_user(mut storage, app_a.clone(), user_a.clone(), .None, "guest".clone(), .None)
+        assert create_refresh_token(mut storage, app_a.clone(), user_a.clone(), token_a.clone()).is_some()
+
+        let user_b = auth_t_new_uuid()?
+        let token_b = auth_t_new_uuid()?
+        assert create_app_user(mut storage, app_b.clone(), user_b.clone(), .None, "user".clone(), .None)
+        assert create_refresh_token(mut storage, app_b.clone(), user_b.clone(), token_b.clone()).is_some()
+
+        let resolved_a = resolve_refresh_token(mut storage, app_a.clone(), token_a.clone())
+        assert resolved_a.is_some()
+        match resolved_a {
+            .Some(u) => assert u.id == user_a,
+            .None => {}
+        }
+        match resolve_refresh_token(mut storage, app_b.clone(), token_a.clone()) {
+            .Some(_) => fail StorageError.Codec { message: "app A token resolved in app B" },
+            .None => {}
+        }
+        match resolve_refresh_token(mut storage, app_a.clone(), token_b.clone()) {
+            .Some(_) => fail StorageError.Codec { message: "app B token resolved in app A" },
+            .None => {}
+        }
+        match resolve_refresh_token(mut storage, app_b.clone(), token_b.clone()) {
+            .Some(u) => assert u.id == user_b,
+            .None => fail StorageError.Codec { message: "app B token did not resolve in app B" },
+        }
+
+        // Unknown but well-formed token.
+        assert resolve_refresh_token(mut storage, app_a.clone(), auth_t_new_uuid()?).is_none()
+        // Malformed token.
+        assert resolve_refresh_token(mut storage, app_a.clone(), "nope".clone()).is_none()
+        // Unknown app id.
+        assert resolve_refresh_token(mut storage, auth_t_new_uuid()?, token_a.clone()).is_none()
+        // Invalid app id.
+        assert resolve_refresh_token(mut storage, "not-a-uuid".clone(), token_a.clone()).is_none()
+
+        // Revoke token A; B remains valid and A no longer resolves.
+        let a_uuid = pg.decode_uuid(app_a.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let deleted = auth_t_exec(mut storage, "DELETE FROM blood_app_refresh_tokens WHERE app_id=$1", [pg.Param.uuid(a_uuid)], 614)?
+        assert deleted == 1
+        assert resolve_refresh_token(mut storage, app_a.clone(), token_a.clone()).is_none()
+        assert resolve_refresh_token(mut storage, app_b.clone(), token_b.clone()).is_some()
+    }
+}
+
+@tag("postgres")
+test "postgres create helpers reject invalid ids and tokens without writing" {
+    provide { std.sys.Host } {
+        let storage = auth_t_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_id.clone())
+        auth_t_create_app(mut storage, app_id.clone())?
+
+        assert !create_app_user(mut storage, "bad-app".clone(), auth_t_new_uuid()?, .None, "guest".clone(), .None)
+        assert !create_app_user(mut storage, app_id.clone(), "bad-user".clone(), .None, "guest".clone(), .None)
+        let uid = auth_t_new_uuid()?
+        assert create_app_user(mut storage, app_id.clone(), uid.clone(), .None, "guest".clone(), .None)
+        assert create_refresh_token(mut storage, "bad-app".clone(), uid.clone(), auth_t_new_uuid()?).is_none()
+        assert create_refresh_token(mut storage, app_id.clone(), "bad-user".clone(), auth_t_new_uuid()?).is_none()
+        assert create_refresh_token(mut storage, app_id.clone(), uid.clone(), "not-a-uuid".clone()).is_none()
+
+        let aid_uuid = pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let token_count = auth_t_q_text(mut storage, "SELECT count(*)::text FROM blood_app_refresh_tokens WHERE app_id=$1", [pg.Param.uuid(aid_uuid)], 615)?
+        assert token_count == "0"
+    }
+}
