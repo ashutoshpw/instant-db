@@ -59,29 +59,111 @@ priv fn sql_null_uuid() -> pg.Param {
     pg.Param.ext(pg.UUID, false, .None)
 }
 
+priv fn row_optional_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => .Some(try { std.bytes.to_str(bytes)? } catch { e => fail .Codec { message: std.text.show(e) } }),
+        .None => .None,
+    }
+}
+
+// Compatibility policy: the minimum canonical upstream bootstrap has no
+// attrs.is_required, attrs.deletion_marked_at, triples.t, triples.deletion, or
+// transactions table. Column/table presence is checked once per load and
+// optional filters/columns are only referenced when present.
 pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
     let aid = try { pg.decode_uuid(app_id)? } catch { e => fail .Codec { message: std.text.show(e) } }
-    let app_rows = storage.conn.query("SELECT id FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 101, .Auto) catch { e => fail sql_error(e) }
+    let app_rows = storage.conn.query("SELECT id FROM apps WHERE id=$1 LIMIT 1", [pg.Param.uuid(aid)], 101, .Auto) catch { e => fail sql_error(e) }
     if app_rows.rows.len() == 0 { return .None }
-    let attr_rows = storage.conn.query("SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,is_required FROM attrs WHERE app_id=$1 AND deletion_marked_at IS NULL ORDER BY id", [pg.Param.uuid(aid)], 102, .Auto) catch { e => fail sql_error(e) }
-    let attrs: Vec<Attr> = []
-    for row in attr_rows.rows {
-        let id = uuid_text(row_text(row, 0)?)?
-        let vt = row_text(row, 1)?
-        let card = row_text(row, 2)?
-        let fwd_id = uuid_text(row_text(row, 3)?)?
-        let reverse: Option<Ident> = .None
-        attrs.push(Attr { id, value_type: if vt == "ref" { .Ref } else { .Blob }, cardinality: if card == "many" { .Many } else { .One }, forward: Ident { id: fwd_id, etype: "" , label: "" }, reverse, unique: row_text(row, 5)? == "t", index: row_text(row, 6)? == "t", required: row_text(row, 7)? == "t", inferred_types: [] })
+
+    let cap_rows = storage.conn.query(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='is_required'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='deletion_marked_at'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='deletion'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='t'), EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=ANY(current_schemas(false)) AND c.relname='transactions' AND c.relkind IN ('r','p'))",
+        [], 102, .Auto
+    ) catch { e => fail sql_error(e) }
+    let has_required = false
+    let has_attr_deletion = false
+    let has_triple_deletion = false
+    let has_triple_t = false
+    let has_transactions = false
+    for row in cap_rows.rows {
+        has_required = row_text(row, 0)? == "t"
+        has_attr_deletion = row_text(row, 1)? == "t"
+        has_triple_deletion = row_text(row, 2)? == "t"
+        has_triple_t = row_text(row, 3)? == "t"
+        has_transactions = row_text(row, 4)? == "t"
     }
-    let triple_rows = storage.conn.query("SELECT entity_id,attr_id,value,t FROM triples WHERE app_id=$1 ORDER BY entity_id,attr_id,value_md5", [pg.Param.uuid(aid)], 103, .Auto) catch { e => fail sql_error(e) }
+
+    let ident_rows = storage.conn.query("SELECT id,attr_id,etype,label FROM idents WHERE app_id=$1 ORDER BY attr_id,id", [pg.Param.uuid(aid)], 103, .Auto) catch { e => fail sql_error(e) }
+    let idents: Map<str, Ident> = Map.new()
+    for row in ident_rows.rows {
+        let iid = uuid_text(row_text(row, 0)?)?
+        let etype = row_text(row, 2)?
+        let label = row_text(row, 3)?
+        idents.insert(iid.clone(), Ident { id: iid, etype, label })
+    }
+
+    let required_expr = if has_required { "COALESCE(is_required,false)" } else { "false" }
+    let attr_filter = if has_attr_deletion { " AND deletion_marked_at IS NULL" } else { "" }
+    let attr_sql = "SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,${required_expr} FROM attrs WHERE app_id=$1${attr_filter} ORDER BY id LIMIT $2::bigint OFFSET $3::bigint"
+    let attrs: Vec<Attr> = []
+    let attr_offset: i64 = 0
+    let attr_done = false
+    while !attr_done {
+        let attr_rows = storage.conn.query(attr_sql, [pg.Param.uuid(aid), pg.Param.text("500"), pg.Param.text(std.text.show(attr_offset))], 104, .Auto) catch { e => fail sql_error(e) }
+        let page_len = attr_rows.rows.len()
+        for row in attr_rows.rows {
+            let id = uuid_text(row_text(row, 0)?)?
+            let vt = row_text(row, 1)?
+            let card = row_text(row, 2)?
+            let fwd_id = uuid_text(row_text(row, 3)?)?
+            let forward = match idents.lookup(fwd_id.clone()) {
+                .Some(ident) => ident,
+                .None => fail .Codec { message: "missing forward ident for attr ${id}" },
+            }
+            let reverse: Option<Ident> = match row_optional_text(row, 4)? {
+                .Some(raw_rev_id) => {
+                    let rev_id = uuid_text(raw_rev_id)?
+                    match idents.lookup(rev_id.clone()) {
+                        .Some(ident) => .Some(ident),
+                        .None => fail .Codec { message: "missing reverse ident for attr ${id}" },
+                    }
+                },
+                .None => .None,
+            }
+            attrs.push(Attr { id, value_type: if vt == "ref" { .Ref } else { .Blob }, cardinality: if card == "many" { .Many } else { .One }, forward, reverse, unique: row_text(row, 5)? == "t", index: row_text(row, 6)? == "t", required: row_text(row, 7)? == "t", inferred_types: [] })
+        }
+        if page_len < 500 { attr_done = true } else { attr_offset = attr_offset + 500 }
+    }
+
+    let triple_t_expr = if has_triple_t { "COALESCE(tr.t,0)" } else { "0::bigint" }
+    let triple_filter = if has_triple_deletion { " AND NOT tr.deletion" } else { "" }
+    let attr_join_filter = if has_attr_deletion { " AND EXISTS(SELECT 1 FROM attrs a WHERE a.app_id=tr.app_id AND a.id=tr.attr_id AND a.deletion_marked_at IS NULL)" } else { "" }
+    let triple_sql = "SELECT tr.entity_id,tr.attr_id,tr.value,${triple_t_expr} FROM triples tr WHERE tr.app_id=$1${triple_filter}${attr_join_filter} ORDER BY tr.entity_id,tr.attr_id,tr.value_md5 LIMIT $2::bigint OFFSET $3::bigint"
     let triples: Vec<Triple> = []
     let max_t: i64 = 0
-    for row in triple_rows.rows {
-        let t = pg.decode_i64(row_text(row, 3)?) catch { e => fail .Codec { message: std.text.show(e) } }
-        if t > max_t { max_t = t }
-        triples.push(Triple { e: uuid_text(row_text(row, 0)?)?, a: uuid_text(row_text(row, 1)?)?, v: value_json(row_text(row, 2)?)?, t })
+    let triple_offset: i64 = 0
+    let triple_done = false
+    while !triple_done {
+        let triple_rows = storage.conn.query(triple_sql, [pg.Param.uuid(aid), pg.Param.text("500"), pg.Param.text(std.text.show(triple_offset))], 105, .Auto) catch { e => fail sql_error(e) }
+        let page_len = triple_rows.rows.len()
+        for row in triple_rows.rows {
+            let t_text = row_text(row, 3)?
+            let t = pg.decode_i64(t_text) catch { e => fail .Codec { message: std.text.show(e) } }
+            if t > max_t { max_t = t }
+            triples.push(Triple { e: uuid_text(row_text(row, 0)?)?, a: uuid_text(row_text(row, 1)?)?, v: value_json(row_text(row, 2)?)?, t })
+        }
+        if page_len < 500 { triple_done = true } else { triple_offset = triple_offset + 500 }
     }
-    .Some(AppSnapshot { app_id: app_id.clone(), attrs, triples, tx_id: max_t })
+
+    let durable_tx: i64 = 0
+    if has_transactions {
+        let tx_rows = storage.conn.query("SELECT COALESCE(MAX(id),0)::text FROM transactions WHERE app_id=$1", [pg.Param.uuid(aid)], 106, .Auto) catch { e => fail sql_error(e) }
+        for row in tx_rows.rows {
+            let tx_text = row_text(row, 0)?
+            durable_tx = pg.decode_i64(tx_text) catch { e => fail .Codec { message: std.text.show(e) } }
+        }
+    }
+    let tx_id = if has_transactions && durable_tx > 0 { durable_tx } else { max_t }
+    .Some(AppSnapshot { app_id: app_id.clone(), attrs, triples, tx_id })
 }
 
 // Persists a planned delta inside one SQL transaction. All deletes run before
