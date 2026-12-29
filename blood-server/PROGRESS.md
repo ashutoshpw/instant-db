@@ -419,3 +419,12 @@ limit, and upload staging under `TMPDIR`.
   protocol_tests.blood --engine vm` (8/8) and `BLOOD_NO_VERDICT_CACHE=1
   BLOOD_CC=clang-18 ./scripts/test.sh` (54/54 tests plus live and restart
   integration) pass against a fresh test database using environment overrides.
+
+## Queued follow-up pieces
+
+- [ ] **Lookup-ref transactions** — queued after PR #6 merges because both touch
+  `blood-server/transact.blood`. On `main`, a client lookup-ref create fails with
+  `storage error: StorageError.Codec { message: invalid uuid length }`, and a
+  lookup-ref update reports success but rewrites the entity's id value to the
+  lookup array. Fix lookup-ref create/update resolution and persistence, and add
+  unmodified `@instantdb/core` regression coverage.
