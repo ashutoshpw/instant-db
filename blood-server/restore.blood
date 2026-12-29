@@ -9,13 +9,30 @@ pub enum RestoreError {
     ExistingDestination,
     MissingAttribute { id: str },
     InvalidEntity { id: str },
+    MalformedEntity { message: str },
     MissingCreator,
+    MissingFile { id: str },
     UnsupportedOrg,
     Database { message: str },
     Internal { message: str },
 }
 
-pub struct RestoreConfig { pub app_id: str, pub title: str, pub creator_id: str }
+pub struct RestoreConfig {
+    pub app_id: str,
+    pub title: str,
+    pub creator_id: str,
+    pub org_id: Option<str>,
+}
+
+pub struct RestoreEntityFile { pub etype: str, pub lines: Vec<str> }
+
+pub struct RestoreSummary {
+    pub app_id: str,
+    pub title: str,
+    pub attr_count: i64,
+    pub entity_count: i64,
+    pub triple_count: i64,
+}
 
 pub struct RestoreSchema {
     pub title: str,
@@ -25,6 +42,7 @@ pub struct RestoreSchema {
 }
 
 pub fn validate_restore(config: RestoreConfig, existing: bool) fails { RestoreError } {
+    if config.org_id is .Some(_) { fail .UnsupportedOrg }
     if existing { fail .ExistingDestination }
     if config.app_id.len() == 0 || config.creator_id.len() == 0 {
         fail .InvalidConfig { message: "app and creator are required" }
@@ -179,4 +197,243 @@ pub fn parse_restore_schema(config_json: str) -> RestoreSchema needs { std.sys.R
     }
 
     RestoreSchema { title, attrs, id_attrs, triple_count }
+}
+
+pub struct RestoreRequest {
+    pub config: RestoreConfig,
+    pub config_json: str,
+    pub entity_files: Vec<RestoreEntityFile>,
+    pub file_ids: Vec<str>,
+}
+
+struct RestoreTriple {
+    e: str,
+    a: str,
+    v: std.json.Value,
+    created_ms: i64,
+}
+
+priv fn rst_attr_key(etype: str, label: str) -> str {
+    "${etype}\n${label}"
+}
+
+priv fn rst_sql_error(e: pg.Error) -> RestoreError {
+    match e {
+        .Server(s) => if s.is_unique() || s.is_check() || s.is_foreign_key() || s.is_not_null() {
+            .Database { message: s.message.clone() }
+        } else {
+            .Database { message: s.message.clone() }
+        },
+        .Codec(message) => .Internal { message: message.clone() },
+        other => .Database { message: std.text.show(other) },
+    }
+}
+
+priv fn rst_bool_param(value: bool) -> pg.Param {
+    pg.Param.text(if value { "t" } else { "f" })
+}
+
+priv fn rst_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { RestoreError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail .Internal { message: std.text.show(e) } },
+        .None => fail .Internal { message: "unexpected NULL" },
+    }
+}
+
+priv fn rst_parse_entity_line(
+    etype: str,
+    line: str,
+    attr_ids: Map<str, str>,
+    id_attr_id: str,
+    mut out: Vec<RestoreTriple>,
+) -> str fails { RestoreError } {
+    let root = std.json.Value.parse(line) catch { e => fail .MalformedEntity { message: "invalid entity json: ${std.text.show(e)}" } }
+    let ent_v = json_get(root.clone(), "entity") ?? fail .MalformedEntity { message: "entity object is required" }
+    let created_ms = match json_get(root.clone(), "createdAt") {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+    let ent_id = match json_str_field(ent_v.clone(), "id") {
+        .Some(s) => s,
+        .None => fail .MalformedEntity { message: "${etype} entity is missing id" },
+    }
+    let saw_id = false
+    for entry in rst_obj_entries(ent_v) {
+        let label = entry.0
+        let value = entry.1
+        let attr_id = match attr_ids.lookup(rst_attr_key(etype.clone(), label.clone())) {
+            .Some(id) => id.clone(),
+            .None => fail .MissingAttribute { id: "${etype}.${label}" },
+        }
+        if attr_id == id_attr_id { saw_id = true }
+        if value.is_array() {
+            let i: u64 = 0
+            while i < value.len() {
+                let item = value.at(i) catch { NotFound {} => std.json.Value.Null }
+                out.push(RestoreTriple { e: ent_id.clone(), a: attr_id.clone(), v: item.clone(), created_ms })
+                i += 1
+            }
+        } else {
+            // Upstream writes nil values as JSON null triples; keep them so
+            // restored triple counts match the backup config.
+            out.push(RestoreTriple { e: ent_id.clone(), a: attr_id.clone(), v: value.clone(), created_ms })
+        }
+    }
+    if !saw_id {
+        let idv = std.json.Value.parse(json_str(ent_id.clone())) ?? std.json.Value.Null
+        out.push(RestoreTriple { e: ent_id.clone(), a: id_attr_id.clone(), v: idv, created_ms })
+    }
+    ent_id
+}
+
+priv fn rst_insert_triples(mut c: pg.Conn, app_id: str, triples: Vec<RestoreTriple>) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let aid = pg.decode_uuid(app_id)?
+    let total: i64 = 0
+    let start: u64 = 0
+    while start < triples.len() {
+        let end: u64 = if start + 500 < triples.len() { start + 500 } else { triples.len() }
+        let sql_bytes = std.bytes.Bytes.new()
+        sql_bytes.push_str("INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae,created_at,t,deletion) SELECT $1, u.e::uuid, u.a::uuid, u.v::text::jsonb, md5(u.v), (a.cardinality='one'), (a.value_type='ref'), a.is_unique, a.is_indexed, (a.value_type='ref'), to_timestamp(u.ms::bigint / 1000.0), u.t::bigint, false FROM (VALUES ")
+        let params: Vec<pg.Param> = [pg.Param.uuid(aid)]
+        let first = true
+        let i = start
+        while i < end {
+            if !first { sql_bytes.push_str(",") }
+            first = false
+            let p = 2 + (i - start) * 5
+            let p1 = p + 1
+            let p2 = p + 2
+            let p3 = p + 3
+            let p4 = p + 4
+            sql_bytes.push_str("($")
+            sql_bytes.push_str(std.text.show(p))
+            sql_bytes.push_str("::text,$")
+            sql_bytes.push_str(std.text.show(p1))
+            sql_bytes.push_str("::text,$")
+            sql_bytes.push_str(std.text.show(p2))
+            sql_bytes.push_str("::text,$")
+            sql_bytes.push_str(std.text.show(p3))
+            sql_bytes.push_str("::bigint,$")
+            sql_bytes.push_str(std.text.show(p4))
+            sql_bytes.push_str("::bigint)")
+            let t = triples[i]
+            params.push(pg.Param.text(t.e.clone()))
+            params.push(pg.Param.text(t.a.clone()))
+            params.push(pg.Param.text(t.v.encode()))
+            params.push(pg.Param.text(std.text.show(t.created_ms)))
+            params.push(pg.Param.text(std.text.show((i + 1).to_i64())))
+            i += 1
+        }
+        sql_bytes.push_str(") AS u(e,a,v,ms,t) JOIN attrs a ON a.app_id=$1 AND a.id=u.a::uuid AND a.deletion_marked_at IS NULL")
+        let sql = try { sql_bytes.to_str()? } catch { e => fail pg.Error.Protocol(std.text.show(e)) }
+        let n = c.exec(sql, params, 620, .Auto)?
+        total += n
+        start = end
+    }
+    total
+}
+
+pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { RestoreError } {
+    let schema = parse_restore_schema(req.config_json.clone())?
+    let aid = pg.decode_uuid(req.config.app_id.clone()) catch { e => fail .InvalidConfig { message: "invalid app_id: ${std.text.show(e)}" } }
+    let cid = pg.decode_uuid(req.config.creator_id.clone()) catch { e => fail .InvalidConfig { message: "invalid creator_id: ${std.text.show(e)}" } }
+
+    let existing = storage.conn.query("SELECT count(*)::text FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 601, .Auto) catch { e => fail rst_sql_error(e) }
+    let existing_count = "0"
+    for row in existing.rows {
+        existing_count = rst_row_text(row, 0)?
+    }
+    validate_restore(req.config.clone(), existing_count != "0")?
+
+    let creators = storage.conn.query("SELECT count(*)::text FROM instant_users WHERE id=$1", [pg.Param.uuid(cid)], 602, .Auto) catch { e => fail rst_sql_error(e) }
+    let creator_count = "0"
+    for row in creators.rows {
+        creator_count = rst_row_text(row, 0)?
+    }
+    if creator_count == "0" { fail .MissingCreator }
+
+    let attr_ids: Map<str, str> = Map.new()
+    for attr in schema.attrs {
+        attr_ids.insert(rst_attr_key(attr.forward.etype.clone(), attr.forward.label.clone()), attr.id.clone())
+    }
+
+    let triples: Vec<RestoreTriple> = []
+    let entity_ids: Map<str, bool> = Map.new()
+    for file in req.entity_files {
+        let id_attr_id = match schema.id_attrs.lookup(file.etype.clone()) {
+            .Some(id) => id.clone(),
+            .None => fail .InvalidConfig { message: "unknown entity type ${file.etype}" },
+        }
+        for line in file.lines {
+            let trimmed = line.trim()
+            if trimmed.len() > 0 {
+                let ent_id = rst_parse_entity_line(file.etype.clone(), trimmed, attr_ids.clone(), id_attr_id.clone(), mut triples)?
+                entity_ids.insert(ent_id, true)
+            }
+        }
+    }
+
+    // Validate that every file present in the upload is referenced by a
+    // `$files` `location-id` triple; orphan uploads fail the restore.
+    let location_ids: Map<str, bool> = Map.new()
+    let files_attr_key = rst_attr_key("$$files".clone(), "location-id".clone())
+    let files_location_attr_id = attr_ids.lookup(files_attr_key) ?? ""
+    let i: u64 = 0
+    while i < triples.len() {
+        let t = triples[i]
+        if files_location_attr_id.len() > 0 && t.a == files_location_attr_id {
+            match t.v.as_str() {
+                .Some(s) => { location_ids.insert(s.clone(), true) }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    for fid in req.file_ids {
+        if location_ids.lookup(fid.clone()).is_none() {
+            fail .MissingFile { id: fid.clone() }
+        }
+    }
+
+    let attr_count = schema.attrs.len().to_i64()
+    let entity_count = entity_ids.len().to_i64()
+    let triple_count = triples.len().to_i64()
+
+    let outcome: Result<RestoreSummary, pg.Error> = try {
+        let summary = storage.conn.tx(|mut c: pg.Conn| -> RestoreSummary {
+            let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3)", [pg.Param.uuid(aid), pg.Param.uuid(cid), pg.Param.text(req.config.title.clone())], 610, .Auto)?
+            for attr in schema.attrs {
+                let au = pg.decode_uuid(attr.id.clone())?
+                let fi = pg.decode_uuid(attr.forward.id.clone())?
+                let vt = if attr.value_type is .Ref { "ref" } else { "blob" }
+                let card = if attr.cardinality is .Many { "many" } else { "one" }
+                let rev_param = match attr.reverse.clone() {
+                    .Some(ident) => pg.Param.uuid(pg.decode_uuid(ident.id.clone())?),
+                    .None => pg.Param.ext(pg.UUID, false, .None),
+                }
+                let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL)", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt.clone()), pg.Param.text(card), rst_bool_param(attr.unique), rst_bool_param(attr.index), pg.Param.uuid(fi), rev_param, rst_bool_param(attr.required)], 611, .Auto)?
+                if n != 1 { fail pg.Error.Protocol("attr insert did not affect exactly one row") }
+                let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(fi), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(attr.forward.etype.clone()), pg.Param.text(attr.forward.label.clone())], 612, .Auto)?
+                match attr.reverse.clone() {
+                    .Some(ident) => {
+                        let ri = pg.decode_uuid(ident.id.clone())?
+                        let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(ri), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(ident.etype.clone()), pg.Param.text(ident.label.clone())], 613, .Auto)?
+                    }
+                    .None => {}
+                }
+            }
+            let inserted = rst_insert_triples(mut c, req.config.app_id.clone(), triples.clone())?
+            if inserted != triple_count { fail pg.Error.Protocol("restore triple count mismatch") }
+            let _ = c.exec("INSERT INTO transactions(app_id) VALUES($1)", [pg.Param.uuid(aid)], 614, .Auto)?
+            RestoreSummary { app_id: req.config.app_id.clone(), title: req.config.title.clone(), attr_count, entity_count, triple_count }
+        })?
+        .Ok(summary)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(summary) => summary,
+        .Err(e) => {
+            let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 699, .Auto)?; true } catch { _ => false }
+            fail rst_sql_error(e)
+        }
+    }
 }

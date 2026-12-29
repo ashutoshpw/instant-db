@@ -142,17 +142,95 @@ test "restore schema rejects malformed config" {
 }
 
 test "restore validation rejects existing destination and missing identifiers" {
-    let ok = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "creator-1".clone() }
+    let ok = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "creator-1".clone(), org_id: .None }
     validate_restore(ok.clone(), false)?
 
     let existing = try { validate_restore(ok.clone(), true)?; false } catch { e => match e { .ExistingDestination => true, _ => false } }
     assert existing
 
-    let no_app = RestoreConfig { app_id: "".clone(), title: "t".clone(), creator_id: "creator-1".clone() }
+    let no_app = RestoreConfig { app_id: "".clone(), title: "t".clone(), creator_id: "creator-1".clone(), org_id: .None }
     let bad1 = try { validate_restore(no_app, false)?; false } catch { e => match e { .InvalidConfig { message } => std.text.contains(message, "required"), _ => false } }
     assert bad1
 
-    let no_creator = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "".clone() }
+    let no_creator = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "".clone(), org_id: .None }
     let bad2 = try { validate_restore(no_creator, false)?; false } catch { e => match e { .InvalidConfig { .. } => true, _ => false } }
     assert bad2
+}
+
+
+const RST_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+
+fn rst_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn rst_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: RST_TEST_DATABASE_URL })?
+}
+
+fn rst_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 661, .Auto)?; true } catch { _ => false }
+}
+
+fn rst_cleanup_creator(mut storage: Storage, creator_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let cid = pg.decode_uuid(creator_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1", [pg.Param.uuid(cid)], 662, .Auto)?; true } catch { _ => false }
+}
+
+@tag("postgres")
+test "postgres restore round-trips zeneca fixture schema and triples" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let creator_id = rst_new_uuid()?
+        let app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, app_id.clone())
+        defer rst_cleanup_creator(mut storage, creator_id.clone())
+        let cid = pg.decode_uuid(creator_id.clone())?
+        let _ = storage.conn.exec("INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(cid), pg.Param.text("rst-${creator_id}@test.invalid".clone())], 650, .Auto)?
+        let config_json = std.sys.Fs.read_text("test_resources/zeneca/config.json")?
+        let entity_types = ["$$users", "books", "bookshelves", "users"]
+        let files: Vec<RestoreEntityFile> = []
+        for etype in entity_types {
+            let path = "test_resources/zeneca/entities/${etype}.jsonl"
+            let text = std.sys.Fs.read_text(path)?
+            files.push(RestoreEntityFile { etype: etype.clone(), lines: text.lines() })
+        }
+        let req = RestoreRequest {
+            config: RestoreConfig { app_id: app_id.clone(), title: "zeneca-restored".clone(), creator_id: creator_id.clone(), org_id: .None },
+            config_json,
+            entity_files: files,
+            file_ids: [],
+        }
+        let summary = restore_app(mut storage, req)?
+        assert summary.app_id == app_id
+        assert summary.entity_count == 441
+        assert summary.triple_count == 2855
+        assert summary.attr_count > 0
+
+        let snapshot = Storage.load_app(mut storage, app_id.clone())? ?? fail RestoreError.Internal { message: "restored app missing" }
+        assert snapshot.triples.len() == 2855
+        let preserved = "1c774801-bdb5-459b-bb04-07f7964a7e77"
+        let found_handle = false
+        let found_created = false
+        for tr in snapshot.triples {
+            if tr.e == preserved {
+                if tr.v.as_str() == .Some("stopa") { found_handle = true }
+                if tr.v.encode() == "\"2021-01-07 18:50:43.447955\"" { found_created = true }
+            }
+        }
+        assert found_handle
+        assert found_created
+
+        let dup = RestoreRequest {
+            config: RestoreConfig { app_id: app_id.clone(), title: "dup".clone(), creator_id: creator_id.clone(), org_id: .None },
+            config_json: std.sys.Fs.read_text("test_resources/zeneca/config.json")?,
+            entity_files: [],
+            file_ids: [],
+        }
+        let is_existing = try { restore_app(mut storage, dup)?; false } catch { e => match e { .ExistingDestination => true, _ => false } }
+        assert is_existing
+
+    }
 }

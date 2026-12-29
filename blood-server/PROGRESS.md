@@ -228,3 +228,11 @@ values, so `NewBackup.isn` and `BackupRecord.isn` are text-mapped
 (`$3::isn`/`isn::text`) and `insert_backup_job` uses the fixed literal
 `'(0,0/0)'::isn`. Real machine-wide LSNs require a later SQL update or typed
 composite binding.
+
+### Task 7a Slice 2 — restore engine plan
+
+- `RestoreRequest { config, config_json, entity_files: Vec<RestoreEntityFile>, file_ids: Vec<str> }`
+- `RestoreTriple { e, a, v: std.json.Value, created_ms: i64 }`
+- `restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary needs { Net, Poll, Random } fails { RestoreError }`
+- Flow: `parse_restore_schema` -> destination exists check (`apps.id`) -> `validate_restore` -> creator exists (`instant_users.id`) -> parse JSONL entity lines (`{"entity":{...},"createdAt":ms}`, attribute arrays expand per value, `id` triple emitted from `entity.id`, unknown attr fails) -> `$files` `location-id` validation against `file_ids` (`MissingFile`) -> one `storage.conn.tx` inserting `apps`, `attrs`, `idents`, batched `triples` (500 rows/statement, `to_timestamp($ms/1000.0)`, `md5(v.encode())`, flags derived from attrs) -> on error best-effort `DELETE FROM apps WHERE id=$1` and map pg error.
+- Signatures used: `pg.Param.{uuid,text}`, `pg.decode_uuid`, `pg.decode_i64`, `std.fs` not needed in engine (JSONL lines already supplied; zip extraction is caller concern). `Storage.conn` is pub; `pg.Conn.tx(|mut c: pg.Conn| -> RestoreSummary { ... })`.
