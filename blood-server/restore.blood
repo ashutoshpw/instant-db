@@ -107,7 +107,7 @@ priv fn rst_ensure_id_attr(mut attrs: Vec<Attr>, mut id_attrs: Map<str, str>, et
                 reverse: .None,
                 unique: true,
                 index: true,
-                required: true,
+                required: !std.text.starts_with(etype.clone(), "$"),
                 inferred_types: [],
             })
         }
@@ -458,7 +458,8 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
                     .Some(ident) => (pg.Param.text(ident.etype.clone()), pg.Param.text(ident.label.clone())),
                     .None => (pg.Param.null(), pg.Param.null()),
                 }
-                let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at,etype,label,reverse_etype,reverse_label) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL,$10,$11,$12,$13)", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt.clone()), pg.Param.text(card), rst_bool_param(attr.unique), rst_bool_param(attr.index), pg.Param.uuid(fi), rev_param, rst_bool_param(attr.required), pg.Param.text(attr.forward.etype.clone()), pg.Param.text(attr.forward.label.clone()), rev_etype, rev_label], 611, .Auto)?
+                let is_required = attr.required && !std.text.starts_with(attr.forward.etype.clone(), "$")
+                let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at,etype,label,reverse_etype,reverse_label) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL,$10,$11,$12,$13)", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt.clone()), pg.Param.text(card), rst_bool_param(attr.unique), rst_bool_param(attr.index), pg.Param.uuid(fi), rev_param, rst_bool_param(is_required), pg.Param.text(attr.forward.etype.clone()), pg.Param.text(attr.forward.label.clone()), rev_etype, rev_label], 611, .Auto)?
                 if n != 1 { fail pg.Error.Protocol("attr insert did not affect exactly one row") }
                 let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(fi), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(attr.forward.etype.clone()), pg.Param.text(attr.forward.label.clone())], 612, .Auto)?
                 match attr.reverse.clone() {

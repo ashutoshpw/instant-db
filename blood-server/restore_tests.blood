@@ -42,7 +42,7 @@ test "restore schema parses upstream typed config and remints ids" {
             let id_a = rst_find_blob(s, et, "id") ?? fail RestoreError.Internal { message: "missing id attr" }
             assert id_a.unique
             assert id_a.index
-            assert id_a.required
+            assert id_a.required == !std.text.starts_with(et, "$")
             assert id_a.cardinality is .One
             assert id_a.reverse.is_none()
             assert s.id_attrs.lookup(et) == .Some(id_a.id)
