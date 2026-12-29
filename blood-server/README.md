@@ -14,13 +14,11 @@ The unmodified `@instantdb/core` client can connect, write, query, and receive l
 
 ## Storage
 
-This milestone keeps each app in process memory:
+The default test/runtime mode remains process-local memory. A durable Blood PostgreSQL adapter is now available in `storage.blood`: it uses the pinned Blood `pg` client, parameterized extended queries, an idempotent compatibility bootstrap, and one SQL transaction for snapshot commits. The bootstrap covers apps, attrs, idents, triples, backups and job tables, including the one-active-backup-job partial uniqueness rule. `storage_schema.blood` documents the reserved system-catalog ID.
 
-- Apps are created on first `init` for a UUID `app-id`
-- Attributes and triples live in maps/vectors inside that process
-- Restarting the server clears all data
+`Storage.open(StorageConfig { url })` accepts the same `postgres://` URL described in the milestone spec. `load_app` returns deleted-filtered rows and `commit_snapshot` rolls back all SQL writes on any error. The websocket server still defaults to `Store.new()` until the coordinator wires the runtime selection; this preserves all existing protocol tests.
 
-In-memory storage is the right fit for this milestone. Permissions, auth, durable storage, and the dashboard are out of scope, and Blood has no ready-made Postgres logical replication library. A later milestone can persist the same triple/attr model to Postgres or a local snapshot without changing the client protocol.
+`backup.blood` exposes a sink-based JSONL export and job/domain types. `restore.blood` validates destination ownership/collision and restores a snapshot. `clone.blood` provides the local read-only interface; RDS orchestration is explicitly deferred.
 
 Every session is treated as admin. There is no permission check.
 
@@ -99,7 +97,8 @@ Measured on this tree with the default allocator: RSS was 2.3 MB at start, 4.0 M
 
 - Permissions / CEL rules
 - Auth (users, magic codes, guests, OAuth, refresh tokens)
-- Durable storage, WAL, logical replication, backups
+- Runtime server wiring to select PostgreSQL from `INSTANT_BLOOD_DB_URL` / `DATABASE_URL` (adapter exists; integration remains coordinator work)
+- WAL, logical replication, object-store backup workers, and RDS clone orchestration
 - Dashboard and admin HTTP API
 - Presence, rooms, topics, streams, sync tables
 - Schema migrations and indexing jobs

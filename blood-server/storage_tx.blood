@@ -1,0 +1,9 @@
+namespace instant_blood
+
+// Transaction planning seam shared with later protocol integration. The current
+// protocol still validates against AppDb first; Storage.commit_snapshot performs
+// the atomic SQL boundary after validation.
+pub struct TransactionPlan { pub db: AppDb }
+pub struct CommitResult { pub tx_id: i64, pub snapshot: AppSnapshot }
+
+pub fn TransactionPlan.from_db(db: AppDb) -> TransactionPlan { TransactionPlan { db } }

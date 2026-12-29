@@ -1,0 +1,11 @@
+namespace instant_blood
+
+@derive(Eq, Show)
+pub enum CloneError { Unsupported { message: str } }
+pub struct CloneHandle { pub id: str, pub read_only: bool }
+
+// Local/test clone contract. RDS copy-on-write orchestration is intentionally
+// deferred to the operations milestone.
+pub fn create_read_clone(app_id: str) -> CloneHandle { CloneHandle { id: app_id, read_only: true } }
+pub fn open_read_pool(clone: CloneHandle) -> CloneHandle { clone }
+pub fn delete_clone(clone: CloneHandle) {}

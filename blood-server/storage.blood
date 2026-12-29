@@ -1,0 +1,97 @@
+namespace instant_blood
+
+@derive(Eq, Show)
+pub enum StorageError {
+    Config { message: str },
+    Database { message: str },
+    Constraint { message: str },
+    Codec { message: str },
+}
+
+pub struct StorageConfig { pub url: str }
+pub struct AppSnapshot { pub app_id: str, pub attrs: Vec<Attr>, pub triples: Vec<Triple>, pub tx_id: i64 }
+pub struct Storage { pub conn: pg.Conn }
+
+pub fn Storage.open(config: StorageConfig) -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    let parsed = pg.Config.from_url(config.url) catch { e => fail .Config { message: std.text.show(e) } }
+    let conn = pg.connect(parsed) catch { e => fail .Database { message: std.text.show(e) } }
+    let storage = Storage { conn }
+    bootstrap(mut storage.conn) catch { e => fail .Database { message: std.text.show(e) } }
+    storage
+}
+
+pub fn Storage.close(mut storage: Storage) needs { std.sys.Net, std.sys.Poll } { pg.Conn.close(move storage.conn) }
+
+priv fn row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes) } catch { e => fail .Codec { message: std.text.show(e) } },
+        .None => fail .Codec { message: "unexpected NULL" },
+    }
+}
+priv fn uuid_text(s: str) -> str fails { StorageError } {
+    try { pg.decode_uuid(s)?.text() } catch { e => fail .Codec { message: std.text.show(e) } }
+}
+priv fn value_json(s: str) -> std.json.Value fails { StorageError } {
+    std.json.Value.parse(s) catch { e => fail .Codec { message: std.text.show(e) } }
+}
+priv fn sql_error(e: pg.Error) -> StorageError {
+    match e {
+        .Server(s) => if s.is_unique() || s.is_check() || s.is_foreign_key() || s.is_not_null() { .Constraint { message: s.message } } else { .Database { message: s.message } },
+        other => .Database { message: std.text.show(other) },
+    }
+}
+
+pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail .Codec { message: std.text.show(e) } }
+    let app_rows = storage.conn.query("SELECT id FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 101, .Auto) catch { e => fail sql_error(e) }
+    if app_rows.rows.len() == 0 { return .None }
+    let attr_rows = storage.conn.query("SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,required FROM attrs WHERE app_id=$1 AND deletion_marked_at IS NULL ORDER BY id", [pg.Param.uuid(aid)], 102, .Auto) catch { e => fail sql_error(e) }
+    let attrs: Vec<Attr> = []
+    for row in attr_rows.rows {
+        let id = uuid_text(row_text(row, 0)?)?
+        let vt = row_text(row, 1)?
+        let card = row_text(row, 2)?
+        let fwd_id = uuid_text(row_text(row, 3)?)?
+        let reverse: Option<Ident> = .None
+        attrs.push(Attr { id, value_type: if vt == "ref" { .Ref } else { .Blob }, cardinality: if card == "many" { .Many } else { .One }, forward: Ident { id: fwd_id, etype: "" , label: "" }, reverse, unique: row_text(row, 5)? == "t", index: row_text(row, 6)? == "t", required: row_text(row, 7)? == "t", inferred_types: [] })
+    }
+    let triple_rows = storage.conn.query("SELECT entity_id,attr_id,value,t FROM triples WHERE app_id=$1 ORDER BY entity_id,attr_id,value_md5", [pg.Param.uuid(aid)], 103, .Auto) catch { e => fail sql_error(e) }
+    let triples: Vec<Triple> = []
+    let max_t: i64 = 0
+    for row in triple_rows.rows {
+        let t = pg.decode_i64(row_text(row, 3)?) catch { e => fail .Codec { message: std.text.show(e) } }
+        if t > max_t { max_t = t }
+        triples.push(Triple { e: uuid_text(row_text(row, 0)?)?, a: uuid_text(row_text(row, 1)?)?, v: value_json(row_text(row, 2)?)?, t })
+    }
+    .Some(AppSnapshot { app_id: app_id.clone(), attrs, triples, tx_id: max_t })
+}
+
+// Replaces an app snapshot inside one SQL transaction. This is deliberately
+// domain-shaped: callers validate/clone their in-memory AppDb before invoking it.
+pub fn Storage.commit_snapshot(mut storage: Storage, db: AppDb) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { StorageError } {
+    let aid = try { pg.decode_uuid(db.id)? } catch { e => fail .Codec { message: std.text.show(e) } }
+    let txid = db.tx_id
+    let result = try storage.conn.tx(|mut c: pg.Conn| -> i64 {
+        let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING", [pg.Param.uuid(aid), pg.Param.uuid(std.Uuid.nil()), pg.Param.text("Blood app")], 201, .Auto)?
+        let _ = c.exec("DELETE FROM triples WHERE app_id=$1", [pg.Param.uuid(aid)], 202, .Auto)?
+        let _ = c.exec("DELETE FROM idents WHERE app_id=$1", [pg.Param.uuid(aid)], 203, .Auto)?
+        let _ = c.exec("DELETE FROM attrs WHERE app_id=$1", [pg.Param.uuid(aid)], 204, .Auto)?
+        for attr in db.attrs.values() {
+            let av = if attr.value_type is .Ref { "ref" } else { "blob" }
+            let ac = if attr.cardinality is .Many { "many" } else { "one" }
+            let au = pg.decode_uuid(attr.id)?
+            let fi = pg.decode_uuid(attr.forward.id)?
+            let _ = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,required) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(av), pg.Param.text(ac), pg.Param.text(if attr.unique { "true" } else { "false" }), pg.Param.text(if attr.index { "true" } else { "false" }), pg.Param.uuid(fi), pg.Param.text(if attr.required { "true" } else { "false" })], 205, .Auto)?
+            let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(fi), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(attr.forward.etype), pg.Param.text(attr.forward.label)], 206, .Auto)?
+        }
+        for triple in db.triples {
+            let eu = pg.decode_uuid(triple.e)?
+            let au = pg.decode_uuid(triple.a)?
+            let js = triple.v.encode()
+            let j = pg.Jsonb.parse(js)?
+            let _ = c.exec("INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,t) VALUES($1,$2,$3,$4,md5($4::text),$5)", [pg.Param.uuid(aid), pg.Param.uuid(eu), pg.Param.uuid(au), j.to_param(), pg.Param.text(std.text.show(triple.t))], 207, .Auto)?
+        }
+        txid
+    }) catch { e => fail sql_error(e) }
+    result
+}

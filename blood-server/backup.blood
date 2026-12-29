@@ -1,0 +1,22 @@
+namespace instant_blood
+
+pub struct BackupConfig { pub app_id: str, pub backup_id: str, pub title: str, pub description: str }
+pub struct BackupRecord { pub id: str, pub app_id: str, pub storage_prefix: str, pub description: str }
+pub struct BackupJob { pub id: str, pub app_id: str, pub status: str, pub progress: i64, pub error: Option<str> }
+pub struct BackupSink { pub lines: Vec<str> }
+
+pub fn BackupSink.new() -> BackupSink { BackupSink { lines: [] } }
+pub fn BackupSink.write(mut sink: BackupSink, line: str) { sink.lines.push(line) }
+
+// Bounded-at-call export: each entity is emitted immediately to the sink; callers
+// should provide a sink backed by an object store in production.
+pub fn export_jsonl(snapshot: AppSnapshot, sink: BackupSink) -> BackupSink {
+    let out = sink
+    for triple in snapshot.triples {
+        let line = "{\"entity\":{\"id\":\"${triple.e}\",\"${triple.a}\":${triple.v.encode()},\"createdAt\":${triple.t}}}"
+        out.lines.push(line)
+    }
+    out
+}
+
+pub fn job_is_active(status: str) -> bool { status == "waiting" || status == "processing" }

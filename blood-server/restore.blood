@@ -1,0 +1,17 @@
+namespace instant_blood
+
+@derive(Eq, Show)
+pub enum RestoreError { InvalidConfig { message: str }, ExistingDestination, MissingAttribute { id: str }, InvalidEntity { id: str } }
+pub struct RestoreConfig { pub app_id: str, pub title: str, pub creator_id: str }
+
+pub fn validate_restore(config: RestoreConfig, existing: bool) fails { RestoreError } {
+    if existing { fail .ExistingDestination }
+    if config.app_id.len() == 0 || config.creator_id.len() == 0 { fail .InvalidConfig { message: "app and creator are required" } }
+}
+
+// Logical restore remints no IDs in this first local implementation: UUIDs are
+// app-owned and references remain stable. Destination collision is rejected.
+pub fn restore_snapshot(config: RestoreConfig, snapshot: AppSnapshot, existing: bool) -> AppSnapshot fails { RestoreError } {
+    validate_restore(config, existing)?
+    AppSnapshot { app_id: config.app_id, attrs: snapshot.attrs, triples: snapshot.triples, tx_id: snapshot.tx_id }
+}
