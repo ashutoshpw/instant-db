@@ -3,11 +3,8 @@ namespace instant_blood
 // Compatibility tests against the upstream-migration schema in the dedicated
 // instant_blood_mig_test database.
 //
-// Full replay of server/resources/migrations/*.up.sql from scratch is blocked
-// on PG12 (the role cannot CREATE EXTENSION pgcrypto in migration 2 and
-// migration 64 needs PG16 pg_input_is_valid), so instant_blood_mig_test is
-// provisioned with the upstream-migration schema already applied. The minimal
-// attrs etype/label DDL from migration 69 is applied idempotently below.
+// scripts/test.sh provisions this fresh database by applying every upstream
+// migration in server/resources/migrations/*.up.sql in numeric order.
 const MCT_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_mig_test?sslmode=disable"
 
 fn mct_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
@@ -44,11 +41,6 @@ fn mct_cleanup_user(mut storage: Storage, user_id: str) needs { std.sys.Net, std
     let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1", [pg.Param.uuid(uid)], 792, .Auto)?; true } catch { _ => false }
 }
 
-fn mct_cleanup_marked_user(mut storage: Storage, user_id: str, email: str) needs { std.sys.Net, std.sys.Poll } {
-    let uid = pg.decode_uuid(user_id) catch { e => return }
-    let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1 AND email=$2", [pg.Param.uuid(uid), pg.Param.text(email)], 799, .Auto)?; true } catch { _ => false }
-}
-
 fn mct_open_storage() -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
     Storage.open(StorageConfig { url: MCT_DATABASE_URL })?
 }
@@ -58,17 +50,6 @@ test "postgres upstream migrations schema supports commit_plan and restore_app w
     provide { std.sys.Host } {
         let storage = mct_open_storage()?
         defer Storage.close(move storage)
-
-        // Apply/verify the minimal attrs etype/label DDL from migration 69.
-        let ddl69 = std.sys.Fs.read_text("../server/resources/migrations/69_attrs_etype_label_data.up.sql")?
-        let _ = storage.conn.simple_query(ddl69) catch { e => fail StorageError.Database { message: std.text.show(e) } }
-
-        // Storage.commit_plan creates apps under SYSTEM_CREATOR; ensure that
-        // user exists in this fixture without clobbering an existing row.
-        let sc_cid = try { pg.decode_uuid(SYSTEM_CREATOR)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
-        let sc_rows = storage.conn.query("INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT(id) DO NOTHING RETURNING id", [pg.Param.uuid(sc_cid), pg.Param.text("system-creator-mct@test.invalid")], 793, .Auto) catch { e => fail StorageError.Database { message: std.text.show(e) } }
-        let _ = sc_rows.rows.len()
-        defer mct_cleanup_marked_user(mut storage, SYSTEM_CREATOR, "system-creator-mct@test.invalid".clone())
 
         // Part 1: write path via Storage.commit_plan (1 attr + 1 triple).
         let write_app = mct_new_uuid()?
