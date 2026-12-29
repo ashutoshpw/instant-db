@@ -374,3 +374,17 @@ limit, and upload staging under `TMPDIR`.
 - InstaQL core bugs for M2: `last` returns first N entities (`query.blood:136-148`);
   create mode overwrites existing entities (`transact.blood:93-96`); deep-merge
   is shallow (`transact.blood:178-179`).
+
+## Phase 2 selected pieces (2026-12-29)
+
+- [ ] **P1 InstaQL query options** — fix `limit`/`offset`/`order`/`fields` and `last` in
+  `blood-server/query.blood` and add coverage in `blood-server/query_tests.blood`;
+  spec `blood-server/specs/phase2-query-options.md`.
+- [ ] **P2 refresh-token auth on init** — add app-scoped hashed refresh-token lookup
+  (`blood-server/auth.blood`), auth schema readiness (`storage_schema.blood`), and
+  verified `init` auth payloads (`protocol.blood`, `auth_tests.blood`);
+  spec `blood-server/specs/phase2-auth-refresh-init.md`.
+- [ ] **P3 presence and rooms** — add ephemeral room/presence registry
+  (`blood-server/rooms.blood`) and protocol/server fan-out plus disconnect cleanup
+  (`protocol.blood`, `server.blood`, `protocol_tests.blood`);
+  spec `blood-server/specs/phase2-rooms-presence.md`.
