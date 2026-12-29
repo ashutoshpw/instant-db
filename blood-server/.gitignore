@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/instant_blood
+/instant-blood
+
+integration/node_modules/
+integration/package-lock.json
