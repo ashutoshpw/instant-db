@@ -138,3 +138,339 @@ test "nested link query includes related triples" {
     }
     assert saw_email
 }
+
+fn one_blob_attr(id: str, etype: str, label: str, unique: bool, index: bool) -> Attr {
+    Attr {
+        id: id.clone(),
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "i-${id}", etype: etype.clone(), label: label.clone() },
+        reverse: Option.None<Ident>,
+        unique,
+        index,
+        required: false,
+        inferred_types: [],
+    }
+}
+
+fn many_blob_attr(id: str, etype: str, label: str) -> Attr {
+    Attr {
+        id: id.clone(),
+        value_type: .Blob,
+        cardinality: .Many,
+        forward: Ident { id: "i-${id}", etype: etype.clone(), label: label.clone() },
+        reverse: Option.None<Ident>,
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    }
+}
+
+fn seed_query_options() -> AppDb {
+    let db = AppDb.new("app")
+    db.put_attr(one_blob_attr("gid", "goals", "id", true, false))
+    db.put_attr(one_blob_attr("gtitle", "goals", "title", false, false))
+    db.put_attr(one_blob_attr("gdone", "goals", "done", false, false))
+    db.put_attr(one_blob_attr("gprio", "goals", "prio", false, false))
+    db.put_attr(many_blob_attr("gtags", "goals", "tags"))
+    db.put_attr(Attr {
+        id: "gowner",
+        value_type: .Ref,
+        cardinality: .One,
+        forward: Ident { id: "i-gowner", etype: "goals", label: "owner" },
+        reverse: .Some(Ident { id: "i-ugoals", etype: "users", label: "goals" }),
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    })
+    db.put_attr(one_blob_attr("uid", "users", "id", true, false))
+    db.put_attr(one_blob_attr("uemail", "users", "email", true, true))
+    db.put_attr(one_blob_attr("uname", "users", "name", false, false))
+
+    db.add_triple("u1", "uid", parse_json("\"u1\""), 60) ?? ()
+    db.add_triple("u1", "uemail", parse_json("\"a@example.com\""), 61) ?? ()
+    db.add_triple("u1", "uname", parse_json("\"Alice\""), 62) ?? ()
+    db.add_triple("u2", "uid", parse_json("\"u2\""), 63) ?? ()
+    db.add_triple("u2", "uemail", parse_json("\"b@example.com\""), 64) ?? ()
+    db.add_triple("u2", "uname", parse_json("\"Bob\""), 65) ?? ()
+
+    db.add_triple("g1", "gid", parse_json("\"g1\""), 30) ?? ()
+    db.add_triple("g1", "gtitle", parse_json("\"delta\""), 101) ?? ()
+    db.add_triple("g1", "gdone", parse_json("false"), 102) ?? ()
+    db.add_triple("g1", "gprio", parse_json("2"), 103) ?? ()
+    db.add_triple("g1", "gtags", parse_json("\"x\""), 104) ?? ()
+    db.add_triple("g1", "gtags", parse_json("\"y\""), 105) ?? ()
+    db.add_triple("g1", "gowner", parse_json("\"u1\""), 106) ?? ()
+
+    db.add_triple("g2", "gid", parse_json("\"g2\""), 10) ?? ()
+    db.add_triple("g2", "gtitle", parse_json("\"alpha\""), 111) ?? ()
+    db.add_triple("g2", "gdone", parse_json("true"), 112) ?? ()
+    db.add_triple("g2", "gprio", parse_json("1"), 113) ?? ()
+    db.add_triple("g2", "gowner", parse_json("\"u2\""), 114) ?? ()
+
+    db.add_triple("g3", "gid", parse_json("\"g3\""), 50) ?? ()
+    db.add_triple("g3", "gtitle", parse_json("\"charlie\""), 121) ?? ()
+    db.add_triple("g3", "gdone", parse_json("false"), 122) ?? ()
+
+    db.add_triple("g4", "gid", parse_json("\"g4\""), 20) ?? ()
+    db.add_triple("g4", "gtitle", parse_json("\"bravo\""), 131) ?? ()
+    db.add_triple("g4", "gdone", parse_json("true"), 132) ?? ()
+    db.add_triple("g4", "gprio", parse_json("2"), 133) ?? ()
+    db.add_triple("g4", "gtags", parse_json("\"z\""), 134) ?? ()
+    db.add_triple("g4", "gowner", parse_json("\"u2\""), 135) ?? ()
+
+    db.add_triple("g5", "gid", parse_json("\"g5\""), 40) ?? ()
+    db.add_triple("g5", "gtitle", parse_json("\"alpha\""), 141) ?? ()
+    db.add_triple("g5", "gdone", parse_json("false"), 142) ?? ()
+    db.add_triple("g5", "gprio", parse_json("1"), 143) ?? ()
+    db.add_triple("g5", "gowner", parse_json("\"u1\""), 144) ?? ()
+    db
+}
+
+fn ids_in_order(triples: Vec<Triple>, id_attr: str) -> str {
+    let seen: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    for t in triples {
+        if t.a == id_attr && !seen.contains(t.e.clone()) {
+            seen.push(t.e.clone())
+            if seen.len() > 1 { out.push_str(",") }
+            out.push_str(t.e)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn count_attr(triples: Vec<Triple>, attr_id: str) -> u64 {
+    let n: u64 = 0
+    for t in triples {
+        if t.a == attr_id { n += 1 }
+    }
+    n
+}
+
+fn query_goal_ids(db: AppDb, query_json: str) -> str fails { QueryError } {
+    let triples = eval_query(db, parse_json(query_json))?
+    ids_in_order(triples, "gid")
+}
+
+fn query_fails_with(db: AppDb, q: std.json.Value, expected: str) -> bool {
+    try {
+        let _ = eval_query(db, q)?
+        false
+    } catch {
+        QueryError.BadQuery { message } => message == expected
+    }
+}
+
+test "order asc desc and entity id tie break" {
+    let db = seed_query_options()
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"}}}}"#)? == "g2,g5,g4,g3,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"desc"}}}}"#)? == "g1,g3,g4,g5,g2"
+}
+
+test "order handles nulls numbers multiple keys and booleans" {
+    let db = seed_query_options()
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"prio":"asc"}}}}"#)? == "g3,g2,g5,g1,g4"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"prio":"desc"}}}}"#)? == "g4,g1,g5,g2,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"done":"asc","title":"desc"}}}}"#)? == "g1,g3,g5,g4,g2"
+}
+
+test "order supports id serverCreatedAt and empty order" {
+    let db = seed_query_options()
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"id":"asc"}}}}"#)? == "g1,g2,g3,g4,g5"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"id":"desc"}}}}"#)? == "g5,g4,g3,g2,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"asc"}}}}"#)? == "g2,g4,g1,g5,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"}}}}"#)? == "g3,g5,g1,g4,g2"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{}}}}"#)? == "g1,g2,g3,g4,g5"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{},"limit":1}}}"#)? == "g2"
+}
+
+test "limit first last and offset paginate default created order" {
+    let db = seed_query_options()
+    assert query_goal_ids(db, r#"{"goals":{"$":{"limit":2}}}"#)? == "g2,g4"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"first":2}}}"#)? == "g2,g4"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"last":2}}}"#)? == "g5,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"offset":2}}}"#)? == "g1,g5,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"limit":2,"offset":1}}}"#)? == "g4,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"first":2,"offset":1}}}"#)? == "g4,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"last":2,"offset":1}}}"#)? == "g1,g5"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"last":1}}}"#)? == "g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"offset":0,"limit":1}}}"#)? == "g2"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"limit":99}}}"#)? == "g2,g4,g1,g5,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"offset":5}}}"#)? == ""
+    assert query_goal_ids(db, r#"{"goals":{"$":{"offset":99}}}"#)? == ""
+}
+
+test "order combines with where limit and offset" {
+    let db = seed_query_options()
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"},"limit":2,"offset":1}}}"#)? == "g5,g4"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"},"last":2}}}"#)? == "g3,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"},"last":2,"offset":1}}}"#)? == "g4,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"where":{"done":true},"order":{"title":"asc"},"limit":1}}}"#)? == "g2"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"where":{"prio":1},"order":{"title":"desc"},"limit":1}}}"#)? == "g5"
+}
+
+test "fields projects id and requested attributes without affecting filters" {
+    let db = seed_query_options()
+    let projected = eval_query(db, parse_json(r#"{"goals":{"$":{"fields":["title"]}}}"#))?
+    assert ids_in_order(projected, "gid") == "g1,g2,g3,g4,g5"
+    assert count_attr(projected, "gid") == 5
+    assert count_attr(projected, "gtitle") == 5
+    assert count_attr(projected, "gdone") == 0
+    assert count_attr(projected, "gprio") == 0
+    assert count_attr(projected, "gtags") == 0
+    assert count_attr(projected, "gowner") == 0
+
+    let no_fields = eval_query(db, parse_json(r#"{"goals":{"$":{"fields":[]}}}"#))?
+    assert ids_in_order(no_fields, "gid") == "g1,g2,g3,g4,g5"
+    assert count_attr(no_fields, "gid") == 5
+    assert count_attr(no_fields, "gtitle") == 0
+
+    let explicit_id = eval_query(db, parse_json(r#"{"goals":{"$":{"fields":["id","title"]}}}"#))?
+    assert count_attr(explicit_id, "gid") == 5
+    assert count_attr(explicit_id, "gtitle") == 5
+
+    let many_field = eval_query(db, parse_json(r#"{"goals":{"$":{"fields":["tags"]}}}"#))?
+    assert ids_in_order(many_field, "gid") == "g1,g2,g3,g4,g5"
+    assert count_attr(many_field, "gid") == 5
+    assert count_attr(many_field, "gtags") == 0
+    assert count_attr(many_field, "gtitle") == 0
+
+    let filtered = eval_query(db, parse_json(r#"{"goals":{"$":{"where":{"done":true},"order":{"prio":"desc"},"fields":["title"]}}}"#))?
+    assert ids_in_order(filtered, "gid") == "g4,g2"
+    assert count_attr(filtered, "gid") == 2
+    assert count_attr(filtered, "gtitle") == 2
+    assert count_attr(filtered, "gdone") == 0
+    assert count_attr(filtered, "gprio") == 0
+}
+
+test "fields keeps link triples and applies to child forms" {
+    let db = seed_query_options()
+    let linked = eval_query(db, parse_json(r#"{"goals":{"$":{"fields":["title"]},"owner":{}}}"#))?
+    assert count_attr(linked, "gid") == 5
+    assert count_attr(linked, "gtitle") == 5
+    assert count_attr(linked, "gdone") == 0
+    assert count_attr(linked, "gowner") == 4
+    assert count_attr(linked, "uid") == 2
+    assert count_attr(linked, "uemail") == 2
+    assert count_attr(linked, "uname") == 2
+
+    let child_projected = eval_query(db, parse_json(r#"{"goals":{"$":{"fields":["title"]},"owner":{"$":{"fields":["name"]}}}}"#))?
+    assert count_attr(child_projected, "gid") == 5
+    assert count_attr(child_projected, "gowner") == 4
+    assert count_attr(child_projected, "uid") == 2
+    assert count_attr(child_projected, "uname") == 2
+    assert count_attr(child_projected, "uemail") == 0
+
+    let reverse_link = eval_query(db, parse_json(r#"{"users":{"$":{"where":{"id":"u1"}},"goals":{"$":{"fields":[]}}}}"#))?
+    assert count_attr(reverse_link, "uid") == 1
+    assert count_attr(reverse_link, "gid") == 2
+    assert count_attr(reverse_link, "gowner") == 0
+}
+
+test "nested limit and order are ignored and nested offset is rejected" {
+    let db = seed_query_options()
+    let nested_limit = eval_query(db, parse_json(r#"{"users":{"$":{"where":{"id":"u1"}},"goals":{"$":{"limit":1}}}}"#))?
+    assert ids_in_order(nested_limit, "gid") == "g1,g5"
+
+    let nested_order = eval_query(db, parse_json(r#"{"users":{"$":{"where":{"id":"u1"}},"goals":{"$":{"order":{"title":"asc"}}}}}"#))?
+    assert ids_in_order(nested_order, "gid") == "g1,g5"
+
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"users":{"goals":{"$":{"offset":1}}}}"#),
+        "We currently only support `offset`, `before`, and `after` clauses on the top-level field. Limit fields will be ignored",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"users":{"goals":{"$":{"limit":0}}}}"#),
+        "The limit field must be a positive integer. Got 0.",
+    )
+}
+
+test "query options validate limits offsets and exclusivity" {
+    let db = seed_query_options()
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"limit":0}}}"#), "The limit field must be a positive integer. Got 0.")
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"limit":1.5}}}"#), "The limit field must be a positive integer. Got 1.5.")
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"first":-1}}}"#), "The first field must be a positive integer. Got -1.")
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"last":"2"}}}"#), r#"The last field must be a positive integer. Got "2"."#)
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"offset":-1}}}"#), "The offset field must be a non-negative integer. Got -1.")
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"offset":1.5}}}"#), "The offset field must be a non-negative integer. Got 1.5.")
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"offset":"0"}}}"#), r#"The offset field must be a non-negative integer. Got "0"."#)
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"limit":1,"first":1}}}"#), "Only provide one of `limit` or `first`.")
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"first":1,"last":1}}}"#), "Only provide one of `first` or `last`.")
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"limit":1,"last":1}}}"#), "Only provide one of `limit` or `last`.")
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"limit":1,"first":1,"last":1}}}"#), "Only provide one of `limit` or `first` or `last`.")
+}
+
+test "query options validate order fields unknown options and nulls" {
+    let db = seed_query_options()
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"foo":1}}}"#),
+        "We only support `where`, `order`, `limit`, `offset`, `before`, and `after` clauses.",
+    )
+    assert query_fails_with(db, parse_json(r#"{"goals":{"$":{"order":[]}}}"#), "The `order` property should be an object.")
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"order":{"title":"DESC"}}}}"#),
+        r#"We only support "asc" or "desc" in the `order` clause. Got "DESC"."#,
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"order":{"nope":"asc"}}}}"#),
+        "There is no `nope` attribute for goals.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"order":{"tags":"asc"}}}}"#),
+        "The `tags` attribute has cardinality `many`. Only attributes with cardinality `one` can be used to order by.",
+    )
+
+    let empty = AppDb.new("app")
+    assert query_fails_with(
+        empty,
+        parse_json(r#"{"ghosts":{"$":{"limit":1}}}"#),
+        "There is no `id` attribute for ghosts.",
+    )
+
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"fields":"title"}}}"#),
+        "The `fields` property should be an array of field names.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"fields":["title",1]}}}"#),
+        "The `fields` property must contain only strings.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"fields":["nope",1]}}}"#),
+        "The `fields` property must contain only strings.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"fields":["nope"]}}}"#),
+        "There is no `nope` attribute for goals.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"users":{"$":{"fields":["goals"]}}}"#),
+        "There is no `goals` attribute for users.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"foo":1,"fields":["nope"]}}}"#),
+        "We only support `where`, `order`, `limit`, `offset`, `before`, and `after` clauses.",
+    )
+
+    let nulls = eval_query(db, parse_json(r#"{"goals":{"$":{"order":null,"limit":null,"first":null,"last":null,"offset":null,"fields":null}}}"#))?
+    assert ids_in_order(nulls, "gid") == "g1,g2,g3,g4,g5"
+    assert count_attr(nulls, "gtitle") == 5
+
+    let non_object = eval_query(db, parse_json(r#"{"goals":{"$":[]}}"#))?
+    assert ids_in_order(non_object, "gid") == "g1,g2,g3,g4,g5"
+}
