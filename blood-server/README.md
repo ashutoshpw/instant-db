@@ -101,7 +101,7 @@ The integration test uses the published `@instantdb/core@1.0.67` package with no
 
 That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update. It also runs `restart.mjs`, which writes through the client, restarts the server against the same Postgres database, and verifies the data persisted.
 
-This worktree's test defaults are isolated from other checkouts: `INSTANT_BLOOD_DB_URL` defaults to `instant_blood_p3_test`, `INSTANT_BLOOD_MIG_DB_URL` defaults to `instant_blood_p3_mig_test`, and the live test server port defaults to `8903`. Override those environment variables to target a different database or port; `scripts/test.sh` drops and recreates the migration database derived from `INSTANT_BLOOD_MIG_DB_URL` and replays all `server/resources/migrations/*.up.sql` files in numeric order.
+The test suite uses `INSTANT_BLOOD_DB_URL` (default `postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable`), `INSTANT_BLOOD_MIG_DB_URL` (default `postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_mig_test?sslmode=disable`), and `INSTANT_BLOOD_PORT` (default `8899`). Override those environment variables to target a different database or port; the Blood test files honor `INSTANT_BLOOD_DB_URL` and `INSTANT_BLOOD_MIG_DB_URL`, the integration scripts honor `INSTANT_BLOOD_DB_URL` and `INSTANT_BLOOD_PORT`, and `scripts/test.sh` drops and recreates the migration database derived from `INSTANT_BLOOD_MIG_DB_URL` and replays all `server/resources/migrations/*.up.sql` files in numeric order.
 
 The sustained-load harness runs against a Postgres-backed server:
 
