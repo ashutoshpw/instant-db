@@ -2,11 +2,12 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 export PATH="$HOME/.blood:$HOME/.blood/bin:$PATH"
-export INSTANT_BLOOD_DB_URL="${INSTANT_BLOOD_DB_URL:-postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable}"
+export INSTANT_BLOOD_DB_URL="${INSTANT_BLOOD_DB_URL:-postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p3_test?sslmode=disable}"
 cd "$root"
-export INSTANT_BLOOD_MIG_DB_URL="${INSTANT_BLOOD_MIG_DB_URL:-postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_mig_test?sslmode=disable}"
-psql "$INSTANT_BLOOD_DB_URL" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE IF EXISTS instant_blood_mig_test WITH (FORCE)"
-psql "$INSTANT_BLOOD_DB_URL" -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE instant_blood_mig_test"
+export INSTANT_BLOOD_MIG_DB_URL="${INSTANT_BLOOD_MIG_DB_URL:-postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p3_mig_test?sslmode=disable}"
+mig_db=$(printf '%s' "$INSTANT_BLOOD_MIG_DB_URL" | sed -E 's#^.*/([^/?]+)(\?.*)?$#\1#')
+psql "$INSTANT_BLOOD_DB_URL" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE IF EXISTS \"$mig_db\" WITH (FORCE)"
+psql "$INSTANT_BLOOD_DB_URL" -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE \"$mig_db\""
 for migration in $(ls "$root/../server/resources/migrations/"*.up.sql | sort -V); do
   psql "$INSTANT_BLOOD_MIG_DB_URL" -v ON_ERROR_STOP=1 -q -f "$migration"
 done
@@ -14,7 +15,7 @@ echo "applied migrations"
 blood test
 blood build --release -o "$root/instant-blood"
 
-port=${INSTANT_BLOOD_PORT:-8899}
+port=${INSTANT_BLOOD_PORT:-8903}
 pids=""
 cleanup() {
   for pid in $pids; do

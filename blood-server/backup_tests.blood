@@ -1,6 +1,6 @@
 namespace instant_blood
 
-const BKP_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+const BKP_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_p3_test?sslmode=disable"
 
 fn bkp_json(s: str) -> std.json.Value {
     std.json.Value.parse(s) ?? std.json.Value.Null
