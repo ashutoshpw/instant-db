@@ -12,7 +12,19 @@ pub struct Conn {
     pub closed: bool,
 }
 
-pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    // Postgres is the default runtime. Tests and deliberate local demos can opt
+    // out explicitly; an accidentally missing URL is a startup error rather
+    // than silently losing data in an in-memory process.
+    let in_memory = match std.sys.Env.var("INSTANT_BLOOD_IN_MEMORY") { .Some(v) => v == "1" || v == "true", .None => false }
+    let db_url: Option<str> = match std.sys.Env.var("INSTANT_BLOOD_DB_URL") { .Some(v) => Option.Some(v), .None => std.sys.Env.var("DATABASE_URL") }
+    let storage: Option<Storage> = if in_memory {
+        Option.None<Storage>
+    } else {
+        let url = match db_url { .Some(v) => v, .None => { std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_DB_URL or DATABASE_URL is required (or set INSTANT_BLOOD_IN_MEMORY=1)\\n")?; return } }
+        try { Option.Some(Storage.open(StorageConfig { url })?) } catch { e => { std.sys.Stdio.write_err_bytes("unable to open Blood Postgres storage: ${std.text.show(e)}\\n")?; return } }
+    }
+    defer close_storage(move storage)
     let listener = http.listen_on(http.ANY_ADDR, port)?
     defer std.os.close_quiet(move listener)
     std.os.set_nonblocking(listener)?
@@ -39,6 +51,13 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc } fails { std.sys.IoEr
             ei += 1
         }
         flush_and_reap(mut poller, mut conns)?
+    }
+}
+
+priv fn close_storage(move storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move storage {
+        .Some(s) => Storage.close(move s),
+        .None => {}
     }
 }
 
