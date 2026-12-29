@@ -371,15 +371,17 @@ limit, and upload staging under `TMPDIR`.
   `server/resources/migrations/*.up.sql` from scratch is blocked on PG12: the
   role lacks `CREATE EXTENSION pgcrypto`, and migration 64 needs PG16
   `pg_input_is_valid`.
-- InstaQL core bugs for M2: `last` returns first N entities (`query.blood:136-148`);
-  create mode overwrites existing entities (`transact.blood:93-96`); deep-merge
-  is shallow (`transact.blood:178-179`).
+- InstaQL core bugs for M2: create mode overwrites existing entities
+  (`transact.blood:93-96`); deep-merge is shallow (`transact.blood:178-179`).
+  (`last` returning first N was fixed with Phase 2A query options.)
 
 ## Phase 2 selected pieces (2026-12-29)
 
-- [ ] **P1 InstaQL query options** — fix `limit`/`offset`/`order`/`fields` and `last` in
-  `blood-server/query.blood` and add coverage in `blood-server/query_tests.blood`;
-  spec `blood-server/specs/phase2-query-options.md`.
+- [x] **P1 InstaQL query options** — fixed `limit`/`offset`/`order`/`fields` and `last` in
+  `blood-server/query.blood` and added coverage in `blood-server/query_tests.blood`;
+  spec `blood-server/specs/phase2-query-options.md`. Cursors (`after`/`before`)
+  and aggregates remain unsupported; unknown-option and nested-offset validation
+  match upstream messages.
 - [ ] **P2 refresh-token auth on init** — add app-scoped hashed refresh-token lookup
   (`blood-server/auth.blood`), auth schema readiness (`storage_schema.blood`), and
   verified `init` auth payloads (`protocol.blood`, `auth_tests.blood`);

@@ -8,7 +8,7 @@ The unmodified `@instantdb/core` client can connect, write, query, and receive l
 
 - `/runtime/session` WebSocket protocol: `init` / `init-ok`, `add-query` / `add-query-ok`, `remove-query`, `transact` / `transact-ok`, `refresh-ok`
 - Instant data model: triples, attributes, cardinality one/many, uniqueness
-- InstaQL: namespace queries, `where` equality, `$in` / `in`, `$not` / `$ne`, `$isNull`, comparisons, `$like` / `$ilike`, `and` / `or`, `limit` / `first` / `last`, nested links
+- InstaQL: namespace queries, `where` equality, `$in` / `in`, `$not` / `$ne`, `$isNull`, comparisons, `$like` / `$ilike`, `and` / `or`, `order` (multi-key, `asc` / `desc`), `limit` / `first` / `last`, `offset`, `fields` projection, nested links
 - Writes: `add-attr`, `add-triple`, `retract-triple`, `delete-entity`, `deep-merge-triple`, lookup refs
 - Live updates pushed to every subscribed session of the same app
 
@@ -115,7 +115,7 @@ The Postgres-backed sustained-load harness (8 warmup + 32 measured rounds, 12 go
 - Dashboard and admin HTTP API
 - Presence, rooms, topics, streams, sync tables
 - Schema migrations and indexing jobs
-- `$fields`, cursors (`after` / `before`), aggregates
+- Cursors (`after` / `before`), aggregates
 - Cascade `on-delete` beyond removing inbound ref triples
 - TLS (plain `ws://` only)
 - Multi-app isolation beyond the `app-id` on `init`
