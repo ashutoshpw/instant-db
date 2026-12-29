@@ -112,6 +112,7 @@ ALTER TABLE triples ADD COLUMN IF NOT EXISTS av boolean NOT NULL DEFAULT false;
 ALTER TABLE triples ADD COLUMN IF NOT EXISTS ave boolean NOT NULL DEFAULT false;
 ALTER TABLE triples ADD COLUMN IF NOT EXISTS vae boolean NOT NULL DEFAULT false;
 ALTER TABLE triples ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE triples ADD COLUMN IF NOT EXISTS t bigint NOT NULL DEFAULT 0;
 ALTER TABLE triples ADD COLUMN IF NOT EXISTS deletion boolean NOT NULL DEFAULT false;
 ALTER TABLE triples ADD COLUMN IF NOT EXISTS size bigint;
 CREATE UNIQUE INDEX IF NOT EXISTS triples_pk_compat ON triples(app_id,entity_id,attr_id,value_md5);

@@ -97,7 +97,7 @@ before other milestones start.
   `app_backups` and `app_backup_jobs` CRUD/claim/progress APIs. Export payload matches
   upstream config + per-etype JSONL shape from `specs/storage.md`.
 - `restore.blood`: validate config/schema/owner, remap/restore attrs & triples,
-  reconstruct flags, reject existing destination, clean partial app on failure.
+  reconstruct flags, reject existing destination, roll back atomically on failure.
 - `clone.blood`: `create_read_clone`, `open_read_pool`, `delete_clone` interface with
   test/local implementation; RDS orchestration explicitly deferred/documented.
 - M5 admin/dashboard routes call these modules; they do not issue backup SQL directly.
@@ -171,7 +171,7 @@ before other milestones start.
   the full upstream migration chain; production-only triggers/WAL/file sweeps are
   deferred and must not be treated as parity.
 - Current verification: `blood check` passes; full `BLOOD_CC=clang-18 blood test`
-  passes 46/46 (including Postgres tests) and `scripts/test.sh` covers unit tests,
+  passes 47/47 (including Postgres tests) and `scripts/test.sh` covers unit tests,
   live WebSocket integration, and Postgres restart persistence. The memory harness
   report is recorded in `README.md` (0.0 KB/round RMS slope, 1 Postgres connection).
 - Differential verification uses the upstream zeneca backup fixture (export/restore
@@ -242,7 +242,7 @@ composite binding.
 - `RestoreRequest { config, config_json, entity_files: Vec<RestoreEntityFile>, file_ids: Vec<str> }`
 - `RestoreTriple { e, a, v: std.json.Value, created_ms: i64 }`
 - `restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary needs { Net, Poll, Random } fails { RestoreError }`
-- Flow: `parse_restore_schema` -> destination exists check (`apps.id`) -> `validate_restore` -> creator exists (`instant_users.id`) -> parse JSONL entity lines (`{"entity":{...},"createdAt":ms}`, attribute arrays expand per value, `id` triple emitted from `entity.id`, unknown attr fails) -> `$files` `location-id` validation against `file_ids` (`MissingFile`) -> one `storage.conn.tx` inserting `apps`, `attrs`, `idents`, batched `triples` (500 rows/statement, `to_timestamp($ms/1000.0)`, `md5(v.encode())`, flags derived from attrs) -> on error best-effort `DELETE FROM apps WHERE id=$1` and map pg error.
+- Flow: `parse_restore_schema` -> destination exists check (`apps.id`) -> `validate_restore` -> creator exists (`instant_users.id`) -> parse JSONL entity lines (`{"entity":{...},"createdAt":ms}`, JSON arrays expand per value only for `many`-cardinality links, `.One` blob arrays stay one triple, `id` triple emitted from `entity.id`, unknown attr fails) -> `$files` `location-id` validation against `file_ids` (`MissingFile`) -> one `storage.conn.tx` inserting `apps`, `attrs`, `idents`, batched `triples` (500 rows/statement, `to_timestamp($ms/1000.0)`, `md5(v.encode())`, flags derived from attrs) -> on error the transaction rolls back and pg error is mapped (no post-tx `DELETE`).
 - Signatures used: `pg.Param.{uuid,text}`, `pg.decode_uuid`, `pg.decode_i64`, `std.fs` not needed in engine (JSONL lines already supplied; zip extraction is caller concern). `Storage.conn` is pub; `pg.Conn.tx(|mut c: pg.Conn| -> RestoreSummary { ... })`.
 
 ### Task 7b — restore engine and `app_restore_jobs` lifecycle (done)
@@ -256,8 +256,8 @@ status defaults/not-null, `app_restore_jobs_app_id_idx`, and the
 Engine behavior (from Task 7a Slice 2) covers typed upstream configs and Blood
 export configs, reminted attr/ident UUIDs, preserved entity UUIDs, synthesized
 and parsed implicit `id` attrs and links, `$files` `location-id` validation
-(`MissingFile`), batched triple inserts, and cleanup by `DELETE FROM apps` on
-transaction failure. Restore-job behavior mirrors upstream
+(`MissingFile`), batched triple inserts, and full rollback on transaction
+failure. Restore-job behavior mirrors upstream
 `instant.db.app-restore-jobs`: staged zips live under
 `<TMPDIR-or-/tmp>/instant-restore-uploads/<job-id>.zip`, recent jobs are
 newest-first limited to 20, transitions are `waiting -> processing ->
@@ -326,5 +326,11 @@ limit, and upload staging under `TMPDIR`.
   database URL to verify persistence across restarts. `integration/memory.mjs`
   is the standalone sustained-load harness documented in `README.md`; its latest
   run passed with flat RSS and 1 Postgres connection.
-- Test totals: `restore_tests.blood` has 8 tests (4 VM + 4 Postgres); full
-  suite is 46 tests passing with `BLOOD_CC=clang-18 blood test`.
+- Test totals: `restore_tests.blood` has 9 tests (4 VM + 5 Postgres, the last
+  covering `.One` blob arrays and `many` link splitting); full suite is 47
+  tests passing with `BLOOD_CC=clang-18 blood test`.
+- Review fixes: restore now splits JSON arrays only for `many` links (a `.One`
+  blob array is stored as one JSONB triple); failed restores rely on
+  transaction rollback instead of deleting `apps` by id (avoiding deletion of a
+  concurrently created app); bootstrap now adds missing `triples.t bigint NOT
+  NULL DEFAULT 0` so upstream-migrated databases become ready and writable.

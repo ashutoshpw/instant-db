@@ -305,6 +305,51 @@ test "postgres restore round-trips zeneca fixture schema and triples" {
     }
 }
 
+const RST_ARRAY_BLOB_CONFIG: str = "{\"title\":\"array-blob\",\"counts\":{},\"tripleCount\":4,\"schema\":{\"entities\":{\"item\":{\"attrs\":{\"meta\":{\"valueType\":\"any\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"tag\":{\"attrs\":{}}},\"links\":{\"itemTags\":{\"forward\":{\"on\":\"item\",\"label\":\"tags\",\"has\":\"many\"},\"reverse\":{\"on\":\"tag\",\"label\":\"items\",\"has\":\"one\"}}}}}"
+
+@tag("postgres")
+test "postgres restore preserves one-blob arrays and splits many links" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let creator_id = rst_new_uuid()?
+        let app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, app_id.clone())
+        defer rst_cleanup_creator(mut storage, creator_id.clone())
+        let cid = pg.decode_uuid(creator_id.clone())?
+        let _ = storage.conn.exec("INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(cid), pg.Param.text("rst-${creator_id}@test.invalid".clone())], 650, .Auto)?
+        let item_id = rst_new_uuid()?
+        let tag1 = rst_new_uuid()?
+        let tag2 = rst_new_uuid()?
+        let line = "{\"entity\":{\"id\":\"${item_id}\",\"meta\":[\"x\",\"y\"],\"tags\":[\"${tag1}\",\"${tag2}\"]},\"createdAt\":1000}"
+        let req = RestoreRequest {
+            config: RestoreConfig { app_id: app_id.clone(), title: "array-blob".clone(), creator_id: creator_id.clone(), org_id: .None },
+            config_json: RST_ARRAY_BLOB_CONFIG.clone(),
+            entity_files: [RestoreEntityFile { etype: "item".clone(), lines: [line] }],
+            file_ids: [],
+        }
+        let summary = restore_app(mut storage, req)?
+        assert summary.entity_count == 1
+        assert summary.triple_count == 4
+        let snapshot = Storage.load_app(mut storage, app_id.clone())? ?? fail RestoreError.Internal { message: "restored app missing" }
+        assert snapshot.triples.len() == 4
+        let found_array = false
+        let found_tag1 = false
+        let found_tag2 = false
+        for tr in snapshot.triples {
+            if tr.v.is_array() {
+                assert tr.v.len() == 2
+                found_array = true
+            }
+            if tr.v.as_str() == .Some(tag1.clone()) { found_tag1 = true }
+            if tr.v.as_str() == .Some(tag2.clone()) { found_tag2 = true }
+        }
+        assert found_array
+        assert found_tag1
+        assert found_tag2
+    }
+}
+
 fn rst_delete_restore_job(mut storage: Storage, job_id: str) -> () needs { std.sys.Net, std.sys.Poll } {
     let jid = pg.decode_uuid(job_id) catch { e => return }
     let _ = try { storage.conn.exec("DELETE FROM app_restore_jobs WHERE id=$1", [pg.Param.uuid(jid)], 663, .Auto)?; true } catch { _ => false }

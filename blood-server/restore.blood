@@ -244,6 +244,7 @@ priv fn rst_parse_entity_line(
     etype: str,
     line: str,
     attr_ids: Map<str, str>,
+    many_attr_keys: Map<str, bool>,
     id_attr_id: str,
     mut out: Vec<RestoreTriple>,
 ) -> str fails { RestoreError } {
@@ -261,12 +262,16 @@ priv fn rst_parse_entity_line(
     for entry in rst_obj_entries(ent_v) {
         let label = entry.0
         let value = entry.1
-        let attr_id = match attr_ids.lookup(rst_attr_key(etype.clone(), label.clone())) {
+        let attr_key = rst_attr_key(etype.clone(), label.clone())
+        let attr_id = match attr_ids.lookup(attr_key.clone()) {
             .Some(id) => id.clone(),
             .None => fail .MissingAttribute { id: "${etype}.${label}" },
         }
         if attr_id == id_attr_id { saw_id = true }
-        if value.is_array() {
+        // Only many-cardinality attributes (links) expand JSON arrays into one
+        // triple per element. A `.One` blob may legitimately hold a JSON array
+        // as its single value and must round-trip unchanged.
+        if value.is_array() && many_attr_keys.lookup(attr_key).is_some() {
             let i: u64 = 0
             while i < value.len() {
                 let item = value.at(i) catch { NotFound {} => std.json.Value.Null }
@@ -353,8 +358,13 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
     if creator_count == "0" { fail .MissingCreator }
 
     let attr_ids: Map<str, str> = Map.new()
+    let many_attr_keys: Map<str, bool> = Map.new()
     for attr in schema.attrs {
-        attr_ids.insert(rst_attr_key(attr.forward.etype.clone(), attr.forward.label.clone()), attr.id.clone())
+        let attr_key = rst_attr_key(attr.forward.etype.clone(), attr.forward.label.clone())
+        attr_ids.insert(attr_key.clone(), attr.id.clone())
+        if attr.cardinality is .Many {
+            many_attr_keys.insert(attr_key, true)
+        }
     }
 
     let triples: Vec<RestoreTriple> = []
@@ -367,7 +377,7 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
         for line in file.lines {
             let trimmed = line.trim()
             if trimmed.len() > 0 {
-                let ent_id = rst_parse_entity_line(file.etype.clone(), trimmed, attr_ids.clone(), id_attr_id.clone(), mut triples)?
+                let ent_id = rst_parse_entity_line(file.etype.clone(), trimmed, attr_ids.clone(), many_attr_keys.clone(), id_attr_id.clone(), mut triples)?
                 entity_ids.insert(ent_id, true)
             }
         }
@@ -432,7 +442,9 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
     match outcome {
         .Ok(summary) => summary,
         .Err(e) => {
-            let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 699, .Auto)?; true } catch { _ => false }
+            // Every insert ran inside one transaction, so a failed restore
+            // rolled back its own rows. Do not delete by app_id here: a
+            // concurrent restore may own that row.
             fail rst_sql_error(e)
         }
     }
