@@ -16,9 +16,9 @@ The unmodified `@instantdb/core` client can connect, write, query, and receive l
 
 The default test/runtime mode remains process-local memory. A durable Blood PostgreSQL adapter is now available in `storage.blood`: it uses the pinned Blood `pg` client, parameterized extended queries, an idempotent compatibility bootstrap, and one SQL transaction for snapshot commits. The bootstrap covers apps, attrs, idents, triples, backups and job tables, including the one-active-backup-job partial uniqueness rule. `storage_schema.blood` documents the reserved system-catalog ID.
 
-`Storage.open(StorageConfig { url })` accepts the same `postgres://` URL described in the milestone spec. `load_app` returns deleted-filtered rows and `commit_snapshot` rolls back all SQL writes on any error. The websocket server still defaults to `Store.new()` until the coordinator wires the runtime selection; this preserves all existing protocol tests.
+`Storage.open(StorageConfig { url })` accepts the same `postgres://` URL described in the milestone spec. `load_app` returns deleted-filtered rows and `commit_snapshot` rolls back all SQL writes on any error. The server uses PostgreSQL by default, reading `INSTANT_BLOOD_DB_URL` or `DATABASE_URL`; set `INSTANT_BLOOD_IN_MEMORY=1` to opt out explicitly for unit tests and local demos.
 
-`backup.blood` exposes a sink-based JSONL export and job/domain types. `restore.blood` validates destination ownership/collision and restores a snapshot. `clone.blood` provides the local read-only interface; RDS orchestration is explicitly deferred.
+`backup.blood` exposes a sink-based JSONL export and `app_backups` / backup-job CRUD. `restore.blood` validates destination ownership/collision and restores a snapshot. `clone.blood` provides the local read-only interface; RDS orchestration is explicitly deferred.
 
 Every session is treated as admin. There is no permission check.
 
@@ -85,13 +85,24 @@ The integration test uses the published `@instantdb/core@1.0.67` package with no
 ./scripts/test.sh
 ```
 
-That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update.
+That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update. It also runs `restart.mjs`, which writes through the client, restarts the server against the same Postgres database, and verifies the data persisted.
+
+The sustained-load harness runs against a Postgres-backed server:
+
+```sh
+cd integration
+node memory.mjs
+```
+
+It writes a bounded working set through many transaction/query/subscription rounds, samples RSS/HWM and Postgres connection counts, writes `memory-report.json`, and fails on linear RSS growth or leaked connections.
 
 ## Memory
 
 On Blood 0.0.26 the default allocator can retain memory freed across threads. This server is single-threaded, which avoids that path.
 
-Measured on this tree with the default allocator: RSS was 2.3 MB at start, 4.0 MB after 400 inserts plus 800 updates of 50 live entities with one subscriber, and stayed flat after the load stopped. `scripts/run.sh` still sets `BLOOD_RT_NOCACHE=1` and preloads mimalloc when the library is present, which is the mitigation that fixed cross-thread retention in earlier Blood testing.
+Measured on this tree with the default in-memory capture: RSS was 2.3 MB at start, 4.0 MB after 400 inserts plus 800 updates of 50 live entities with one subscriber, and stayed flat after the load stopped.
+
+The Postgres-backed sustained-load harness (8 warmup + 32 measured rounds, 12 goals per round, 480 writes; `BLOOD_RT_NOCACHE=1` with mimalloc preload as in `scripts/run.sh`) stayed at 3.4 MB RSS with a 3.4 MB high-water mark, 0.0 KB/round RSS slope, and at most 1 Postgres connection. `scripts/run.sh` sets `BLOOD_RT_NOCACHE=1` and preloads mimalloc when the library is present, which is the mitigation that fixed cross-thread retention in earlier Blood testing.
 
 ## Not yet supported
 
