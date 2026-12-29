@@ -127,9 +127,15 @@ before other milestones start.
   3. load an app's data from Postgres
   4. wire save/load into the server
   5. add restart-persistence test
-  6. backups (export/jobs)
+  6. backups (6a schema bootstrap + bounded streaming export + tests in progress;
+     6b jobs/backup CRUD)
   7. restore
   8. remaining review findings (clone, schema/differential/memory/tests/docs)
+- Done: task 1 `1c5feef6`, task 2 `1c391e77`, task 3 `f325b6ee`, task 4 `da0fe3e7`,
+  task 5 `19f84066`; 6a schema alignment `9b7b01ac` (app_backups/backup_jobs/app_backup_jobs
+  match upstream 118/121/122/123, includes local legacy-column upgrade). 6a export
+  (`backup.blood` streaming consumer callback + config/schema defs + `backup_tests.blood`)
+  is committed separately when verified.
 - Earlier `aistack/codex-mini` and `aistack/coding-pro` M1 subagents were cancelled
   mid-fix. Existing commits `f09c5dbc`, `306f6cf5`, `12cebb64`, plus uncommitted
   `server.blood`/`storage.blood` edits are useful WIP to continue (not complete).
