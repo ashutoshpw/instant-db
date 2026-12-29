@@ -1,0 +1,36 @@
+namespace instant_blood
+
+test "init creates an app and returns attrs" {
+    let store = Store.new()
+    let session = Session.new("sess-1")
+    let result = handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+    assert session.inited
+    assert result.replies.len() == 1
+    assert result.replies[0].contains("init-ok")
+    assert store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+}
+
+test "transact then query returns the written title" {
+    let store = Store.new()
+    let session = Session.new("sess-1")
+    handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+    let tx = r#"{"op":"transact","client-event-id":"e2","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","ship"]]}"#
+    let tx_result = handle_message(mut store, mut session, tx, 2)
+    assert tx_result.replies[0].contains("transact-ok")
+    let q = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e3","q":{"goals":{}}}"#, 3)
+    assert q.replies[0].contains("add-query-ok")
+    assert q.replies[0].contains("ship")
+}
+
+test "refresh-ok includes subscribed query results" {
+    let store = Store.new()
+    let session = Session.new("sess-1")
+    handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+    handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"goals":{}}}"#, 2)
+    let tx = r#"{"op":"transact","client-event-id":"e3","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","live"]]}"#
+    handle_message(mut store, mut session, tx, 3)
+    let refresh = refresh_messages(store, session)
+    assert refresh.len() == 1
+    assert refresh[0].contains("refresh-ok")
+    assert refresh[0].contains("live")
+}

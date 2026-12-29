@@ -1,0 +1,16 @@
+namespace instant_blood
+
+pub fn main() needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
+    let port = parse_port()?
+    serve(port)?
+}
+
+priv fn parse_port() -> u16 needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    match std.sys.Env.var("INSTANT_BLOOD_PORT") {
+        .Some(text) => {
+            let n = std.num.parse_u64(text.trim())?
+            if n > 65535 { 8888 } else { n.to_u16() }
+        }
+        .None => 8888
+    }
+}

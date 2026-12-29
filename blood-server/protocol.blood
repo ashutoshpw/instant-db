@@ -1,0 +1,235 @@
+namespace instant_blood
+
+// /runtime/session message handling for the unmodified Instant client.
+
+pub struct Session {
+    pub id: str,
+    pub app_id: str,
+    pub inited: bool,
+    pub queries: Vec<std.json.Value>,
+}
+
+pub struct HandleResult {
+    pub replies: Vec<str>,
+    pub refresh_app: Option<str>,
+}
+
+pub fn Session.new(id: str) -> Session {
+    Session { id: id.clone(), app_id: "", inited: false, queries: [] }
+}
+
+pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms: i64) -> HandleResult {
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            return HandleResult {
+                replies: [error_json("", "init", "invalid JSON")],
+                refresh_app: Option.None<str>,
+            }
+        }
+    }
+    let op = json_str_field(parsed.clone(), "op") ?? ""
+    let event_id = json_str_field(parsed.clone(), "client-event-id") ?? ""
+    if op == "init" {
+        return handle_init(mut store, mut session, parsed, event_id)
+    }
+    if !session.inited {
+        return HandleResult {
+            replies: [error_json(event_id, op, "`init` has not run for this session.")],
+            refresh_app: Option.None<str>,
+        }
+    }
+    if op == "add-query" {
+        return handle_add_query(store, mut session, parsed, event_id)
+    }
+    if op == "remove-query" {
+        return handle_remove_query(mut session, parsed, event_id)
+    }
+    if op == "transact" {
+        return handle_transact(mut store, session, parsed, event_id, now_ms)
+    }
+    HandleResult {
+        replies: [error_json(event_id, op, "unsupported op")],
+        refresh_app: Option.None<str>,
+    }
+}
+
+priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    if session.inited {
+        return HandleResult {
+            replies: [error_json(event_id, "init", "`init` has already run for this session.")],
+            refresh_app: Option.None<str>,
+        }
+    }
+    let app_id = json_str_field(msg, "app-id") ?? ""
+    if app_id.len() == 0 {
+        return HandleResult {
+            replies: [error_json(event_id, "init", "app-id is required")],
+            refresh_app: Option.None<str>,
+        }
+    }
+    store.ensure_app(app_id.clone())
+    session.app_id = app_id.clone()
+    session.inited = true
+    let attrs = match store.apps.lookup(app_id.clone()) {
+        .Some(db) => attrs_json(db)
+        .None => "[]"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"init-ok\",\"session-id\":")
+    json_escape_into(mut out, session.id.clone())
+    out.push_str(",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_str(",\"auth\":{\"app\":{\"id\":")
+    json_escape_into(mut out, app_id)
+    out.push_str("},\"user\":null,\"admin?\":true},\"attrs\":")
+    out.push_str(attrs)
+    out.push_str(",\"app-status\":{\"status\":\"active\"}}")
+    HandleResult {
+        replies: [out.to_str() ?? "{}"],
+        refresh_app: Option.None<str>,
+    }
+}
+
+priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let q = json_get(msg, "q") ?? std.json.Value.Null
+    if q.is_null() {
+        return HandleResult {
+            replies: [error_json(event_id, "add-query", "Query can not be null.")],
+            refresh_app: Option.None<str>,
+        }
+    }
+    if query_subscribed(session, q.clone()) {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"op\":\"add-query-exists\",\"q\":")
+        out.push_str(q.encode())
+        out.push_str(",\"client-event-id\":")
+        json_escape_into(mut out, event_id)
+        out.push_byte(0x7d)
+        return HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str> }
+    }
+    let db = match store.apps.lookup(session.app_id.clone()) {
+        .Some(app) => app
+        .None => AppDb.new(session.app_id.clone())
+    }
+    let triples = eval_query(db.clone(), q.clone()) catch {
+        QueryError.BadQuery { message } => {
+            return HandleResult {
+                replies: [error_json(event_id, "add-query", message)],
+                refresh_app: Option.None<str>,
+            }
+        }
+    }
+    session.queries.push(q.clone())
+    let result = query_result_json(triples)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"add-query-ok\",\"q\":")
+    out.push_str(q.encode())
+    out.push_str(",\"result\":")
+    out.push_str(result)
+    out.push_str(",\"processed-tx-id\":")
+    out.push_str(i64_text(db.tx_id))
+    out.push_str(",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_byte(0x7d)
+    HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str> }
+}
+
+priv fn handle_remove_query(mut session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let q = json_get(msg, "q") ?? std.json.Value.Null
+    let kept: Vec<std.json.Value> = []
+    for existing in session.queries {
+        if existing.encode() != q.encode() {
+            kept.push(existing.clone())
+        }
+    }
+    session.queries = kept
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"remove-query-ok\",\"q\":")
+    out.push_str(q.encode())
+    out.push_str(",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_byte(0x7d)
+    HandleResult { replies: [out.to_str() ?? "{}"], refresh_app: Option.None<str> }
+}
+
+priv fn handle_transact(mut store: Store, session: Session, msg: std.json.Value, event_id: str, now_ms: i64) -> HandleResult {
+    let steps = json_get(msg, "tx-steps") ?? std.json.Value.Null
+    store.ensure_app(session.app_id.clone())
+    let tx_id = match store.apps.lookup(session.app_id.clone()) {
+        .Some(db) => {
+            let next = db.clone()
+            try {
+                let id = apply_tx_steps(mut next, steps, now_ms)?
+                store.apps.insert(session.app_id.clone(), next)
+                id
+            } catch {
+                e => {
+                    return HandleResult {
+                        replies: [error_json(event_id, "transact", model_error_message(e))],
+                        refresh_app: Option.None<str>,
+                    }
+                }
+            }
+        }
+        .None => 0
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"transact-ok\",\"tx-id\":")
+    out.push_str(i64_text(tx_id))
+    out.push_str(",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_byte(0x7d)
+    HandleResult {
+        replies: [out.to_str() ?? "{}"],
+        refresh_app: .Some(session.app_id.clone()),
+    }
+}
+
+pub fn refresh_messages(store: Store, session: Session) -> Vec<str> {
+    if !session.inited || session.queries.len() == 0 { return [] }
+    let db = match store.apps.lookup(session.app_id.clone()) {
+        .Some(app) => app
+        .None => return []
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"refresh-ok\",\"processed-tx-id\":")
+    out.push_str(i64_text(db.tx_id))
+    out.push_str(",\"attrs\":")
+    out.push_str(attrs_json(db.clone()))
+    out.push_str(",\"computations\":[")
+    let i: u64 = 0
+    while i < session.queries.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        let q = session.queries[i].clone()
+        let triples = eval_query(db, q.clone()) catch {
+            QueryError.BadQuery { .. } => []
+        }
+        out.push_str("{\"instaql-query\":")
+        out.push_str(q.encode())
+        out.push_str(",\"instaql-result\":")
+        out.push_str(query_result_json(triples))
+        out.push_byte(0x7d)
+        i += 1
+    }
+    out.push_str("]}")
+    [out.to_str() ?? "{}"]
+}
+
+priv fn query_subscribed(session: Session, q: std.json.Value) -> bool {
+    for existing in session.queries {
+        if existing.encode() == q.encode() { return true }
+    }
+    false
+}
+
+pub fn error_json(event_id: str, op: str, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"error\",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_str(",\"message\":")
+    json_escape_into(mut out, message)
+    out.push_str(",\"original-event\":{\"op\":")
+    json_escape_into(mut out, op)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}

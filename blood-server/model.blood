@@ -1,0 +1,471 @@
+namespace instant_blood
+
+// Instant data model: attributes, triples, cardinality, and uniqueness.
+
+@derive(Copy, Eq, Show)
+pub enum Cardinality { One, Many }
+
+@derive(Copy, Eq, Show)
+pub enum ValueType { Blob, Ref }
+
+@derive(Eq, Show)
+pub struct Ident {
+    pub id: str,
+    pub etype: str,
+    pub label: str,
+}
+
+@derive(Eq, Show)
+pub struct Attr {
+    pub id: str,
+    pub value_type: ValueType,
+    pub cardinality: Cardinality,
+    pub forward: Ident,
+    pub reverse: Option<Ident>,
+    pub unique: bool,
+    pub index: bool,
+    pub required: bool,
+    pub inferred_types: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct Triple {
+    pub e: str,
+    pub a: str,
+    pub v: std.json.Value,
+    pub t: i64,
+}
+
+pub struct AppDb {
+    pub id: str,
+    pub attrs: Map<str, Attr>,
+    pub triples: Vec<Triple>,
+    pub tx_id: i64,
+}
+
+pub struct Store {
+    pub apps: Map<str, AppDb>,
+}
+
+pub enum ModelError {
+    BadAttr { message: str },
+    UnknownAttr { id: str },
+    UniqueConflict { attr_id: str },
+    Cardinality { attr_id: str },
+    MissingEntity { id: str },
+    BadLookup { message: str },
+    BadStep { message: str },
+}
+
+pub fn Store.new() -> Store {
+    Store { apps: Map.new() }
+}
+
+pub fn AppDb.new(id: str) -> AppDb {
+    AppDb { id: id.clone(), attrs: Map.new(), triples: [], tx_id: 0 }
+}
+
+pub fn Store.ensure_app(mut s: Store, app_id: str) {
+    if !s.apps.contains(app_id) {
+        s.apps.insert(app_id.clone(), AppDb.new(app_id))
+    }
+}
+
+pub fn parse_ident(v: std.json.Value) -> Ident fails { ModelError } {
+    if !v.is_array() || v.len() < 3 {
+        fail .BadAttr { message: "identity must be [id, etype, label]" }
+    }
+    let id = ident_part(v, 0)?
+    let etype = ident_part(v, 1)?
+    let label = ident_part(v, 2)?
+    Ident { id, etype, label }
+}
+
+priv fn ident_part(v: std.json.Value, i: u64) -> str fails { ModelError } {
+    let item = v.at(i) catch {
+        NotFound {} => fail .BadAttr { message: "identity is missing a part" }
+    }
+    match item.as_str() {
+        .Some(s) => s.clone()
+        .None => fail .BadAttr { message: "identity parts must be strings" }
+    }
+}
+
+pub fn parse_attr(v: std.json.Value) -> Attr fails { ModelError } {
+    if !v.is_object() {
+        fail .BadAttr { message: "attr must be an object" }
+    }
+    let id = json_str_field(v.clone(), "id") ?? fail .BadAttr { message: "attr.id is required" }
+    let vt_s = json_str_field(v.clone(), "value-type") ?? "blob"
+    let value_type = if vt_s == "ref" { ValueType.Ref } else { ValueType.Blob }
+    let card_s = json_str_field(v.clone(), "cardinality") ?? "one"
+    let cardinality = if card_s == "many" { Cardinality.Many } else { Cardinality.One }
+    let fwd_v = json_get(v.clone(), "forward-identity") ?? fail .BadAttr { message: "forward-identity is required" }
+    let forward = parse_ident(fwd_v)?
+    let reverse = match json_get(v.clone(), "reverse-identity") {
+        .Some(rv) => if rv.is_null() { Option.None<Ident> } else { Option.Some(parse_ident(rv)?) }
+        .None => Option.None<Ident>
+    }
+    let unique = json_bool_field(v.clone(), "unique?", false)
+    let index = json_bool_field(v.clone(), "index?", false)
+    let required = json_bool_field(v.clone(), "required?", false)
+    let inferred_types = parse_inferred(v)
+    Attr { id, value_type, cardinality, forward, reverse, unique, index, required, inferred_types }
+}
+
+priv fn parse_inferred(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match json_get(v, "inferred-types") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let i: u64 = 0
+                while i < arr.len() {
+                    let item = arr.at(i) catch {
+                        NotFound {} => std.json.Value.Null
+                    }
+                    match item.as_str() {
+                        .Some(s) => out.push(s.clone())
+                        .None => {}
+                    }
+                    i += 1
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn attr_to_json(a: Attr) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, a.id)
+    out.push_str(",\"value-type\":")
+    match a.value_type {
+        .Blob => out.push_str("\"blob\"")
+        .Ref => out.push_str("\"ref\"")
+    }
+    out.push_str(",\"cardinality\":")
+    match a.cardinality {
+        .One => out.push_str("\"one\"")
+        .Many => out.push_str("\"many\"")
+    }
+    out.push_str(",\"forward-identity\":[")
+    json_escape_into(mut out, a.forward.id)
+    out.push_byte(0x2c)
+    json_escape_into(mut out, a.forward.etype)
+    out.push_byte(0x2c)
+    json_escape_into(mut out, a.forward.label)
+    out.push_byte(0x5d)
+    match a.reverse {
+        .Some(r) => {
+            out.push_str(",\"reverse-identity\":[")
+            json_escape_into(mut out, r.id)
+            out.push_byte(0x2c)
+            json_escape_into(mut out, r.etype)
+            out.push_byte(0x2c)
+            json_escape_into(mut out, r.label)
+            out.push_byte(0x5d)
+        }
+        .None => out.push_str(",\"reverse-identity\":null")
+    }
+    out.push_str(",\"unique?\":")
+    out.push_str(if a.unique { "true" } else { "false" })
+    out.push_str(",\"index?\":")
+    out.push_str(if a.index { "true" } else { "false" })
+    out.push_str(",\"required?\":")
+    out.push_str(if a.required { "true" } else { "false" })
+    out.push_str(",\"inferred-types\":[")
+    let i: u64 = 0
+    while i < a.inferred_types.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        json_escape_into(mut out, a.inferred_types[i])
+        i += 1
+    }
+    out.push_str("],\"catalog\":\"user\"}")
+    out.to_str() ?? "{}"
+}
+
+pub fn attrs_json(db: AppDb) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let ids = db.attrs.keys()
+    let i: u64 = 0
+    while i < ids.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        match db.attrs.lookup(ids[i].clone()) {
+            .Some(a) => out.push_str(attr_to_json(a))
+            .None => {}
+        }
+        i += 1
+    }
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+pub fn infer_type(v: std.json.Value) -> str {
+    if v.is_number() { "number" }
+    else if v.is_bool() { "boolean" }
+    else if v.is_str() { "string" }
+    else { "json" }
+}
+
+pub fn AppDb.put_attr(mut db: AppDb, move attr: Attr) {
+    db.attrs.insert(attr.id.clone(), move attr)
+}
+
+pub fn AppDb.attr(db: AppDb, id: str) -> Attr fails { ModelError } {
+    db.attrs.lookup(id.clone()) ?? fail .UnknownAttr { id: id.clone() }
+}
+
+pub fn AppDb.find_fwd(db: AppDb, etype: str, label: str) -> Option<Attr> {
+    let ids = db.attrs.keys()
+    for id in ids {
+        match db.attrs.lookup(id) {
+            .Some(a) => {
+                if a.forward.etype == etype && a.forward.label == label {
+                    return .Some(a)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn AppDb.find_rev(db: AppDb, etype: str, label: str) -> Option<Attr> {
+    let ids = db.attrs.keys()
+    for id in ids {
+        match db.attrs.lookup(id) {
+            .Some(a) => match a.reverse {
+                .Some(r) => {
+                    if r.etype == etype && r.label == label {
+                        return .Some(a)
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn AppDb.id_attr(db: AppDb, etype: str) -> Option<Attr> {
+    db.find_fwd(etype, "id")
+}
+
+pub fn triple_eq(t: Triple, e: str, a: str, v: std.json.Value) -> bool {
+    t.e == e && t.a == a && values_equal(t.v, v)
+}
+
+pub fn AppDb.has_triple(db: AppDb, e: str, a: str, v: std.json.Value) -> bool {
+    for t in db.triples {
+        if triple_eq(t, e, a, v) { return true }
+    }
+    false
+}
+
+pub fn AppDb.entity_exists(db: AppDb, eid: str) -> bool {
+    for t in db.triples {
+        if t.e == eid { return true }
+    }
+    false
+}
+
+pub fn AppDb.values_for(db: AppDb, e: str, a: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for t in db.triples {
+        if t.e == e && t.a == a {
+            out.push(t.v.clone())
+        }
+    }
+    out
+}
+
+pub fn AppDb.entities_with_value(db: AppDb, a: str, v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in db.triples {
+        if t.a == a && values_equal(t.v, v) {
+            if !out.contains(t.e.clone()) {
+                out.push(t.e.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn AppDb.entities_of(db: AppDb, etype: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match db.id_attr(etype) {
+        .Some(id_attr) => {
+            for t in db.triples {
+                if t.a == id_attr.id && !out.contains(t.e.clone()) {
+                    out.push(t.e.clone())
+                }
+            }
+        }
+        .None => {
+            // Fall back to any attr whose forward etype matches.
+            for t in db.triples {
+                match db.attrs.lookup(t.a.clone()) {
+                    .Some(a) => {
+                        if a.forward.etype == etype && !out.contains(t.e.clone()) {
+                            out.push(t.e.clone())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn AppDb.triples_for_entity(db: AppDb, eid: str) -> Vec<Triple> {
+    let out: Vec<Triple> = []
+    for t in db.triples {
+        if t.e == eid {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn AppDb.retract_ea(mut db: AppDb, e: str, a: str) {
+    let kept: Vec<Triple> = []
+    for t in db.triples {
+        if !(t.e == e && t.a == a) {
+            kept.push(t.clone())
+        }
+    }
+    db.triples = kept
+}
+
+pub fn AppDb.retract_eav(mut db: AppDb, e: str, a: str, v: std.json.Value) {
+    let kept: Vec<Triple> = []
+    for t in db.triples {
+        if !triple_eq(t, e, a, v) {
+            kept.push(t.clone())
+        }
+    }
+    db.triples = kept
+}
+
+pub fn AppDb.add_triple(mut db: AppDb, e: str, a: str, v: std.json.Value, now_ms: i64) fails { ModelError } {
+    let attr = db.attr(a.clone())?
+    if attr.unique {
+        let owners = db.entities_with_value(a.clone(), v.clone())
+        for owner in owners {
+            if owner != e {
+                fail .UniqueConflict { attr_id: a.clone() }
+            }
+        }
+    }
+    match attr.cardinality {
+        .One => db.retract_ea(e.clone(), a.clone())
+        .Many => {}
+    }
+    if db.has_triple(e.clone(), a.clone(), v.clone()) {
+        return
+    }
+    let inferred = infer_type(v.clone())
+    match db.attrs.lookup(a.clone()) {
+        .Some(existing) => {
+            let next = existing.clone()
+            if !next.inferred_types.contains(inferred.clone()) {
+                next.inferred_types.push(inferred)
+                db.attrs.insert(a.clone(), next)
+            }
+        }
+        .None => {}
+    }
+    db.triples.push(Triple { e: e.clone(), a: a.clone(), v: v.clone(), t: now_ms })
+}
+
+pub fn AppDb.delete_entity(mut db: AppDb, eid: str) {
+    let kept: Vec<Triple> = []
+    for t in db.triples {
+        let drop_out = t.e == eid
+        let drop_in = t.v.is_str() && (t.v.as_str() ?? "") == eid
+        if !drop_out && !drop_in {
+            kept.push(t.clone())
+        }
+    }
+    db.triples = kept
+}
+
+pub fn resolve_lookup(db: AppDb, lookup: std.json.Value) -> str fails { ModelError } {
+    if lookup.is_str() {
+        return lookup.as_str() ?? fail .BadLookup { message: "lookup string is empty" }
+    }
+    if lookup.is_array() && lookup.len() == 2 {
+        let aid_v = lookup.at(0) catch {
+            NotFound {} => fail .BadLookup { message: "lookup attr id missing" }
+        }
+        let aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
+        let val = lookup.at(1) catch {
+            NotFound {} => fail .BadLookup { message: "lookup value missing" }
+        }
+        let owners = db.entities_with_value(aid.clone(), val)
+        if owners.len() == 0 {
+            fail .BadLookup { message: "lookup did not match an entity" }
+        }
+        return owners[0].clone()
+    }
+    fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
+}
+
+pub fn triple_json(t: Triple) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    json_escape_into(mut out, t.e)
+    out.push_byte(0x2c)
+    json_escape_into(mut out, t.a)
+    out.push_byte(0x2c)
+    out.push_str(t.v.encode())
+    out.push_byte(0x2c)
+    out.push_str(i64_text(t.t))
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+pub fn i64_text(n: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+pub fn triples_json(triples: Vec<Triple>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let i: u64 = 0
+    while i < triples.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        out.push_str(triple_json(triples[i].clone()))
+        i += 1
+    }
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+pub fn query_result_json(triples: Vec<Triple>) -> str {
+    let inner = triples_json(triples)
+    let out = std.bytes.Bytes.new()
+    out.push_str("[{\"data\":{\"datalog-result\":{\"join-rows\":[")
+    out.push_str(inner)
+    out.push_str("]}},\"child-nodes\":[]}]")
+    out.to_str() ?? "[]"
+}
+
+pub fn model_error_message(e: ModelError) -> str {
+    match e {
+        .BadAttr { message } => message.clone()
+        .UnknownAttr { id } => "unknown attr $id"
+        .UniqueConflict { attr_id } => "unique constraint violated for $attr_id"
+        .Cardinality { attr_id } => "cardinality constraint violated for $attr_id"
+        .MissingEntity { id } => "missing entity $id"
+        .BadLookup { message } => message.clone()
+        .BadStep { message } => message.clone()
+    }
+}

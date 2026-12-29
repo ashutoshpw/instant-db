@@ -1,0 +1,114 @@
+# InstantDB core server in Blood
+
+This directory is a first-milestone rewrite of the InstantDB sync server in [Blood](https://github.com/anomalyco/blood). Behavior follows current upstream [instantdb/instant](https://github.com/instantdb/instant). The surrounding InstantDB tree in this fork is older than that upstream.
+
+The unmodified `@instantdb/core` client can connect, write, query, and receive live updates.
+
+## What works
+
+- `/runtime/session` WebSocket protocol: `init` / `init-ok`, `add-query` / `add-query-ok`, `remove-query`, `transact` / `transact-ok`, `refresh-ok`
+- Instant data model: triples, attributes, cardinality one/many, uniqueness
+- InstaQL: namespace queries, `where` equality, `$in` / `in`, `$not` / `$ne`, `$isNull`, comparisons, `$like` / `$ilike`, `and` / `or`, `limit` / `first` / `last`, nested links
+- Writes: `add-attr`, `add-triple`, `retract-triple`, `delete-entity`, `deep-merge-triple`, lookup refs
+- Live updates pushed to every subscribed session of the same app
+
+## Storage
+
+This milestone keeps each app in process memory:
+
+- Apps are created on first `init` for a UUID `app-id`
+- Attributes and triples live in maps/vectors inside that process
+- Restarting the server clears all data
+
+In-memory storage is the right fit for this milestone. Permissions, auth, durable storage, and the dashboard are out of scope, and Blood has no ready-made Postgres logical replication library. A later milestone can persist the same triple/attr model to Postgres or a local snapshot without changing the client protocol.
+
+Every session is treated as admin. There is no permission check.
+
+## Blood toolchain
+
+Pin: **Blood 0.0.26** (`BLOOD_VERSION`, `package.blood` `toolchain: "0.0.26"`). Blood releases change frequently and are not backward compatible before 1.0.
+
+Install the pinned compiler:
+
+```sh
+./scripts/install-blood.sh
+export PATH="$HOME/.blood:$HOME/.blood/bin:$PATH"
+blood --version   # blood 0.0.26
+```
+
+Linux needs Clang 16+ and glibc 2.27+. The install script downloads the official `v0.0.26` archive and checks SHA-256.
+
+## Build and run
+
+```sh
+cd blood-server
+export PATH="$HOME/.blood:$HOME/.blood/bin:$PATH"
+blood test
+blood build --release -o ./instant-blood
+INSTANT_BLOOD_PORT=8888 ./instant-blood
+```
+
+Or:
+
+```sh
+./scripts/run.sh
+```
+
+The server listens on `0.0.0.0` (override the port with `INSTANT_BLOOD_PORT`, default `8888`).
+
+- `GET /health` → `ok`
+- `GET /runtime/session` → Instant WebSocket
+
+Point the client at it:
+
+```js
+import { init, id } from '@instantdb/core';
+
+const db = init({
+  appId: '11111111-1111-4111-8111-111111111111',
+  apiURI: 'http://127.0.0.1:8888',
+  websocketURI: 'ws://127.0.0.1:8888/runtime/session',
+});
+
+await db.transact(db.tx.goals[id()].update({ title: 'hello' }));
+```
+
+## Tests
+
+Unit tests cover the data model, InstaQL, transactions, and session messages:
+
+```sh
+blood test
+```
+
+The integration test uses the published `@instantdb/core@1.0.67` package with no source changes. Instant core only finishes booting when `window` exists, so the Node runner sets browser globals and `fake-indexeddb`. The client package itself is unmodified.
+
+```sh
+./scripts/test.sh
+```
+
+That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update.
+
+## Memory
+
+On Blood 0.0.26 the default allocator can retain memory freed across threads. This server is single-threaded, which avoids that path.
+
+Measured on this tree with the default allocator: RSS was 2.3 MB at start, 4.0 MB after 400 inserts plus 800 updates of 50 live entities with one subscriber, and stayed flat after the load stopped. `scripts/run.sh` still sets `BLOOD_RT_NOCACHE=1` and preloads mimalloc when the library is present, which is the mitigation that fixed cross-thread retention in earlier Blood testing.
+
+## Not yet supported
+
+- Permissions / CEL rules
+- Auth (users, magic codes, guests, OAuth, refresh tokens)
+- Durable storage, WAL, logical replication, backups
+- Dashboard and admin HTTP API
+- Presence, rooms, topics, streams, sync tables
+- Schema migrations and indexing jobs
+- `$fields`, cursors (`after` / `before`), aggregates
+- Cascade `on-delete` beyond removing inbound ref triples
+- TLS (plain `ws://` only)
+- Multi-app isolation beyond the `app-id` on `init`
+- Clustering
+
+## Attribution
+
+InstantDB is Apache-2.0. This rewrite implements the public Instant protocol and data model. Other rewrites such as [orenaksakal/instantdb-blood](https://github.com/orenaksakal/instantdb-blood) (Apache-2.0) and [tsconfigdotjson/instantdb-rust](https://github.com/tsconfigdotjson/instantdb-rust) (MIT) were consulted as behavioral references. No source from those projects is included here.

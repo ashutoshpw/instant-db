@@ -1,0 +1,84 @@
+namespace instant_blood
+
+// JSON encoding helpers for Instant wire messages.
+
+pub fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0x22)
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        if b == 0x22 {
+            out.push_str("\\\"")
+        } else if b == 0x5c {
+            out.push_str("\\\\")
+        } else if b == 0x08 {
+            out.push_str("\\b")
+        } else if b == 0x0c {
+            out.push_str("\\f")
+        } else if b == 0x0a {
+            out.push_str("\\n")
+        } else if b == 0x0d {
+            out.push_str("\\r")
+        } else if b == 0x09 {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            let hi = b >> 4
+            let lo = b & 0x0f
+            out.push_byte(hex_digit(hi))
+            out.push_byte(hex_digit(lo))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x22)
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { 0x30 + n } else { 0x57 + n }
+}
+
+pub fn json_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    json_escape_into(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+pub fn value_to_json(v: std.json.Value) -> str {
+    v.encode()
+}
+
+pub fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(found) => .Some(found.to_owned())
+        .None => .None
+    }
+}
+
+pub fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match json_get(v, key) {
+        .Some(found) => match found.as_str() {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn json_bool_field(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match json_get(v, key) {
+        .Some(found) => found.as_bool() ?? fallback
+        .None => fallback
+    }
+}
+
+pub fn clone_json(v: std.json.Value) -> std.json.Value {
+    std.json.Value.parse(v.encode()) ?? std.json.Value.Null
+}
+
+pub fn values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    a.encode() == b.encode()
+}
+
+pub fn value_as_key(v: std.json.Value) -> str {
+    v.encode()
+}

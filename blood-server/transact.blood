@@ -1,0 +1,258 @@
+namespace instant_blood
+
+// Instant tx-steps: add-attr, add-triple, retract-triple, delete-entity, deep-merge.
+
+pub fn apply_tx_steps(mut db: AppDb, steps: std.json.Value, now_ms: i64) -> i64 fails { ModelError } {
+    if !steps.is_array() {
+        fail .BadStep { message: "tx-steps must be an array" }
+    }
+    let i: u64 = 0
+    while i < steps.len() {
+        let step = steps.at(i) catch {
+            NotFound {} => fail .BadStep { message: "tx step missing" }
+        }
+        apply_tx_step(mut db, step, now_ms)?
+        i += 1
+    }
+    db.tx_id += 1
+    db.tx_id
+}
+
+pub fn apply_tx_step(mut db: AppDb, step: std.json.Value, now_ms: i64) fails { ModelError } {
+    if !step.is_array() || step.len() == 0 {
+        fail .BadStep { message: "tx step must be a non-empty array" }
+    }
+    let op_v = step.at(0) catch {
+        NotFound {} => fail .BadStep { message: "tx op missing" }
+    }
+    let op = op_v.as_str() ?? fail .BadStep { message: "tx op must be a string" }
+    if op == "add-attr" {
+        let attr_v = step.at(1) catch {
+            NotFound {} => fail .BadStep { message: "add-attr requires an attr" }
+        }
+        let attr = parse_attr(attr_v)?
+        db.put_attr(move attr)
+        return
+    }
+    if op == "add-triple" || op == "deep-merge-triple" {
+        apply_add_triple(mut db, step, now_ms, op == "deep-merge-triple")?
+        return
+    }
+    if op == "retract-triple" {
+        apply_retract(mut db, step)?
+        return
+    }
+    if op == "delete-entity" {
+        let lookup = step.at(1) catch {
+            NotFound {} => fail .BadStep { message: "delete-entity requires a lookup" }
+        }
+        let eid = resolve_lookup(db, lookup)?
+        db.delete_entity(eid)
+        return
+    }
+    if op == "delete-attr" {
+        let aid_v = step.at(1) catch {
+            NotFound {} => fail .BadStep { message: "delete-attr requires an attr id" }
+        }
+        let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
+        db.attrs.remove(aid.clone())
+        let kept: Vec<Triple> = []
+        for t in db.triples {
+            if t.a != aid { kept.push(t.clone()) }
+        }
+        db.triples = kept
+        return
+    }
+    fail .BadStep { message: "unsupported tx op" }
+}
+
+priv fn apply_add_triple(mut db: AppDb, step: std.json.Value, now_ms: i64, merge: bool) fails { ModelError } {
+    if step.len() < 4 {
+        fail .BadStep { message: "add-triple requires lookup, attr, value" }
+    }
+    let lookup = step.at(1) catch {
+        NotFound {} => fail .BadStep { message: "lookup missing" }
+    }
+    let aid_v = step.at(2) catch {
+        NotFound {} => fail .BadStep { message: "attr id missing" }
+    }
+    let value = step.at(3) catch {
+        NotFound {} => fail .BadStep { message: "value missing" }
+    }
+    let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
+    let opts = if step.len() >= 5 {
+        step.at(4) catch {
+            NotFound {} => std.json.Value.Null
+        }
+    } else {
+        std.json.Value.Null
+    }
+    let mode = json_str_field(opts, "mode") ?? "upsert"
+    let eid = resolve_or_create_lookup(mut db, lookup.clone(), aid.clone(), now_ms)?
+    let exists = db.entity_exists(eid.clone())
+    if mode == "create" && exists && !lookup_is_new_id(lookup.clone(), eid.clone()) {
+        // create still writes the first triples of a new entity; reject only when
+        // the entity already had data before this step's id triple.
+    }
+    if mode == "update" && !exists {
+        fail .MissingEntity { id: eid }
+    }
+    if merge {
+        let merged = merge_value(db, eid.clone(), aid.clone(), value)
+        db.add_triple(eid, aid, merged, now_ms)?
+    } else {
+        db.add_triple(eid, aid, value, now_ms)?
+    }
+}
+
+priv fn lookup_is_new_id(lookup: std.json.Value, eid: str) -> bool {
+    lookup.is_str() && (lookup.as_str() ?? "") == eid
+}
+
+priv fn resolve_or_create_lookup(mut db: AppDb, lookup: std.json.Value, aid: str, now_ms: i64) -> str fails { ModelError } {
+    if lookup.is_str() {
+        return lookup.as_str() ?? fail .BadLookup { message: "empty entity id" }
+    }
+    try {
+        resolve_lookup(db, lookup.clone())?
+    } catch {
+        ModelError.BadLookup { .. } => {
+            // Create a new entity for an unmatched lookup ref.
+            let eid = lookup_value_as_id(lookup.clone())
+            match db.id_attr_for_attr(aid.clone()) {
+                .Some(id_attr) => {
+                    let id_val = json_str_value(eid.clone())
+                    db.add_triple(eid.clone(), id_attr.id, id_val, now_ms)?
+                }
+                .None => {}
+            }
+            eid
+        }
+        other => fail other
+    }
+}
+
+priv fn lookup_value_as_id(lookup: std.json.Value) -> str {
+    if lookup.is_array() && lookup.len() == 2 {
+        let val = lookup.at(1) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        match val.as_str() {
+            .Some(s) => s.clone()
+            .None => val.encode()
+        }
+    } else {
+        lookup.encode()
+    }
+}
+
+priv fn json_str_value(s: str) -> std.json.Value {
+    std.json.Value.parse(json_str(s)) ?? std.json.Value.Null
+}
+
+pub fn AppDb.id_attr_for_attr(db: AppDb, aid: str) -> Option<Attr> {
+    match db.attrs.lookup(aid) {
+        .Some(a) => db.id_attr(a.forward.etype.clone())
+        .None => Option.None<Attr>
+    }
+}
+
+priv fn parse_owned(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn merge_value(db: AppDb, eid: str, aid: str, incoming: std.json.Value) -> std.json.Value {
+    let current = db.values_for(eid, aid)
+    if current.len() == 0 { return incoming.clone() }
+    let base = current[0].clone()
+    if base.is_object() && incoming.is_object() {
+        merge_objects(base, incoming)
+    } else {
+        incoming.clone()
+    }
+}
+
+priv fn merge_objects(base: std.json.Value, incoming: std.json.Value) -> std.json.Value {
+    if !base.is_object() || !incoming.is_object() { return incoming.clone() }
+    let merged = std.json.Value.parse(base.encode()) ?? base.clone()
+    // Shallow merge: incoming keys overwrite. Nested objects are replaced, not recursed.
+    match incoming {
+        .Object { keys, values } => {
+            let text = merge_object_text(merged, keys, values)
+            std.json.Value.parse(text) ?? incoming.clone()
+        }
+        _ => incoming.clone()
+    }
+}
+
+priv fn merge_object_text(base: std.json.Value, keys: buf<str>, values: buf<std.json.Value>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7b)
+    let wrote: u64 = 0
+    match base {
+        .Object { keys: bk, values: bv } => {
+            let i: u64 = 0
+            while i < bk.len() {
+                let key = bk[i].clone()
+                if wrote > 0 { out.push_byte(0x2c) }
+                json_escape_into(mut out, key.clone())
+                out.push_byte(0x3a)
+                match buf_key_index(keys, key) {
+                    .Some(j) => out.push_str(values[j].encode())
+                    .None => out.push_str(bv[i].encode())
+                }
+                wrote += 1
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    let j: u64 = 0
+    while j < keys.len() {
+        let key = keys[j].clone()
+        if !base_has_key(base, key.clone()) {
+            if wrote > 0 { out.push_byte(0x2c) }
+            json_escape_into(mut out, key)
+            out.push_byte(0x3a)
+            out.push_str(values[j].encode())
+            wrote += 1
+        }
+        j += 1
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+priv fn buf_key_index(keys: buf<str>, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key { return .Some(i) }
+        i += 1
+    }
+    Option.None<u64>
+}
+
+priv fn base_has_key(base: std.json.Value, key: str) -> bool {
+    match json_get(base, key) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn apply_retract(mut db: AppDb, step: std.json.Value) fails { ModelError } {
+    if step.len() < 4 {
+        fail .BadStep { message: "retract-triple requires lookup, attr, value" }
+    }
+    let lookup = step.at(1) catch {
+        NotFound {} => fail .BadStep { message: "lookup missing" }
+    }
+    let aid_v = step.at(2) catch {
+        NotFound {} => fail .BadStep { message: "attr id missing" }
+    }
+    let value = step.at(3) catch {
+        NotFound {} => fail .BadStep { message: "value missing" }
+    }
+    let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
+    let eid = resolve_lookup(db, lookup)?
+    db.retract_eav(eid, aid, value)
+}

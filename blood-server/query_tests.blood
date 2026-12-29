@@ -1,0 +1,140 @@
+namespace instant_blood
+
+fn seed_goals() -> AppDb {
+    let db = AppDb.new("app")
+    db.put_attr(Attr {
+        id: "gid",
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "i-gid", etype: "goals", label: "id" },
+        reverse: Option.None<Ident>,
+        unique: true,
+        index: false,
+        required: false,
+        inferred_types: [],
+    })
+    db.put_attr(Attr {
+        id: "gtitle",
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "i-gtitle", etype: "goals", label: "title" },
+        reverse: Option.None<Ident>,
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    })
+    db.put_attr(Attr {
+        id: "gdone",
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "i-gdone", etype: "goals", label: "done" },
+        reverse: Option.None<Ident>,
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    })
+    db.add_triple("g1", "gid", parse_json("\"g1\""), 1) ?? ()
+    db.add_triple("g1", "gtitle", parse_json("\"ship\""), 2) ?? ()
+    db.add_triple("g1", "gdone", parse_json("false"), 3) ?? ()
+    db.add_triple("g2", "gid", parse_json("\"g2\""), 4) ?? ()
+    db.add_triple("g2", "gtitle", parse_json("\"rest\""), 5) ?? ()
+    db.add_triple("g2", "gdone", parse_json("true"), 6) ?? ()
+    db
+}
+
+fn parse_json(s: str) -> std.json.Value {
+    std.json.Value.parse(s) ?? std.json.Value.Null
+}
+
+fn has_title(triples: Vec<Triple>, title: str) -> bool {
+    for t in triples {
+        if t.a == "gtitle" && (t.v.as_str() ?? "") == title { return true }
+    }
+    false
+}
+
+test "empty namespace query returns every entity triple" {
+    let db = seed_goals()
+    let q = parse_json(r#"{"goals":{}}"#)
+    let triples = eval_query(db, q)?
+    assert has_title(triples, "ship")
+    assert has_title(triples, "rest")
+}
+
+test "where equality filters entities" {
+    let db = seed_goals()
+    let q = parse_json("{\"goals\":{\"$$\":{\"where\":{\"title\":\"ship\"}}}}")
+    let triples = eval_query(db, q)?
+    assert has_title(triples, "ship")
+    assert !has_title(triples, "rest")
+}
+
+test "where $$in matches any listed value" {
+    let db = seed_goals()
+    let q = parse_json("{\"goals\":{\"$$\":{\"where\":{\"title\":{\"$$in\":[\"rest\"]}}}}}")
+    let triples = eval_query(db, q)?
+    assert has_title(triples, "rest")
+    assert !has_title(triples, "ship")
+}
+
+test "limit keeps a prefix of matching entities" {
+    let db = seed_goals()
+    let q = parse_json("{\"goals\":{\"$$\":{\"limit\":1}}}")
+    let triples = eval_query(db, q)?
+    let ids: Vec<str> = []
+    for t in triples {
+        if t.a == "gid" && !ids.contains(t.e.clone()) {
+            ids.push(t.e.clone())
+        }
+    }
+    assert ids.len() == 1
+}
+
+test "nested link query includes related triples" {
+    let db = seed_goals()
+    db.put_attr(Attr {
+        id: "uid",
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "i-uid", etype: "users", label: "id" },
+        reverse: Option.None<Ident>,
+        unique: true,
+        index: false,
+        required: false,
+        inferred_types: [],
+    })
+    db.put_attr(Attr {
+        id: "uemail",
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "i-uemail", etype: "users", label: "email" },
+        reverse: Option.None<Ident>,
+        unique: true,
+        index: true,
+        required: false,
+        inferred_types: [],
+    })
+    db.put_attr(Attr {
+        id: "gowner",
+        value_type: .Ref,
+        cardinality: .One,
+        forward: Ident { id: "i-gowner", etype: "goals", label: "owner" },
+        reverse: .Some(Ident { id: "i-ugoals", etype: "users", label: "goals" }),
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    })
+    db.add_triple("u1", "uid", parse_json("\"u1\""), 7) ?? ()
+    db.add_triple("u1", "uemail", parse_json("\"a@example.com\""), 8) ?? ()
+    db.add_triple("g1", "gowner", parse_json("\"u1\""), 9) ?? ()
+    let q = parse_json(r#"{"goals":{"owner":{}}}"#)
+    let triples = eval_query(db, q)?
+    let saw_email = false
+    for t in triples {
+        if t.a == "uemail" { saw_email = true }
+    }
+    assert saw_email
+}
