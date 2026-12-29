@@ -1,0 +1,146 @@
+namespace instant_blood
+
+fn sample_id_attr() -> Attr {
+    Attr {
+        id: "attr-id",
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "ident-id", etype: "goals", label: "id" },
+        reverse: Option.None<Ident>,
+        unique: true,
+        index: false,
+        required: false,
+        inferred_types: [],
+    }
+}
+
+fn sample_title_attr() -> Attr {
+    Attr {
+        id: "attr-title",
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "ident-title", etype: "goals", label: "title" },
+        reverse: Option.None<Ident>,
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    }
+}
+
+fn sample_email_attr() -> Attr {
+    Attr {
+        id: "attr-email",
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: "ident-email", etype: "users", label: "email" },
+        reverse: Option.None<Ident>,
+        unique: true,
+        index: true,
+        required: false,
+        inferred_types: [],
+    }
+}
+
+fn sample_tags_attr() -> Attr {
+    Attr {
+        id: "attr-tags",
+        value_type: .Blob,
+        cardinality: .Many,
+        forward: Ident { id: "ident-tags", etype: "goals", label: "tags" },
+        reverse: Option.None<Ident>,
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    }
+}
+
+fn json_str_val(s: str) -> std.json.Value {
+    std.json.Value.parse(json_str(s)) ?? std.json.Value.Null
+}
+
+test "cardinality one replaces the previous value" {
+    let db = AppDb.new("app")
+    db.put_attr(move sample_id_attr())
+    db.put_attr(move sample_title_attr())
+    db.add_triple("e1", "attr-id", json_str_val("e1"), 1)?
+    db.add_triple("e1", "attr-title", json_str_val("one"), 2)?
+    db.add_triple("e1", "attr-title", json_str_val("two"), 3)?
+    let vals = db.values_for("e1", "attr-title")
+    assert vals.len() == 1
+    assert (vals[0].as_str() ?? "") == "two"
+}
+
+test "cardinality many keeps multiple values" {
+    let db = AppDb.new("app")
+    db.put_attr(move sample_tags_attr())
+    db.add_triple("e1", "attr-tags", json_str_val("a"), 1)?
+    db.add_triple("e1", "attr-tags", json_str_val("b"), 2)?
+    let vals = db.values_for("e1", "attr-tags")
+    assert vals.len() == 2
+}
+
+test "unique attrs reject a second owner" {
+    let db = AppDb.new("app")
+    db.put_attr(move sample_email_attr())
+    db.add_triple("u1", "attr-email", json_str_val("a@example.com"), 1)?
+    let failed = try {
+        db.add_triple("u2", "attr-email", json_str_val("a@example.com"), 2)?
+        false
+    } catch {
+        ModelError.UniqueConflict { .. } => true
+        _ => ?
+    }
+    assert failed
+}
+
+test "lookup refs resolve through unique attributes" {
+    let db = AppDb.new("app")
+    db.put_attr(move sample_email_attr())
+    db.add_triple("u1", "attr-email", json_str_val("a@example.com"), 1)?
+    let lookup = std.json.Value.parse(r#"["attr-email","a@example.com"]"#)?
+    let eid = resolve_lookup(db, lookup)?
+    assert eid == "u1"
+}
+
+test "delete entity removes outbound triples and inbound refs" {
+    let db = AppDb.new("app")
+    db.put_attr(move sample_id_attr())
+    db.put_attr(Attr {
+        id: "attr-owner",
+        value_type: .Ref,
+        cardinality: .One,
+        forward: Ident { id: "ident-owner", etype: "goals", label: "owner" },
+        reverse: .Some(Ident { id: "ident-goals", etype: "users", label: "goals" }),
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    })
+    db.add_triple("g1", "attr-id", json_str_val("g1"), 1)?
+    db.add_triple("g1", "attr-owner", json_str_val("u1"), 2)?
+    db.delete_entity("u1")
+    assert !db.entity_exists("g1") || db.values_for("g1", "attr-owner").len() == 0
+    db.delete_entity("g1")
+    assert !db.entity_exists("g1")
+}
+
+test "parse_attr reads Instant attr JSON" {
+    let raw = r#"{
+        "id": "a1",
+        "value-type": "blob",
+        "cardinality": "one",
+        "forward-identity": ["i1", "todos", "title"],
+        "unique?": false,
+        "index?": false
+    }"#
+    let attr = parse_attr(std.json.Value.parse(raw)?)?
+    assert attr.id == "a1"
+    assert attr.forward.etype == "todos"
+    assert attr.forward.label == "title"
+    match attr.cardinality {
+        .One => assert true
+        .Many => assert false
+    }
+}
