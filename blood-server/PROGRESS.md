@@ -378,10 +378,12 @@ limit, and upload staging under `TMPDIR`.
 ## Phase 2 selected pieces (2026-12-29)
 
 - [x] **P1 InstaQL query options** — fixed `limit`/`offset`/`order`/`fields` and `last` in
-  `blood-server/query.blood` and added coverage in `blood-server/query_tests.blood`;
-  spec `blood-server/specs/phase2-query-options.md`. Cursors (`after`/`before`)
-  and aggregates remain unsupported; unknown-option and nested-offset validation
-  match upstream messages.
+  `blood-server/query.blood`, emitted upstream-compatible `page-info`, and added
+  coverage in `blood-server/query_tests.blood` and `blood-server/protocol_tests.blood`
+  plus unmodified `@instantdb/core` offset/pagination coverage in
+  `blood-server/integration/live.mjs`; spec `blood-server/specs/phase2-query-options.md`.
+  Cursors (`after`/`before`) and aggregates remain unsupported; unknown-option and
+  nested-offset validation match upstream messages.
 - [ ] **P2 refresh-token auth on init** — add app-scoped hashed refresh-token lookup
   (`blood-server/auth.blood`), auth schema readiness (`storage_schema.blood`), and
   verified `init` auth payloads (`protocol.blood`, `auth_tests.blood`);

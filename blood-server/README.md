@@ -87,7 +87,7 @@ The integration test uses the published `@instantdb/core@1.0.67` package with no
 ./scripts/test.sh
 ```
 
-That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update. It also runs `restart.mjs`, which writes through the client, restarts the server against the same Postgres database, and verifies the data persisted.
+That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update, and that offset/limit pagination returns the expected rows and `pageInfo` through the unmodified client. It also runs `restart.mjs`, which writes through the client, restarts the server against the same Postgres database, and verifies the data persisted.
 
 The sustained-load harness runs against a Postgres-backed server:
 
