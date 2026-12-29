@@ -19,6 +19,38 @@ pub fn Storage.open(config: StorageConfig) -> Storage needs { std.sys.Net, std.s
     Storage { conn }
 }
 
+// Opens a connection that must not write: used by local read-clone pools.
+// Unlike Storage.open, this never runs bootstrap DDL, so missing schema fails.
+pub fn Storage.open_read_only(config: StorageConfig) -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    let parsed = pg.Config.from_url(config.url) catch { e => fail .Config { message: std.text.show(e) } }
+    let opts = std.bytes.Bytes.new()
+    if parsed.options.len() > 0 {
+        opts.push_str(parsed.options)
+        opts.push_byte(32)
+    }
+    opts.push_str("-c default_transaction_read_only=on")
+    let ro_options = opts.to_str() ?? ""
+    let ro = pg.Config {
+        host: parsed.host,
+        port: parsed.port,
+        user: parsed.user,
+        password: parsed.password,
+        database: parsed.database,
+        sslmode: parsed.sslmode,
+        application_name: parsed.application_name,
+        options: ro_options,
+        connect_timeout_ms: parsed.connect_timeout_ms,
+        max_cached_stmts: parsed.max_cached_stmts,
+        max_queued_notifications: parsed.max_queued_notifications,
+        max_queued_notices: parsed.max_queued_notices,
+        max_pipeline_rx_bytes: parsed.max_pipeline_rx_bytes,
+        prepare: parsed.prepare,
+    }
+    let conn = pg.connect(ro) catch { e => fail .Database { message: std.text.show(e) } }
+    let _ = conn.query("SELECT 1 FROM apps LIMIT 1", [], 103, .Auto) catch { e => { pg.Conn.close(move conn); fail .Database { message: std.text.show(e) } } }
+    Storage { conn }
+}
+
 pub fn Storage.close(move storage: Storage) needs { std.sys.Net, std.sys.Poll } {
     let Storage { conn } = move storage
     pg.Conn.close(move conn)
@@ -243,6 +275,6 @@ pub fn Storage.commit_plan(mut storage: Storage, app_id: str, plan: TransactionP
 pub fn Storage.commit_snapshot(mut storage: Storage, db: AppDb) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { StorageError } {
     let app_id = db.id.clone()
     let plan = TransactionPlan.from_db(db)
-    let result = Storage.commit_plan(move storage, app_id, plan)?
+    let result = Storage.commit_plan(mut storage, app_id, plan)?
     result.tx_id
 }

@@ -1,0 +1,35 @@
+namespace instant_blood
+
+const CLN_TEST_DATABASE_URL: str = "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+
+@tag("postgres")
+test "postgres local read clone opens read-only pool and rejects writes" {
+    provide { std.sys.Host } {
+        let handle = create_read_clone(CloneConfig { source_url: CLN_TEST_DATABASE_URL.clone() })?
+        assert handle.read_only
+        assert handle.id.len() > 0
+        let pool = open_read_pool(handle.clone())?
+        defer Storage.close(move pool)
+
+        let res = pool.conn.query("SELECT current_setting('transaction_read_only')", [], 1201, .Auto)?
+        assert res.rows.len() == 1
+        let mode = match res.rows[0][0] {
+            .Some(bytes) => std.bytes.to_str(bytes)?,
+            .None => fail StorageError.Codec { message: "unexpected NULL" },
+        }
+        assert mode == "on"
+
+        let rejected = try {
+            let _ = pool.conn.exec("UPDATE apps SET id=id WHERE false", [], 1202, .Auto)?
+            false
+        } catch { _ => true }
+        assert rejected
+
+        let bad = try {
+            let _ = create_read_clone(CloneConfig { source_url: "not-a-url".clone() })?
+            false
+        } catch { CloneError.Config { .. } => true, CloneError.Database { .. } => false }
+        assert bad
+        delete_clone(handle)
+    }
+}
