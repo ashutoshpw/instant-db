@@ -84,10 +84,10 @@ priv fn triple_step_lookup(step: std.json.Value) -> std.json.Value fails { Model
     }
 }
 
-priv fn lookup_target_exists(db: AppDb, lookup: std.json.Value, aid: str) -> bool fails { ModelError } {
+priv fn lookup_target_exists(db: AppDb, steps: std.json.Value, lookup: std.json.Value, aid: str) -> bool fails { ModelError } {
     if lookup.is_str() {
         let eid = lookup.as_str() ?? fail .BadLookup { message: "lookup string is empty" }
-        return entity_exists_for_attr(db, eid, aid)
+        return entity_exists_for_attr(db, steps, eid, aid)?
     }
     if lookup.is_array() && lookup.len() == 2 {
         let aid_v = lookup.at(0) catch {
@@ -103,13 +103,53 @@ priv fn lookup_target_exists(db: AppDb, lookup: std.json.Value, aid: str) -> boo
     fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
 }
 
-priv fn entity_exists_for_attr(db: AppDb, eid: str, aid: str) -> bool {
-    match db.attrs.lookup(aid.clone()) {
+priv fn validation_attr_for_id(db: AppDb, steps: std.json.Value, aid: str) -> Option<Attr> fails { ModelError } {
+    // Resolve attributes optimistically from the same transaction, mirroring
+    // upstream optimistic-attrs for add-attr/delete-attr steps.
+    let i: u64 = steps.len()
+    while i > 0 {
+        i -= 1
+        let step = steps.at(i) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        if step.is_array() && step.len() >= 2 {
+            let op_v = step.at(0) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            let op = match op_v.as_str() {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+            if op == "add-attr" {
+                let attr_v = step.at(1) catch {
+                    NotFound {} => std.json.Value.Null
+                }
+                let attr_id = json_str_field(attr_v.clone(), "id") ?? ""
+                if attr_id == aid {
+                    return Option.Some(parse_attr(attr_v)?)
+                }
+            }
+            if op == "delete-attr" {
+                let aid_v = step.at(1) catch {
+                    NotFound {} => std.json.Value.Null
+                }
+                let deleted_id = aid_v.as_str() ?? ""
+                if deleted_id == aid {
+                    return Option.None<Attr>
+                }
+            }
+        }
+    }
+    db.attrs.lookup(aid.clone())
+}
+
+priv fn entity_exists_for_attr(db: AppDb, steps: std.json.Value, eid: str, aid: str) -> bool fails { ModelError } {
+    match validation_attr_for_id(db, steps, aid)? {
         .Some(attr) => {
             let etype = attr.forward.etype.clone()
             for t in db.triples {
                 if t.e == eid {
-                    match db.attrs.lookup(t.a.clone()) {
+                    match validation_attr_for_id(db, steps, t.a.clone())? {
                         .Some(t_attr) => {
                             if t_attr.forward.etype == etype {
                                 return true
@@ -161,7 +201,7 @@ priv fn validate_tx_modes(db: AppDb, steps: std.json.Value) fails { ModelError }
                 if mode == "create" {
                     let lookup = triple_step_lookup(step.clone())?
                     let aid = triple_step_aid(step)?
-                    if lookup_target_exists(db, lookup.clone(), aid)? {
+                    if lookup_target_exists(db, steps, lookup.clone(), aid)? {
                         let key = lookup_message_key(lookup)
                         fail .BadStep { message: "Creating entities that exist: ${key}" }
                     }
@@ -184,7 +224,7 @@ priv fn validate_tx_modes(db: AppDb, steps: std.json.Value) fails { ModelError }
                 if mode == "update" {
                     let lookup = triple_step_lookup(step.clone())?
                     let aid = triple_step_aid(step)?
-                    if !lookup_target_exists(db, lookup.clone(), aid)? {
+                    if !lookup_target_exists(db, steps, lookup.clone(), aid)? {
                         let key = lookup_message_key(lookup)
                         fail .BadStep { message: "Updating entities that don't exist: ${key}" }
                     }
