@@ -65,6 +65,15 @@ pub fn AppDb.new(id: str) -> AppDb {
     AppDb { id: id.clone(), attrs: Map.new(), triples: [], tx_id: 0 }
 }
 
+pub fn AppDb.from_snapshot(snapshot: AppSnapshot) -> AppDb {
+    let AppSnapshot { app_id, attrs, triples, tx_id } = snapshot
+    let attr_map: Map<str, Attr> = Map.new()
+    for attr in attrs {
+        attr_map.insert(attr.id.clone(), attr.clone())
+    }
+    AppDb { id: app_id.clone(), attrs: attr_map, triples: triples.clone(), tx_id }
+}
+
 pub fn Store.ensure_app(mut s: Store, app_id: str) {
     if !s.apps.contains(app_id) {
         s.apps.insert(app_id.clone(), AppDb.new(app_id))

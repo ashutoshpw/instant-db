@@ -53,6 +53,156 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
     }
 }
 
+// Storage-aware entry point used by the server. Existing in-memory tests keep
+// using `handle_message` above; passing `Option.None` here behaves the same.
+pub fn handle_message_with_storage(mut store: Store, mut session: Session, text: str, now_ms: i64, mut storage: Option<Storage>) -> HandleResult needs { std.sys.Net, std.sys.Poll } {
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            return HandleResult {
+                replies: [error_json("", "init", "invalid JSON")],
+                refresh_app: Option.None<str>,
+            }
+        }
+    }
+    let op = json_str_field(parsed.clone(), "op") ?? ""
+    let event_id = json_str_field(parsed.clone(), "client-event-id") ?? ""
+    if op == "init" {
+        if !session.inited {
+            let app_id = json_str_field(parsed.clone(), "app-id") ?? ""
+            if app_id.len() > 0 {
+                try {
+                    ensure_app_loaded(mut storage, mut store, app_id)?
+                } catch {
+                    e => return HandleResult {
+                        replies: [error_json(event_id, "init", storage_error_message(e))],
+                        refresh_app: Option.None<str>,
+                    }
+                }
+            }
+        }
+        return handle_init(mut store, mut session, parsed, event_id)
+    }
+    if !session.inited {
+        return HandleResult {
+            replies: [error_json(event_id, op, "`init` has not run for this session.")],
+            refresh_app: Option.None<str>,
+        }
+    }
+    if op == "add-query" {
+        try {
+            ensure_app_loaded(mut storage, mut store, session.app_id.clone())?
+        } catch {
+            e => return HandleResult {
+                replies: [error_json(event_id, "add-query", storage_error_message(e))],
+                refresh_app: Option.None<str>,
+            }
+        }
+        return handle_add_query(store, mut session, parsed, event_id)
+    }
+    if op == "remove-query" {
+        return handle_remove_query(mut session, parsed, event_id)
+    }
+    if op == "transact" {
+        try {
+            ensure_app_loaded(mut storage, mut store, session.app_id.clone())?
+        } catch {
+            e => return HandleResult {
+                replies: [error_json(event_id, "transact", storage_error_message(e))],
+                refresh_app: Option.None<str>,
+            }
+        }
+        return handle_transact_with_storage(mut store, session, parsed, event_id, now_ms, mut storage)
+    }
+    HandleResult {
+        replies: [error_json(event_id, op, "unsupported op")],
+        refresh_app: Option.None<str>,
+    }
+}
+
+priv fn storage_error_message(e: StorageError) -> str {
+    "storage error: ${std.text.show(e)}"
+}
+
+priv fn discard_storage_option(move storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match storage {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+priv fn ensure_app_loaded(mut storage: Option<Storage>, mut store: Store, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    if store.apps.contains(app_id) { return }
+    let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => {
+            store.ensure_app(app_id.clone())
+            return
+        }
+        .Some(s) => s,
+    }
+    let res: Result<Option<AppSnapshot>, StorageError> = try {
+        .Ok(Storage.load_app(mut s, app_id.clone())?)
+    } catch { e => .Err(e) }
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    discard_storage_option(move old_storage)
+    let loaded = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    match loaded {
+        .Some(snapshot) => store.apps.insert(app_id.clone(), AppDb.from_snapshot(snapshot)),
+        .None => store.ensure_app(app_id.clone()),
+    }
+}
+
+priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: std.json.Value, event_id: str, now_ms: i64, mut storage: Option<Storage>) -> HandleResult needs { std.sys.Net, std.sys.Poll } {
+    let steps = json_get(msg, "tx-steps") ?? std.json.Value.Null
+    let before = match store.apps.lookup(session.app_id.clone()) {
+        .Some(db) => db.clone(),
+        .None => AppDb.new(session.app_id.clone()),
+    }
+    let next = before.clone()
+    let _local_id = try {
+        apply_tx_steps(mut next, steps, now_ms)?
+    } catch {
+        e => return HandleResult {
+            replies: [error_json(event_id, "transact", model_error_message(e))],
+            refresh_app: Option.None<str>,
+        }
+    }
+    let tx_id: i64 = 0
+    match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => { tx_id = next.tx_id }
+        .Some(s) => {
+            let plan = TransactionPlan.between(before, next.clone())
+            let res: Result<CommitResult, StorageError> = try {
+                .Ok(Storage.commit_plan(mut s, session.app_id.clone(), plan)?)
+            } catch { e => .Err(e) }
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            discard_storage_option(move old_storage)
+            let committed = match res {
+                .Ok(c) => c,
+                .Err(e) => return HandleResult {
+                    replies: [error_json(event_id, "transact", storage_error_message(e))],
+                    refresh_app: Option.None<str>,
+                },
+            }
+            next.tx_id = committed.tx_id
+            tx_id = committed.tx_id
+        }
+    }
+    store.apps.insert(session.app_id.clone(), next)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"transact-ok\",\"tx-id\":")
+    out.push_str(i64_text(tx_id))
+    out.push_str(",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_byte(0x7d)
+    HandleResult {
+        replies: [out.to_str() ?? "{}"],
+        refresh_app: .Some(session.app_id.clone()),
+    }
+}
+
 priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
     if session.inited {
         return HandleResult {

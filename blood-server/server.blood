@@ -46,7 +46,7 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
             if ev.token.raw == 0 {
                 accept_ready(mut poller, listener, mut conns, mut next_token)?
             } else {
-                handle_conn_event(mut poller, mut store, mut conns, ev)?
+                handle_conn_event(mut poller, mut store, mut conns, ev, mut storage)?
             }
             ei += 1
         }
@@ -107,11 +107,11 @@ priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns:
     }
 }
 
-priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let idx = find_conn(conns, ev.token.raw)
     if idx >= conns.len() { return }
     if ev.readable || ev.hangup || ev.error {
-        read_conn(mut store, mut conns, idx)?
+        read_conn(mut store, mut conns, idx, mut storage)?
     }
     if ev.writable {
         write_conn(mut conns, idx)?
@@ -127,7 +127,7 @@ priv fn find_conn(conns: Vec<Conn>, token: u64) -> u64 {
     conns.len()
 }
 
-priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let fd = std.os.from_raw(conns[idx].raw)
     let n = try {
         std.sys.Net.recv(fd, mut conns[idx].inbuf)?
@@ -148,7 +148,7 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64) needs { std.
         try_http(mut conns, idx)?
     }
     if conns[idx].upgraded {
-        drain_ws(mut store, mut conns, idx)?
+        drain_ws(mut store, mut conns, idx, mut storage)?
     }
 }
 
@@ -207,7 +207,7 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64) needs { std.sys.Clock } fails {
     conns[idx].closed = true
 }
 
-priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     loop {
         let decoded = http.ws_decode_frame(conns[idx].inbuf.view_of(), 8 * 1024 * 1024)
         match decoded {
@@ -225,14 +225,14 @@ priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64) needs { std.s
                     conns[idx].closed = true
                     break
                 }
-                handle_frame(mut store, mut conns, idx, frame)?
+                handle_frame(mut store, mut conns, idx, frame, mut storage)?
                 drop_prefix(mut conns[idx].inbuf, consumed)
             }
         }
     }
 }
 
-priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: http.WsFrame) needs { std.sys.Clock } fails { std.sys.IoError } {
+priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: http.WsFrame, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     if frame.opcode == http.WS_OPCODE_CLOSE {
         let encoded = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None<[u8; 4]>)
         conns[idx].outbuf.push_bytes(encoded.view_of())
@@ -248,7 +248,7 @@ priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: ht
     if frame.opcode != http.WS_OPCODE_TEXT { return }
     let text = std.bytes.to_str(frame.payload.view_of()) ?? ""
     let now_ms = now_millis()
-    let result = handle_message(mut store, mut conns[idx].session, text, now_ms)
+    let result = handle_message_with_storage(mut store, mut conns[idx].session, text, now_ms, mut storage)
     for reply in result.replies {
         queue_text(mut conns, idx, reply)
     }
