@@ -471,7 +471,7 @@ limit, and upload staging under `TMPDIR`.
 
 ## Queued follow-up pieces
 
-- [ ] **Lookup-ref transactions** — queued after PR #6 merges because both touch
+- [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch
   `blood-server/transact.blood`. On `main`, a client lookup-ref create fails with
   `storage error: StorageError.Codec { message: invalid uuid length }`, and a
   lookup-ref update reports success but rewrites the entity's id value to the
