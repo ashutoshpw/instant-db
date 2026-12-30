@@ -88,6 +88,41 @@ pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, tok
     }
 }
 
+// Entry point for POST /admin/transact. Same auth and JSON parsing path as
+// /admin/query; applies the tx steps through the normal transaction
+// machinery and returns the committed tx id.
+pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let token_v = match token {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let steps = match json_get(parsed, "steps") {
+        .Some(v) => v,
+        .None => return admin_param_response("The steps param is missing."),
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    let outcome = admin_run_transact(mut s, app_id_v, token_v, steps)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    match outcome {
+        .Invalid => invalid,
+        .StorageFail => invalid,
+        .Bad { message } => admin_param_response(message),
+        .Ready { body } => AdminResponse { status: 200, body: body },
+    }
+}
+
 // Storage failures collapse into .StorageFail so the caller renders the
 // exact record-not-found body; malformed queries produce .Bad with a
 // human-readable message.
@@ -104,6 +139,37 @@ priv fn admin_run_query(mut s: Storage, app_id: str, token: str, q: std.json.Val
         e => return .Bad { message: query_error_message(e) }
     }
     .Ready { body: admin_object_tree_json(db, q, output) }
+}
+
+// Applies the transact steps with the same machinery as the runtime
+// /transact op: verify the token, load the app snapshot, run
+// apply_tx_steps, diff a TransactionPlan and commit it. Bad steps carry
+// the model error message; storage failures collapse into .StorageFail
+// so the caller renders the exact invalid body (matching /admin/query).
+priv fn admin_run_transact(mut s: Storage, app_id: str, token: str, steps: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !verify_admin_token(mut s, app_id.clone(), token) {
+        return .Invalid
+    }
+    let loaded = Storage.load_app(mut s, app_id.clone()) catch { _ => return .StorageFail }
+    let before = match loaded {
+        .Some(snapshot) => AppDb.from_snapshot(snapshot),
+        .None => AppDb.new(app_id.clone()),
+    }
+    let next = before.clone()
+    let _local_id = apply_tx_steps(mut next, steps, admin_now_millis()) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let plan = TransactionPlan.between(before, next.clone())
+    let committed = Storage.commit_plan(mut s, app_id.clone(), plan) catch { _ => return .StorageFail }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tx-id\":")
+    out.push_str(i64_text(committed.tx_id))
+    out.push_byte(0x7d)
+    .Ready { body: out.to_str() ?? "{}" }
+}
+
+priv fn admin_now_millis() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
 }
 
 // Renders the plain InstaQL object tree: one key per top-level etype in
