@@ -537,7 +537,7 @@ priv fn merge_value(db: AppDb, eid: str, aid: str, incoming: std.json.Value) -> 
 priv fn merge_objects(base: std.json.Value, incoming: std.json.Value) -> std.json.Value {
     if !base.is_object() || !incoming.is_object() { return incoming.clone() }
     let merged = std.json.Value.parse(base.encode()) ?? base.clone()
-    // Shallow merge: incoming keys overwrite. Nested objects are replaced, not recursed.
+    // Recursive merge: nested objects merge key-by-key, other incoming values replace.
     match incoming {
         .Object { keys, values } => {
             let text = merge_object_text(merged, keys, values)
@@ -545,6 +545,16 @@ priv fn merge_objects(base: std.json.Value, incoming: std.json.Value) -> std.jso
         }
         _ => incoming.clone()
     }
+}
+
+priv fn merge_value_text(base: std.json.Value, incoming: std.json.Value) -> str {
+    if base.is_object() && incoming.is_object() {
+        match incoming {
+            .Object { keys, values } => return merge_object_text(base, keys, values)
+            _ => {}
+        }
+    }
+    incoming.encode()
 }
 
 priv fn merge_object_text(base: std.json.Value, keys: buf<str>, values: buf<std.json.Value>) -> str {
@@ -560,7 +570,7 @@ priv fn merge_object_text(base: std.json.Value, keys: buf<str>, values: buf<std.
                 json_escape_into(mut out, key.clone())
                 out.push_byte(0x3a)
                 match buf_key_index(keys, key) {
-                    .Some(j) => out.push_str(values[j].encode())
+                    .Some(j) => out.push_str(merge_value_text(bv[i].clone(), values[j].clone()))
                     .None => out.push_str(bv[i].encode())
                 }
                 wrote += 1

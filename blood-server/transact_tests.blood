@@ -576,3 +576,94 @@ test "id lookups require UUID values before writes" {
     assert value_db.tx_id == 1
     assert !value_db.entity_exists("g2")
 }
+
+fn deep_merge_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gprofile","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","profile"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gid", "g1"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
+test "deep-merge-triple recursively merges nested objects and preserves keys" {
+    let db = deep_merge_seed_db()?
+    let steps = tx_json(r#"[
+        ["deep-merge-triple", "g1", "gprofile", {"name":"Ada","nested":{"keep":true,"n":1},"tags":["a"]}],
+        ["deep-merge-triple", "g1", "gprofile", {"name":"Grace","nested":{"n":2,"added":"x"},"tags":["b","c"]}]
+    ]"#)
+    apply_tx_steps(mut db, steps, 2)?
+    let values = db.values_for("g1", "gprofile")
+    assert values.len() == 1
+    let merged = values[0].clone()
+    assert ((json_get(merged.clone(), "name") ?? std.json.Value.Null).as_str() ?? "") == "Grace"
+    let nested = json_get(merged.clone(), "nested") ?? std.json.Value.Null
+    assert ((json_get(nested.clone(), "keep") ?? std.json.Value.Null).as_bool() ?? false) == true
+    assert ((json_get(nested.clone(), "n") ?? std.json.Value.Null).encode()) == "2"
+    assert ((json_get(nested, "added") ?? std.json.Value.Null).as_str() ?? "") == "x"
+    let tags = json_get(merged, "tags") ?? std.json.Value.Null
+    assert tags.is_array()
+    assert tags.len() == 2
+    assert ((tags.at(0) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == "b"
+    assert ((tags.at(1) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == "c"
+}
+
+test "deep-merge-triple replaces non-object leaves" {
+    let db = deep_merge_seed_db()?
+    let steps = tx_json(r#"[
+        ["deep-merge-triple", "g1", "gprofile", {"nested":{"a":1},"tags":["a"],"scalar":1}],
+        ["deep-merge-triple", "g1", "gprofile", {"nested":"leaf","tags":{"x":1},"scalar":{"now":"object"}}]
+    ]"#)
+    apply_tx_steps(mut db, steps, 2)?
+    let values = db.values_for("g1", "gprofile")
+    assert values.len() == 1
+    let merged = values[0].clone()
+    assert ((json_get(merged.clone(), "nested") ?? std.json.Value.Null).as_str() ?? "") == "leaf"
+    let tags = json_get(merged.clone(), "tags") ?? std.json.Value.Null
+    assert tags.is_object()
+    assert ((json_get(tags, "x") ?? std.json.Value.Null).encode()) == "1"
+    let scalar = json_get(merged, "scalar") ?? std.json.Value.Null
+    assert scalar.is_object()
+    assert ((json_get(scalar, "now") ?? std.json.Value.Null).as_str() ?? "") == "object"
+}
+
+test "deep-merge-triple creates a new triple like add-triple" {
+    let db = deep_merge_seed_db()?
+    let steps = tx_json(r#"[
+        ["deep-merge-triple", "g2", "gprofile", {"nested":{"a":1}}],
+        ["deep-merge-triple", "g2", "gid", "g2"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 2)?
+    assert db.entity_exists("g2")
+    let values = db.values_for("g2", "gprofile")
+    assert values.len() == 1
+    let nested = json_get(values[0].clone(), "nested") ?? std.json.Value.Null
+    assert ((json_get(nested, "a") ?? std.json.Value.Null).encode()) == "1"
+}
+
+test "deep-merge-triple resolves lookup refs and leaves ref values unaffected" {
+    let db = AppDb.new("app")
+    let setup = tx_json(r#"[
+        ["add-attr", {"id":"uid","value-type":"blob","cardinality":"one","forward-identity":["i1","users","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"uemail","value-type":"blob","cardinality":"one","forward-identity":["i2","users","email"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i3","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gowner","value-type":"ref","cardinality":"one","forward-identity":["i4","goals","owner"],"unique?":false,"index?":false}],
+        ["add-triple", "u1", "uid", "u1"],
+        ["add-triple", "u1", "uemail", "a@example.com"],
+        ["add-triple", "u2", "uid", "u2"],
+        ["add-triple", "u2", "uemail", "b@example.com"],
+        ["add-triple", "g1", "gid", "g1"],
+        ["add-triple", "g1", "gowner", ["uemail","a@example.com"]]
+    ]"#)
+    apply_tx_steps(mut db, setup, 1)?
+    let steps = tx_json(r#"[
+        ["deep-merge-triple", ["uemail","a@example.com"], "gowner", ["uemail","b@example.com"]]
+    ]"#)
+    apply_tx_steps(mut db, steps, 2)?
+    let owners = db.values_for("u1", "gowner")
+    assert owners.len() == 1
+    assert (owners[0].as_str() ?? "") == "u2"
+    assert db.values_for("g1", "gowner").len() == 1
+}
