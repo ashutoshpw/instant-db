@@ -399,7 +399,7 @@ test "postgres init rejects unknown malformed cross-app and revoked tokens" {
 
         // Revoke app A's token; it must not authenticate app A.
         let aid = prt_uuid(app_a.clone())?
-        let deleted = prt_exec(mut opt, "DELETE FROM blood_app_refresh_tokens WHERE app_id=$1", [pg.Param.uuid(aid)], 743)?
+        let deleted = prt_exec(mut opt, "DELETE FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(aid)], 743)?
         assert deleted == 1
         let revoked_store = Store.new()
         let revoked_session = Session.new("sess-revoked")

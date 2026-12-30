@@ -94,9 +94,12 @@ test "postgres resolves guest and user refresh tokens and stores only hashes" {
         assert guest_hash == expected_hash
         assert guest_hash != guest_token
 
-        let stored_hash = auth_t_q_text(mut storage, "SELECT hashed_token FROM blood_app_refresh_tokens WHERE app_id=$1", [pg.Param.uuid(pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } })], 613)?
+        let app_uuid = pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let stored_hash = auth_t_q_text(mut storage, "SELECT value #>> '{}' FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_uuid)], 613)?
         assert stored_hash == expected_hash
         assert stored_hash != guest_token
+        let raw_token_count = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND value=to_jsonb($2::text)", [pg.Param.uuid(app_uuid), pg.Param.text(guest_token.clone())], 616)?
+        assert raw_token_count == "0"
 
         let guest = match resolve_refresh_token(mut storage, app_id.clone(), guest_token.clone()) {
             .Some(u) => u,
@@ -179,7 +182,7 @@ test "postgres refresh tokens are app-scoped and reject unknown revoked or malfo
 
         // Revoke token A; B remains valid and A no longer resolves.
         let a_uuid = pg.decode_uuid(app_a.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
-        let deleted = auth_t_exec(mut storage, "DELETE FROM blood_app_refresh_tokens WHERE app_id=$1", [pg.Param.uuid(a_uuid)], 614)?
+        let deleted = auth_t_exec(mut storage, "DELETE FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(a_uuid)], 614)?
         assert deleted == 1
         assert resolve_refresh_token(mut storage, app_a.clone(), token_a.clone()).is_none()
         assert resolve_refresh_token(mut storage, app_b.clone(), token_b.clone()).is_some()
@@ -204,7 +207,7 @@ test "postgres create helpers reject invalid ids and tokens without writing" {
         assert create_refresh_token(mut storage, app_id.clone(), uid.clone(), "not-a-uuid".clone()).is_none()
 
         let aid_uuid = pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
-        let token_count = auth_t_q_text(mut storage, "SELECT count(*)::text FROM blood_app_refresh_tokens WHERE app_id=$1", [pg.Param.uuid(aid_uuid)], 615)?
+        let token_count = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(aid_uuid)], 615)?
         assert token_count == "0"
     }
 }

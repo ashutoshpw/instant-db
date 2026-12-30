@@ -8,6 +8,10 @@ Resolve app-scoped Instant refresh tokens during `/runtime/session` `init`, reco
 2. Map users to `$users` triples (`id`, `email`, `type`, `imageURL`) under app isolation, and refresh tokens to `$userRefreshTokens` triples (`id`, `hashedToken`, `$user`) linked to the same app.
 3. Use the deterministic system-catalog attr/ident IDs and system-catalog triples (`ea`/`eav` lookup columns) so Instant and Blood write/read the same rows.
 4. `auth.blood`: create/resolve users and refresh tokens as system-catalog triples; store only lowercase hex SHA-256 of the 16-byte UUID token; return `None` for missing, malformed, revoked, other-app, or invalid tokens.
+   - Store triples with `triples.app_id` = the owning app id and `attr_id` = the shared system-catalog attr ids.
+   - `$users` entity id and `id` value are the user UUID; `$userRefreshTokens` entity id is a deterministic UUID derived from the hashed token and its `id` value equals that entity UUID.
+   - Set `ea/eav/av/ave/vae` from the attr definition exactly like storage triple upserts; `$user` stores the target user entity UUID as a JSON string.
+   - Resolve only non-deleted triples in the requested app, matching `hashedToken` as a JSON string.
 5. `auth_tests.blood`: keep fresh-schema guest/user/app-isolation/revoked/invalid coverage against triples; assert hashes are stored, not raw tokens.
 6. `migrations_compat_tests.blood`: add migrated-database coverage that inserts an Instant-format refresh-token/user triple set and verifies init succeeds.
 7. `protocol_tests.blood`: remove custom-table assumptions; preserve invalid/missing token init behavior and Phase 3 rooms/presence coverage.
