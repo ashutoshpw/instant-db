@@ -199,6 +199,180 @@ async function testOffsetPagination(db) {
     { hasNextPage: false, hasPreviousPage: true, startValue: null, endValue: null },
     'offset past end',
   );
+
+  return { byIdAsc };
+}
+
+async function testCursorPagination(db, byIdAsc) {
+  const page1 = await db.queryOnce({
+    books: { $: { order: { title: 'asc' }, limit: 2 } },
+  });
+  assertTitles(page1, ['Alpha', 'Bravo'], 'cursor page 1');
+  assertPageInfo(
+    page1,
+    { hasNextPage: true, hasPreviousPage: false, startValue: 'Alpha', endValue: 'Bravo' },
+    'cursor page 1',
+  );
+
+  const page2 = await db.queryOnce({
+    books: {
+      $: {
+        order: { title: 'asc' },
+        limit: 2,
+        after: page1.pageInfo.books.endCursor,
+      },
+    },
+  });
+  assertTitles(page2, ['Charlie', 'Delta'], 'cursor page 2');
+  assertPageInfo(
+    page2,
+    { hasNextPage: true, hasPreviousPage: true, startValue: 'Charlie', endValue: 'Delta' },
+    'cursor page 2',
+  );
+
+  const page3 = await db.queryOnce({
+    books: {
+      $: {
+        order: { title: 'asc' },
+        limit: 2,
+        after: page2.pageInfo.books.endCursor,
+      },
+    },
+  });
+  assertTitles(page3, ['Echo'], 'cursor page 3');
+  assertPageInfo(
+    page3,
+    { hasNextPage: false, hasPreviousPage: true, startValue: 'Echo', endValue: 'Echo' },
+    'cursor page 3',
+  );
+
+  const backward = await db.queryOnce({
+    books: {
+      $: {
+        order: { title: 'asc' },
+        last: 2,
+        before: page3.pageInfo.books.startCursor,
+      },
+    },
+  });
+  assertTitles(backward, ['Charlie', 'Delta'], 'cursor backward page');
+  assertPageInfo(
+    backward,
+    { hasNextPage: true, hasPreviousPage: true, startValue: 'Charlie', endValue: 'Delta' },
+    'cursor backward page',
+  );
+
+  const afterInclusive = await db.queryOnce({
+    books: {
+      $: {
+        order: { title: 'asc' },
+        limit: 2,
+        after: page1.pageInfo.books.endCursor,
+        afterInclusive: true,
+      },
+    },
+  });
+  assertTitles(afterInclusive, ['Bravo', 'Charlie'], 'cursor afterInclusive');
+  assertPageInfo(
+    afterInclusive,
+    { hasNextPage: true, hasPreviousPage: true, startValue: 'Bravo', endValue: 'Charlie' },
+    'cursor afterInclusive',
+  );
+
+  const beforeInclusive = await db.queryOnce({
+    books: {
+      $: {
+        order: { title: 'asc' },
+        last: 2,
+        before: page2.pageInfo.books.startCursor,
+        beforeInclusive: true,
+      },
+    },
+  });
+  assertTitles(beforeInclusive, ['Bravo', 'Charlie'], 'cursor beforeInclusive');
+  assertPageInfo(
+    beforeInclusive,
+    { hasNextPage: true, hasPreviousPage: true, startValue: 'Bravo', endValue: 'Charlie' },
+    'cursor beforeInclusive',
+  );
+
+  const descendingPage1 = await db.queryOnce({
+    books: { $: { order: { title: 'desc' }, limit: 2 } },
+  });
+  assertTitles(descendingPage1, ['Echo', 'Delta'], 'cursor desc page 1');
+  assertPageInfo(
+    descendingPage1,
+    { hasNextPage: true, hasPreviousPage: false, startValue: 'Echo', endValue: 'Delta' },
+    'cursor desc page 1',
+  );
+
+  const descendingPage2 = await db.queryOnce({
+    books: {
+      $: {
+        order: { title: 'desc' },
+        limit: 2,
+        after: descendingPage1.pageInfo.books.endCursor,
+      },
+    },
+  });
+  assertTitles(descendingPage2, ['Charlie', 'Bravo'], 'cursor desc page 2');
+  assertPageInfo(
+    descendingPage2,
+    { hasNextPage: true, hasPreviousPage: true, startValue: 'Charlie', endValue: 'Bravo' },
+    'cursor desc page 2',
+  );
+
+  const descendingBefore = await db.queryOnce({
+    books: {
+      $: {
+        order: { title: 'desc' },
+        last: 1,
+        before: descendingPage2.pageInfo.books.startCursor,
+      },
+    },
+  });
+  assertTitles(descendingBefore, ['Delta'], 'cursor desc before last');
+  assertPageInfo(
+    descendingBefore,
+    { hasNextPage: true, hasPreviousPage: true, startValue: 'Delta', endValue: 'Delta' },
+    'cursor desc before last',
+  );
+
+  const createdAtPage = await db.queryOnce({
+    books: { $: { order: { serverCreatedAt: 'asc' }, limit: 2, offset: 1 } },
+  });
+  const createdAtFirst = byIdAsc.slice(1, 3);
+  assertTitles(
+    createdAtPage,
+    createdAtFirst.map((book) => book.title),
+    'serverCreatedAt cursor page 1',
+  );
+
+  const createdAtNext = await db.queryOnce({
+    books: {
+      $: {
+        order: { serverCreatedAt: 'asc' },
+        limit: 2,
+        after: createdAtPage.pageInfo.books.endCursor,
+      },
+    },
+  });
+  const createdAtSecond = byIdAsc.slice(3, 5);
+  assertTitles(
+    createdAtNext,
+    createdAtSecond.map((book) => book.title),
+    'serverCreatedAt cursor page 2',
+  );
+  assertPageInfo(
+    createdAtNext,
+    {
+      hasNextPage: false,
+      hasPreviousPage: true,
+      startValue: createdAtSecond[0].id,
+      endValue: createdAtSecond[1].id,
+    },
+    'serverCreatedAt cursor page 2',
+  );
 }
 
 async function testLookupTransactions(writer) {
@@ -321,14 +495,17 @@ async function main() {
     return goals.some((g) => g.id === goalId && g.title === 'from writer');
   }, 8000, 'live update on the reader');
 
-  await testOffsetPagination(writer);
+  const { byIdAsc } = await testOffsetPagination(writer);
+  await testCursorPagination(writer, byIdAsc);
   await testLookupTransactions(writer);
   await testDeepMergeTransactions(writer);
 
   readerSub.unsub();
   reader.shutdown();
   writer.shutdown();
-  console.log('integration ok: connect, write, query, live update, offset pagination, lookups, deep merge');
+  console.log(
+    'integration ok: connect, write, query, live update, offset pagination, cursor pagination, lookups, deep merge',
+  );
   process.exit(0);
 }
 
