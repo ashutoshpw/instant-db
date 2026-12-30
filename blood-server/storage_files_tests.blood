@@ -1,0 +1,417 @@
+namespace instant_blood
+
+// Focused step-A coverage for PUT /storage/upload. One postgres test drives
+// the full happy path plus the upstream error contract (unknown app, bad
+// token, anonymous, missing path, duplicate path) against the bootstrap DDL,
+// then verifies the persisted blob bytes and $files triples directly.
+
+fn sft_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_files_a_test?sslmode=disable"
+}
+
+fn sft_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn sft_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: sft_database_url() })?
+}
+
+fn sft_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL in row" },
+    }
+}
+
+fn sft_q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = sft_row_text(row, 0)?
+    }
+    out
+}
+
+fn sft_q_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn sft_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { e => return }
+    let _ = sft_q_exec(mut storage, "DELETE FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 708) catch { _ => 0 }
+    let _ = sft_q_exec(mut storage, "DELETE FROM triples WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 709) catch { _ => 0 }
+    let _ = sft_q_exec(mut storage, "DELETE FROM transactions WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 710) catch { _ => 0 }
+    let _ = sft_q_exec(mut storage, "DELETE FROM apps WHERE id=$1::uuid", [pg.Param.uuid(aid)], 711) catch { _ => 0 }
+}
+
+@tag("postgres")
+test "postgres storage upload persists blob bytes and files metadata with upstream error contract" {
+    provide { std.sys.Host } {
+        let storage = sft_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = sft_new_uuid()?
+        defer sft_cleanup_app(mut storage, app_id.clone())
+        let user_id = sft_new_uuid()?
+        let aid = pg.decode_uuid(app_id.clone())?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let _ = sft_q_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'files-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 712)?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
+        let token = "46799aab-1111-4222-8333-444444444444"
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+
+        // location-id->bin vectors (Java String.hashCode, then Math/abs and
+        // Clojure mod): "hello" hashes to 99162322 (bin 2); "aaaaaa" to
+        // -1425372064 (abs 1425372064, bin 4) — pins abs-before-mod for
+        // negative hashes.
+        assert location_id_bin("hello".clone()) == 2
+        assert location_id_bin("aaaaaa".clone()) == 4
+
+        // Happy path: `path` header, content-type present, raw bytes body.
+        let head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/hello.txt\r\ncontent-type: text/plain\r\ncontent-length: 11\r\n\r\n"
+        let body_bytes = std.bytes.of_str("hello world")
+        let res = storage_upload_response(mut storage, head, body_bytes.view_of())
+        assert res.status == 200
+        assert res.body.contains("\"size\":11")
+        let parsed = std.json.Value.parse(res.body) catch { _ => std.json.Value.Null }
+        let data = json_get(parsed.clone(), "data") ?? std.json.Value.Null
+        let id = json_str_field(data.clone(), "id") ?? ""
+        let location_id = json_str_field(data, "location-id") ?? ""
+        assert id.len() == 36
+        assert location_id.len() == 36
+        let entity = pg.decode_uuid(id.clone())?
+        assert sft_q_text(mut storage, "SELECT encode(content,'hex') FROM blood_file_blobs WHERE app_id=$1::uuid AND location_id=$2", [pg.Param.uuid(aid), pg.Param.text(location_id.clone())], 713)? == "68656c6c6f20776f726c64"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_PATH_ATTR}'::uuid AND value #>> '{}'='test/hello.txt'", [pg.Param.uuid(aid), pg.Param.uuid(entity)], 714)? == "1"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_SIZE_ATTR}'::uuid AND value #>> '{}'='11'", [pg.Param.uuid(aid), pg.Param.uuid(entity)], 715)? == "1"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_CONTENT_TYPE_ATTR}'::uuid AND value #>> '{}'='text/plain'", [pg.Param.uuid(aid), pg.Param.uuid(entity)], 716)? == "1"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_LOCATION_ID_ATTR}'::uuid AND value #>> '{}'=$3", [pg.Param.uuid(aid), pg.Param.uuid(entity), pg.Param.text(location_id.clone())], 717)? == "1"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_KEY_VERSION_ATTR}'::uuid AND value #>> '{}'='1'", [pg.Param.uuid(aid), pg.Param.uuid(entity)], 718)? == "1"
+
+        // Duplicate path: upstream "Record not unique" 400, and the retried
+        // upload's blob is rolled back, leaving exactly the first blob.
+        let dup = storage_upload_response(mut storage, head, body_bytes.view_of())
+        assert dup.status == 400
+        assert dup.body == "{\"error\":{\"message\":\"Record not unique: a file already exists at this path\"}}"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 719)? == "1"
+
+        // Unknown app: upstream wrap-app-id 404, checked before auth.
+        let unknown_app = sft_new_uuid()?
+        let head_unknown = "PUT /storage/upload HTTP/1.1\r\napp-id: ${unknown_app}\r\nauthorization: Bearer ${token}\r\npath: other/x.txt\r\ncontent-length: 0\r\n\r\n"
+        let empty_body = std.bytes.of_str("")
+        let res_unknown = storage_upload_response(mut storage, head_unknown, empty_body.view_of())
+        assert res_unknown.status == 404
+        assert res_unknown.body == "{\"error\":{\"message\":\"App not found.\"}}"
+
+        // Bad refresh token: 401 with the upstream bare-error body.
+        let head_bad = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer not-a-real-token\r\npath: other/x.txt\r\ncontent-length: 0\r\n\r\n"
+        let res_bad = storage_upload_response(mut storage, head_bad, empty_body.view_of())
+        assert res_bad.status == 401
+        assert res_bad.body == "{\"error\":\"Unauthorized\"}"
+
+        // Anonymous upload (no authorization header): denied by default.
+        let head_anon = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\npath: other/x.txt\r\ncontent-length: 0\r\n\r\n"
+        let res_anon = storage_upload_response(mut storage, head_anon, empty_body.view_of())
+        assert res_anon.status == 401
+        assert res_anon.body == "{\"error\":\"Unauthorized\"}"
+
+        // No path and no filename anywhere: upstream Missing parameter 400.
+        let head_nopath = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\ncontent-length: 0\r\n\r\n"
+        let res_nopath = storage_upload_response(mut storage, head_nopath, empty_body.view_of())
+        assert res_nopath.status == 400
+        assert res_nopath.body == "{\"error\":{\"message\":\"Missing parameter: [:path]\"}}"
+
+        // `filename` query parameter (percent-decoded form) wins when no
+        // header is present, and a literal "null" content-type means absent.
+        let head_q = "PUT /storage/upload?filename=query%2Fq.txt HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\ncontent-type: null\r\ncontent-length: 3\r\n\r\n"
+        let q_body = std.bytes.of_str("abc")
+        let res_q = storage_upload_response(mut storage, head_q, q_body.view_of())
+        assert res_q.status == 200
+        let parsed_q = std.json.Value.parse(res_q.body) catch { _ => std.json.Value.Null }
+        let data_q = json_get(parsed_q, "data") ?? std.json.Value.Null
+        let id_q = json_str_field(data_q, "id") ?? ""
+        assert id_q.len() == 36
+        let entity_q = pg.decode_uuid(id_q.clone())?
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_PATH_ATTR}'::uuid AND value #>> '{}'='query/q.txt'", [pg.Param.uuid(aid), pg.Param.uuid(entity_q)], 720)? == "1"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_CONTENT_TYPE_ATTR}'::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity_q)], 721)? == "0"
+    }
+}
+
+// Focused step-B coverage for GET /storage/<app-id>/<location-id> (and the
+// /storage/files/... alias): upload→download byte equality with the stored
+// content-type/content-disposition headers, plus the auth contract (401
+// unauthenticated, 403 policy-denied guest, 404 unknown app / missing file).
+@tag("postgres")
+test "postgres storage download serves blob bytes with upstream error contract" {
+    provide { std.sys.Host } {
+        let storage = sft_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = sft_new_uuid()?
+        defer sft_cleanup_app(mut storage, app_id.clone())
+        let user_id = sft_new_uuid()?
+        let guest_id = sft_new_uuid()?
+        let aid = pg.decode_uuid(app_id.clone())?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let _ = sft_q_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'files-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 726)?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
+        let token = "46799aab-5555-4666-8777-888888888888"
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+        assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
+        let guest_token = "46799aab-9999-4aaa-bbbb-cccccccccccc"
+        assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
+
+        // Upload a non-UTF8 body with stored headers to prove the route is
+        // binary-safe end to end.
+        let body = std.bytes.Bytes.new()
+        body.push_bytes([0x00u8, 0xffu8, 0x0au8, 0x68u8, 0x69u8])
+        let body_bytes = body.view_of()
+        let head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/bin.dat\r\ncontent-type: application/x-blood\r\ncontent-disposition: attachment\r\ncontent-length: 5\r\n\r\n"
+        let up = storage_upload_response(mut storage, head, body_bytes)
+        assert up.status == 200
+        let parsed = std.json.Value.parse(up.body) catch { _ => std.json.Value.Null }
+        let data = json_get(parsed.clone(), "data") ?? std.json.Value.Null
+        let location_id = json_str_field(data, "location-id") ?? ""
+        assert location_id.len() == 36
+
+        // Blob route serves the exact bytes with the stored headers
+        // (Content-Length comes from the byte length at queue time).
+        let target = "/storage/${app_id}/${location_id}"
+        let dl_head = "GET ${target} HTTP/1.1\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let dl = storage_download_response(mut storage, dl_head, target)
+        assert dl.status == 200
+        assert dl.content_type == "application/x-blood"
+        let got_cd = "".clone()
+        match dl.content_disposition {
+            .Some(v) => got_cd = v,
+            .None => {},
+        }
+        assert got_cd == "attachment"
+        assert pg.encode_bytea_hex(dl.body.view_of()) == "\\x00ff0a6869"
+        assert dl.body.view_of().len() == 5
+
+        // The /storage/files/... alias resolves the same file.
+        let dl_alias = storage_download_response(mut storage, dl_head, "/storage/files/${app_id}/${location_id}")
+        assert dl_alias.status == 200
+        assert pg.encode_bytea_hex(dl_alias.body.view_of()) == "\\x00ff0a6869"
+
+        // Missing file (unknown location id): 404 JSON error.
+        let missing_loc = sft_new_uuid()?
+        let dl_missing = storage_download_response(mut storage, dl_head, "/storage/${app_id}/${missing_loc}")
+        assert dl_missing.status == 404
+        assert (std.bytes.to_str(dl_missing.body.view_of()) catch { _ => "" }) == "{\"error\":{\"message\":\"File not found.\"}}"
+
+        // Unknown app: 404 App not found, checked before auth.
+        let unknown_app = sft_new_uuid()?
+        let dl_unknown = storage_download_response(mut storage, dl_head, "/storage/${unknown_app}/${location_id}")
+        assert dl_unknown.status == 404
+        assert (std.bytes.to_str(dl_unknown.body.view_of()) catch { _ => "" }) == "{\"error\":{\"message\":\"App not found.\"}}"
+
+        // No authorization header: 401 with the bare upstream body.
+        let anon_head = "GET /storage/${app_id}/${location_id} HTTP/1.1\r\n\r\n"
+        let dl_anon = storage_download_response(mut storage, anon_head, "/storage/${app_id}/${location_id}")
+        assert dl_anon.status == 401
+        assert (std.bytes.to_str(dl_anon.body.view_of()) catch { _ => "" }) == "{\"error\":\"Unauthorized\"}"
+
+        // Invalid token: 401.
+        let bad_head = "GET /storage/${app_id}/${location_id} HTTP/1.1\r\nauthorization: Bearer not-a-real-token\r\n\r\n"
+        let dl_bad = storage_download_response(mut storage, bad_head, "/storage/${app_id}/${location_id}")
+        assert dl_bad.status == 401
+
+        // Guest session: authenticated but denied by the storage policy (403).
+        let guest_head = "GET /storage/${app_id}/${location_id} HTTP/1.1\r\nauthorization: Bearer ${guest_token}\r\n\r\n"
+        let dl_guest = storage_download_response(mut storage, guest_head, "/storage/${app_id}/${location_id}")
+        assert dl_guest.status == 403
+    }
+}
+
+// Focused step-C coverage for DELETE /storage/files: upload → delete by
+// query path removes every $files triple and the blob row, a repeat delete
+// is idempotent ({"data":{"id":null}}), the JSON {"path"} body resolves the
+// same way, and the auth contract holds (401 unauthenticated, 401 invalid
+// token, 404 unknown app, 400 missing path, 403 policy-denied guest).
+@tag("postgres")
+test "postgres storage delete removes file entity and blob with idempotent missing delete" {
+    provide { std.sys.Host } {
+        let storage = sft_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = sft_new_uuid()?
+        defer sft_cleanup_app(mut storage, app_id.clone())
+        let user_id = sft_new_uuid()?
+        let guest_id = sft_new_uuid()?
+        let aid = pg.decode_uuid(app_id.clone())?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let _ = sft_q_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'files-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 735)?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
+        let token = "46799aab-dddd-4eee-8fff-000000000001"
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+        assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
+        let guest_token = "46799aab-dddd-4eee-8fff-000000000002"
+        assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
+
+        // Upload the file to delete (no content-type/disposition headers, so
+        // the entity carries exactly the id/path/size/location-id/key-version
+        // triples).
+        let body = std.bytes.Bytes.new()
+        body.push_str("delete me")
+        let up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/gone.txt\r\ncontent-length: 9\r\n\r\n"
+        let up = storage_upload_response(mut storage, up_head, body.view_of())
+        assert up.status == 200
+        let parsed = std.json.Value.parse(up.body) catch { _ => std.json.Value.Null }
+        let data = json_get(parsed.clone(), "data") ?? std.json.Value.Null
+        let entity_id = json_str_field(data, "id") ?? ""
+        assert entity_id.len() == 36
+        let entity_uuid = pg.decode_uuid(entity_id.clone())?
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 736)? == "5"
+
+        // Delete by query path: 200 with the deleted entity id.
+        let del_target = "/storage/files?filename=test/gone.txt"
+        let del_head = "DELETE ${del_target} HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let empty_body = std.bytes.Bytes.new()
+        let del = storage_delete_response(mut storage, del_head, empty_body.view_of())
+        assert del.status == 200
+        assert del.body == "{\"data\":{\"id\":\"${entity_id}\"}}"
+
+        // Every $files triple of the entity is gone, the path no longer
+        // resolves, and the blob row was removed.
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 736)? == "0"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND attr_id='${SYSTEM_FILES_PATH_ATTR}'::uuid AND value #>> '{}'='test/gone.txt'", [pg.Param.uuid(aid)], 737)? == "0"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 738)? == "0"
+
+        // Deleting the same path again is idempotent: 200 with a null id.
+        let del_again = storage_delete_response(mut storage, del_head, empty_body.view_of())
+        assert del_again.status == 200
+        assert del_again.body == "{\"data\":{\"id\":null}}"
+
+        // A JSON {"path"} body resolves the file the same way.
+        let second_body = std.bytes.Bytes.new()
+        second_body.push_str("also gone")
+        let up2_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/also-gone.txt\r\ncontent-length: 9\r\n\r\n"
+        let up2 = storage_upload_response(mut storage, up2_head, second_body.view_of())
+        assert up2.status == 200
+        let json_body = std.bytes.Bytes.new()
+        json_body.push_str("{\"path\":\"test/also-gone.txt\"}")
+        let del_json_head = "DELETE /storage/files HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let del_json = storage_delete_response(mut storage, del_json_head, json_body.view_of())
+        assert del_json.status == 200
+        let parsed2 = std.json.Value.parse(del_json.body) catch { _ => std.json.Value.Null }
+        let data2 = json_get(parsed2, "data") ?? std.json.Value.Null
+        let deleted_id = json_str_field(data2, "id") ?? ""
+        assert deleted_id.len() == 36
+        assert sft_q_text(mut storage, "SELECT count(*) FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 738)? == "0"
+
+        // No authorization header: 401 with the bare upstream body.
+        let anon_head = "DELETE /storage/files?filename=test/gone.txt HTTP/1.1\r\napp-id: ${app_id}\r\n\r\n"
+        let del_anon = storage_delete_response(mut storage, anon_head, empty_body.view_of())
+        assert del_anon.status == 401
+        assert del_anon.body == "{\"error\":\"Unauthorized\"}"
+
+        // Invalid token: 401.
+        let bad_head = "DELETE /storage/files?filename=test/gone.txt HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer not-a-real-token\r\n\r\n"
+        let del_bad = storage_delete_response(mut storage, bad_head, empty_body.view_of())
+        assert del_bad.status == 401
+
+        // Unknown app: 404 App not found, checked before auth.
+        let unknown_app = sft_new_uuid()?
+        let unknown_head = "DELETE /storage/files?filename=test/gone.txt HTTP/1.1\r\napp-id: ${unknown_app}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let del_unknown = storage_delete_response(mut storage, unknown_head, empty_body.view_of())
+        assert del_unknown.status == 404
+        assert del_unknown.body == "{\"error\":{\"message\":\"App not found.\"}}"
+
+        // Missing path parameter (no query, no body): 400.
+        let no_path_head = "DELETE /storage/files HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let del_no_path = storage_delete_response(mut storage, no_path_head, empty_body.view_of())
+        assert del_no_path.status == 400
+
+        // Guest session: authenticated but denied by the storage policy (403).
+        let guest_head = "DELETE /storage/files?filename=test/gone.txt HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${guest_token}\r\n\r\n"
+        let del_guest = storage_delete_response(mut storage, guest_head, empty_body.view_of())
+        assert del_guest.status == 403
+    }
+}
+
+@tag("postgres")
+test "postgres storage rejects CR-LF-NUL stored headers at upload and strips them at serve; guest upload denied 403" {
+    provide { std.sys.Host } {
+        let storage = sft_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = sft_new_uuid()?
+        defer sft_cleanup_app(mut storage, app_id.clone())
+        let user_id = sft_new_uuid()?
+        let guest_id = sft_new_uuid()?
+        let aid = pg.decode_uuid(app_id.clone())?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let _ = sft_q_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'files-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 741)?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
+        let token = "46799aab-7777-4888-9ddd-eeeeeeee0001"
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+        assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
+        let guest_token = "46799aab-7777-4888-9ddd-eeeeeeee0002"
+        assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
+
+        // Guest session: authenticated but denied by the storage policy
+        // (403, matching the guest download/delete denials; only the
+        // missing/invalid-token path stays 401).
+        let guest_body = std.bytes.Bytes.new()
+        guest_body.push_str("nope")
+        let guest_up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${guest_token}\r\npath: test/guest-upload.txt\r\ncontent-length: 4\r\n\r\n"
+        let guest_up = storage_upload_response(mut storage, guest_up_head, guest_body.view_of())
+        assert guest_up.status == 403
+        assert guest_up.body == "{\"error\":{\"message\":\"Unauthorized\"}}"
+
+        // A stored Content-Disposition with an interior bare LF would forge
+        // an extra header line on every download: the upload is rejected
+        // with 400 and nothing is persisted.
+        let evil_body = std.bytes.Bytes.new()
+        evil_body.push_str("evil")
+        let evil_up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/evil-header.txt\r\ncontent-disposition: attachment; filename=\"x.txt\"\nX-Injected: yes\r\ncontent-length: 4\r\n\r\n"
+        let evil_up = storage_upload_response(mut storage, evil_up_head, evil_body.view_of())
+        assert evil_up.status == 400
+        assert evil_up.body == "{\"error\":{\"message\":\"Invalid header characters in content-type or content-disposition\"}}"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 742)? == "0"
+
+        // Clean upload whose stored headers are then poisoned directly in
+        // the database (simulating a check bypass): the download response
+        // head must contain no injected header line.
+        let body = std.bytes.Bytes.new()
+        body.push_str("clean")
+        let up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/poison-me.txt\r\ncontent-type: text/plain\r\ncontent-disposition: attachment; filename=\"a.txt\"\r\ncontent-length: 5\r\n\r\n"
+        let up = storage_upload_response(mut storage, up_head, body.view_of())
+        assert up.status == 200
+        let parsed = std.json.Value.parse(up.body) catch { _ => std.json.Value.Null }
+        let data = json_get(parsed.clone(), "data") ?? std.json.Value.Null
+        let entity_id = json_str_field(data, "id") ?? ""
+        let location_id = json_str_field(data, "location-id") ?? ""
+        assert location_id.len() == 36
+        let entity_uuid = pg.decode_uuid(entity_id.clone())?
+        let poisoned_cd = "attachment; filename=\"a.txt\"\r\nX-Injected: yes"
+        let _ = sft_q_exec(mut storage, "UPDATE triples SET value=to_jsonb($1::text) WHERE app_id=$2::uuid AND entity_id=$3::uuid AND attr_id='${SYSTEM_FILES_CONTENT_DISPOSITION_ATTR}'::uuid", [pg.Param.text(poisoned_cd.clone()), pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 743)?
+        let poisoned_ct = "text/plain\r\nX-Evil: 1"
+        let _ = sft_q_exec(mut storage, "UPDATE triples SET value=to_jsonb($1::text) WHERE app_id=$2::uuid AND entity_id=$3::uuid AND attr_id='${SYSTEM_FILES_CONTENT_TYPE_ATTR}'::uuid", [pg.Param.text(poisoned_ct.clone()), pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 744)?
+
+        let target = "/storage/${app_id}/${location_id}"
+        let dl_head = "GET ${target} HTTP/1.1\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let dl = storage_download_response(mut storage, dl_head, target)
+        assert dl.status == 200
+        assert dl.content_type == poisoned_ct
+        let dl_status = dl.status
+        let dl_ct = dl.content_type
+        let got_cd = match dl.content_disposition { .Some(v) => v.clone(), .None => "".clone() }
+        assert got_cd == poisoned_cd
+
+        // The queued response head strips CR/LF/NUL from stored values, so
+        // the poisoned metadata cannot forge a header line.
+        let conns: Vec<Conn> = [Conn { raw: 0, token: 0, inbuf: std.bytes.Bytes.new(), outbuf: std.bytes.Bytes.new(), upgraded: false, session: Session.new("sft-head".clone()), closed: false, cleaned: false }]
+        let dl_cd_opt = dl.content_disposition
+        queue_http_bytes(mut conns, 0, dl_status, dl_ct, dl_cd_opt, dl.body.view_of())
+        let head_text = std.bytes.to_str(conns[0].outbuf.view_of()) catch { _ => "" }
+        let lines = head_text.split("\r\n")
+        assert lines.len() == 8
+        assert lines[0] == "HTTP/1.1 200 OK"
+        assert lines[1] == "Content-Type: text/plainX-Evil: 1"
+        assert lines[2] == "Content-Disposition: attachment; filename=\"a.txt\"X-Injected: yes"
+        assert lines[3] == "Content-Length: 5"
+        assert lines[4] == "Connection: close"
+        assert lines[5] == "Access-Control-Allow-Origin: *"
+        assert lines[6] == ""
+        assert lines[7] == "clean"
+    }
+}
