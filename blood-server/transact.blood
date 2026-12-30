@@ -300,13 +300,66 @@ priv fn apply_add_triple(mut db: AppDb, step: std.json.Value, now_ms: i64, merge
         NotFound {} => fail .BadStep { message: "value missing" }
     }
     let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
+    let resolved_value = resolve_triple_value(db, value)?
     let eid = resolve_or_create_lookup(mut db, lookup.clone(), aid.clone(), now_ms)?
     if merge {
-        let merged = merge_value(db, eid.clone(), aid.clone(), value)
+        let merged = merge_value(db, eid.clone(), aid.clone(), resolved_value)
         db.add_triple(eid, aid, merged, now_ms)?
     } else {
-        db.add_triple(eid, aid, value, now_ms)?
+        db.add_triple(eid, aid, resolved_value, now_ms)?
     }
+}
+
+priv fn fnv1a(seed: u64, s: str) -> u64 {
+    let h = seed
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = h.wrapping_mul(1099511628211)
+    }
+    h
+}
+
+priv fn new_lookup_uuid(lookup: std.json.Value) -> str {
+    let payload = lookup.encode()
+    let raw_hi = fnv1a(14695981039346656037, payload.clone())
+    let raw_lo = fnv1a(1099511628211, payload)
+    let hi = (raw_hi & 0xffffffffffff0fff) | 0x4000
+    let lo = (raw_lo & 0x3fffffffffffffff) | 0x8000000000000000
+    let u = std.Uuid { hi: hi, lo: lo }
+    u.text()
+}
+
+priv fn lookup_attr_id(lookup: std.json.Value) -> Option<str> {
+    if lookup.is_array() && lookup.len() == 2 {
+        let aid_v = lookup.at(0) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        match aid_v.as_str() {
+            .Some(s) => Option.Some(s.clone())
+            .None => Option.None<str>
+        }
+    } else {
+        Option.None<str>
+    }
+}
+
+priv fn resolve_triple_value(db: AppDb, value: std.json.Value) -> std.json.Value fails { ModelError } {
+    if value.is_array() && value.len() == 2 {
+        let aid_v = value.at(0) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        match aid_v.as_str() {
+            .Some(lookup_aid) => {
+                match db.attrs.lookup(lookup_aid.clone()) {
+                    .Some(_) => return json_str_value(resolve_lookup(db, value.clone())?)
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    value.clone()
 }
 
 priv fn resolve_or_create_lookup(mut db: AppDb, lookup: std.json.Value, aid: str, now_ms: i64) -> str fails { ModelError } {
@@ -317,14 +370,33 @@ priv fn resolve_or_create_lookup(mut db: AppDb, lookup: std.json.Value, aid: str
         resolve_lookup(db, lookup.clone())?
     } catch {
         ModelError.BadLookup { .. } => {
-            // Create a new entity for an unmatched lookup ref.
+            // Create a new entity for an unmatched lookup ref. A lookup on a
+            // non-id attribute gets a fresh UUID; the lookup attr/value is persisted.
+            let lookup_aid = lookup_attr_id(lookup.clone()) ?? fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
+            let lookup_val = lookup.at(1) catch {
+                NotFound {} => fail .BadLookup { message: "lookup value missing" }
+            }
+            let id_attr_opt = db.id_attr_for_attr(aid.clone())
+            let is_id_attr = false
+            match id_attr_opt.clone() {
+                .Some(id_attr) => {
+                    if id_attr.id == lookup_aid { is_id_attr = true }
+                }
+                .None => {}
+            }
             let eid = lookup_value_as_id(lookup.clone())
-            match db.id_attr_for_attr(aid.clone()) {
+            if !is_id_attr {
+                eid = new_lookup_uuid(lookup.clone())
+            }
+            match id_attr_opt {
                 .Some(id_attr) => {
                     let id_val = json_str_value(eid.clone())
                     db.add_triple(eid.clone(), id_attr.id, id_val, now_ms)?
                 }
                 .None => {}
+            }
+            if !is_id_attr {
+                db.add_triple(eid.clone(), lookup_aid, lookup_val, now_ms)?
             }
             eid
         }

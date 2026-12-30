@@ -378,3 +378,38 @@ test "create mode rejects attributes deleted in the same transaction" {
         assert db.attrs.lookup("gtitle").is_some()
     }
 }
+
+test "add-triple resolves lookup refs in both eid and value positions" {
+    let db = AppDb.new("app")
+    let setup = tx_json(r#"[
+        ["add-attr", {"id":"uid","value-type":"blob","cardinality":"one","forward-identity":["i1","users","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"uemail","value-type":"blob","cardinality":"one","forward-identity":["i2","users","email"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"uname","value-type":"blob","cardinality":"one","forward-identity":["i3","users","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i4","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gowner","value-type":"ref","cardinality":"one","forward-identity":["i5","goals","owner"],"unique?":false,"index?":false}],
+        ["add-triple", "u1", "uid", "u1"],
+        ["add-triple", "u1", "uemail", "a@example.com"],
+        ["add-triple", "g1", "gid", "g1"]
+    ]"#)
+    apply_tx_steps(mut db, setup, 1)?
+    let steps = tx_json(r#"[
+        ["add-triple", ["uemail","a@example.com"], "uid", ["uemail","a@example.com"]],
+        ["add-triple", "g1", "gowner", ["uemail","a@example.com"]],
+        ["add-triple", ["uemail","b@example.com"], "uname", "Bea"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 2)?
+    let ids = db.values_for("u1", "uid")
+    assert ids.len() == 1
+    assert (ids[0].as_str() ?? "") == "u1"
+    let owners = db.values_for("g1", "gowner")
+    assert owners.len() == 1
+    assert (owners[0].as_str() ?? "") == "u1"
+    let new_ids = db.entities_with_value("uemail", tx_json("\"b@example.com\""))
+    assert new_ids.len() == 1
+    let new_eid = new_ids[0].clone()
+    assert new_eid != "b@example.com"
+    assert new_eid.len() == 36
+    let names = db.values_for(new_eid, "uname")
+    assert names.len() == 1
+    assert (names[0].as_str() ?? "") == "Bea"
+}
