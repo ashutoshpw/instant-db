@@ -285,7 +285,7 @@ test "postgres failed plan rolls back all writes and maps constraint error" {
             attrs_upsert: [changed_attr.clone(), bad_attr.clone()],
             attrs_delete: [],
             triples_upsert: [],
-            triples_delete: [TripleKey { e: entity.clone(), a: attr_title.clone(), v: stopa.clone() }],
+            triples_delete: [TripleKey { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 1 }],
         }
         let failed = try {
             let _ = Storage.commit_plan(mut storage, aid.clone(), bad_plan)?

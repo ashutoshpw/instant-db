@@ -350,7 +350,7 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
                 match store.sync_subs.lookup(sid.clone()) {
                     .Some(sub) => {
                         if sub.app_id == session.app_id {
-                            let changes = sync_table_changes(attrs_after.clone(), sub.table.clone(), plan.clone(), tx_id)
+                            let changes = sync_table_changes(attrs_after.clone(), sub.table.clone(), plan.clone())
                             if changes.len() > 0 {
                                 let update = SyncTxUpdate { tx_id, changes }
                                 let log = sub.tx_log
@@ -1095,19 +1095,20 @@ priv fn sync_attr_in_table(attrs: Map<str, Attr>, attr_id: str, table: str) -> b
 
 // Triple-level changes one committed transaction contributes to a subscribed
 // table: plan upserts become `added`, plan deletes become `removed`, filtered
-// by the namespace's forward-identity etype. Triples are stamped with the
-// committing app tx id so the wire 4th component (`n`) is the tx id the
-// client uses for ordering and conflict resolution.
-priv fn sync_table_changes(attrs: Map<str, Attr>, table: str, plan: TransactionPlan, tx_id: i64) -> Vec<SyncTripleChange> {
+// by the namespace's forward-identity etype. Each change carries the stored
+// triple's `t` (created-at wall-clock ms, the same space the snapshot path
+// sends); the committing tx id stays on the sync-update-triples envelope
+// (`tx-id`), which is what the client uses for its watermark.
+priv fn sync_table_changes(attrs: Map<str, Attr>, table: str, plan: TransactionPlan) -> Vec<SyncTripleChange> {
     let changes: Vec<SyncTripleChange> = []
     for t in plan.triples_upsert {
         if sync_attr_in_table(attrs.clone(), t.a.clone(), table.clone()) {
-            changes.push(SyncTripleChange { added: true, triple: Triple { e: t.e.clone(), a: t.a.clone(), v: t.v.clone(), t: tx_id } })
+            changes.push(SyncTripleChange { added: true, triple: t.clone() })
         }
     }
     for k in plan.triples_delete {
         if sync_attr_in_table(attrs.clone(), k.a.clone(), table.clone()) {
-            changes.push(SyncTripleChange { added: false, triple: Triple { e: k.e.clone(), a: k.a.clone(), v: k.v.clone(), t: tx_id } })
+            changes.push(SyncTripleChange { added: false, triple: Triple { e: k.e.clone(), a: k.a.clone(), v: k.v.clone(), t: k.t } })
         }
     }
     changes

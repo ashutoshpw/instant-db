@@ -330,9 +330,11 @@ test "postgres init resolves the admin token and start-sync is admin-only" {
 // subscribing app pushes exactly one sync-update-triples frame to the
 // subscribing session only, carrying the add/retract diffs filtered to the
 // subscribed namespace with every triple's 4th component (`n`) equal to the
-// committed tx id; resync-table from the stale start-sync watermark replays
-// exactly that tx, an up-to-date watermark replays nothing and advances the
-// subscription watermark, and a bad token errors.
+// triple's stored created-at timestamp (never the committing tx id, which
+// stays only on the message envelope); resync-table from the stale start-sync
+// watermark replays exactly that tx with identical 4th components, an
+// up-to-date watermark replays nothing and advances the subscription
+// watermark, and a bad token errors.
 @tag("postgres")
 test "postgres transact pushes sync-update-triples to the subscriber and resync-table replays after the watermark" {
     provide { std.sys.Host } {
@@ -397,10 +399,22 @@ test "postgres transact pushes sync-update-triples to the subscriber and resync-
         assert sub_id.len() == 36
         assert token.len() == 36
 
+        // The snapshot's stored created-at timestamps anchor the 4th-component
+        // space: the seeded goal streams as the single sync-load-batch row.
+        let snap_parsed = std.json.Value.parse(r_start.replies[1]) ?? std.json.Value.Null
+        let snap_rows = json_get(snap_parsed.clone(), "join-rows") ?? std.json.Value.Null
+        assert snap_rows.is_array()
+        assert snap_rows.len() == 1
+        let snap_row = snap_rows.at(0) catch { NotFound {} => std.json.Value.Null }
+        // Each join-row is one entity's triple list: [ [e, a, v, t], ... ].
+        let snap_triple = snap_row.at(0) catch { NotFound {} => std.json.Value.Null }
+        let snap_t = (snap_triple.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+
         // (2) a second, plain session on the same app commits a transaction
         // touching goals (one add, one retract) and another namespace (tasks).
         // The push must carry exactly the goals diffs once, to the
-        // subscribing session only, stamped with the committed tx id.
+        // subscribing session only, each diff carrying the stored triple's
+        // created-at timestamp.
         let g2 = sync_test_new_uuid()?
         let t1 = sync_test_new_uuid()?
         let session2 = Session.new("sync-sess-b-tx")
@@ -415,7 +429,10 @@ test "postgres transact pushes sync-update-triples to the subscriber and resync-
             .Some(v) => v.as_i64() ?? -1,
             .None => -1,
         }
-        assert tx1 == seed.tx_id + 1
+        // Tx ids are opaque ordering tokens from a sequence shared across
+        // concurrently committing tests: require only that this tx lands
+        // after the seed, which is what the resync watermark filter needs.
+        assert tx1 > seed.tx_id
 
         assert r_tx.peer_messages.len() == 1
         let push = r_tx.peer_messages[0]
@@ -446,8 +463,11 @@ test "postgres transact pushes sync-update-triples to the subscriber and resync-
         assert ((tr_add.at(0) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == g2
         assert ((tr_add.at(1) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == attr_title
         assert ((tr_add.at(2) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == "fresh"
-        // `n` (the 4th component) is the committing app tx id.
-        assert ((tr_add.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1) == tx1
+        // `n` (the 4th component) is the triple's stored created-at, not the
+        // committing tx id: the added triple is stamped strictly above the
+        // snapshot's largest stored timestamp.
+        let n_add = (tr_add.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+        assert n_add > snap_t
         let c_rm = push_chs.at(1) catch { NotFound {} => std.json.Value.Null }
         assert (json_str_field(c_rm.clone(), "action") ?? "") == "removed"
         let tr_rm = json_get(c_rm.clone(), "triple") ?? std.json.Value.Null
@@ -456,7 +476,10 @@ test "postgres transact pushes sync-update-triples to the subscriber and resync-
         assert ((tr_rm.at(0) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == g1
         assert ((tr_rm.at(1) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == attr_title
         assert ((tr_rm.at(2) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == "seed"
-        assert ((tr_rm.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1) == tx1
+        // The retract carries the removed triple's own stored created-at —
+        // exactly the timestamp its snapshot row showed.
+        let n_rm = (tr_rm.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+        assert n_rm == snap_t
 
         // (3) resync-table with the stale start-sync watermark replays
         // exactly the committed tx with the same diffs.
@@ -479,8 +502,18 @@ test "postgres transact pushes sync-update-triples to the subscriber and resync-
         let r_chs = json_get(r_tx0.clone(), "changes") ?? std.json.Value.Null
         assert r_chs.is_array()
         assert r_chs.len() == 2
-        assert replay.contains("\"triple\":[\"${g2}\",\"${attr_title}\",\"fresh\",${i64_text(tx1)}]")
-        assert replay.contains("\"triple\":[\"${g1}\",\"${attr_title}\",\"seed\",${i64_text(tx1)}]")
+        // The replay must carry the same diffs as the original push, including
+        // identical stored created-at 4th components.
+        let r_c_add = r_chs.at(0) catch { NotFound {} => std.json.Value.Null }
+        let r_c_rm = r_chs.at(1) catch { NotFound {} => std.json.Value.Null }
+        let r_tr_add = json_get(r_c_add.clone(), "triple") ?? std.json.Value.Null
+        let r_tr_rm = json_get(r_c_rm.clone(), "triple") ?? std.json.Value.Null
+        let r_n_add = (r_tr_add.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+        let r_n_rm = (r_tr_rm.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+        assert r_n_add == n_add
+        assert r_n_rm == n_rm
+        assert replay.contains("\"triple\":[\"${g2}\",\"${attr_title}\",\"fresh\",${i64_text(n_add)}]")
+        assert replay.contains("\"triple\":[\"${g1}\",\"${attr_title}\",\"seed\",${i64_text(n_rm)}]")
         assert !replay.contains(attr_label.clone())
         assert !replay.contains(t1.clone())
 
