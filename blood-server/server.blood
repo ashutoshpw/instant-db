@@ -147,14 +147,14 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
         return
     }
     if !conns[idx].upgraded {
-        try_http(mut conns, idx)?
+        try_http(mut conns, idx, mut storage)?
     }
     if conns[idx].upgraded {
         drain_ws(mut store, mut conns, idx, mut storage)?
     }
 }
 
-priv fn try_http(mut conns: Vec<Conn>, idx: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let text = conns[idx].inbuf.to_str() ?? ""
     let split = text.find("\r\n\r\n") catch {
         std.NotFound {} => return
@@ -203,6 +203,112 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64) needs { std.sys.Clock } fails {
         let rest = if consumed < text.len() { text[consumed..text.len()] } else { "" }
         conns[idx].inbuf.clear()
         conns[idx].inbuf.push_str(rest)
+        return
+    }
+    if method == "POST" && path == "/admin/query" {
+        // Wait until the full JSON body has arrived before dispatching.
+        let content_len = content_length_or_zero(head)
+        let body_start = split + 4
+        // Saturating comparison: body_start + content_len could overflow
+        // for a hostile Content-Length header.
+        let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
+        if body_avail < content_len {
+            return
+        }
+        let body = text[body_start..body_start + content_len].clone()
+        let app_id = match header_value(head, "app-id") {
+            .Some(v) => Option.Some(v),
+            .None => query_param(target, "app_id"),
+        }
+        let response = admin_handle_query(mut storage, app_id, bearer_token(head), admin_impersonation_from_head(head), body)
+        queue_http_json(mut conns, idx, response.status, response.body)
+        conns[idx].closed = true
+        conns[idx].inbuf.clear()
+        return
+    }
+    if method == "POST" && path == "/admin/transact" {
+        // Wait until the full JSON body has arrived before dispatching.
+        let content_len = content_length_or_zero(head)
+        let body_start = split + 4
+        // Saturating comparison: body_start + content_len could overflow
+        // for a hostile Content-Length header.
+        let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
+        if body_avail < content_len {
+            return
+        }
+        let body = text[body_start..body_start + content_len].clone()
+        let app_id = match header_value(head, "app-id") {
+            .Some(v) => Option.Some(v),
+            .None => query_param(target, "app_id"),
+        }
+        let response = admin_handle_transact(mut storage, app_id, bearer_token(head), admin_impersonation_from_head(head), body)
+        queue_http_json(mut conns, idx, response.status, response.body)
+        conns[idx].closed = true
+        conns[idx].inbuf.clear()
+        return
+    }
+    if method == "POST" && path == "/admin/query_perms_check" {
+        // Wait until the full JSON body has arrived before dispatching.
+        let content_len = content_length_or_zero(head)
+        let body_start = split + 4
+        // Saturating comparison: body_start + content_len could overflow
+        // for a hostile Content-Length header.
+        let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
+        if body_avail < content_len {
+            return
+        }
+        let body = text[body_start..body_start + content_len].clone()
+        let app_id = match header_value(head, "app-id") {
+            .Some(v) => Option.Some(v),
+            .None => query_param(target, "app_id"),
+        }
+        let response = admin_handle_query_perms_check(mut storage, app_id, bearer_token(head), admin_impersonation_from_head(head), body)
+        queue_http_json(mut conns, idx, response.status, response.body)
+        conns[idx].closed = true
+        conns[idx].inbuf.clear()
+        return
+    }
+    if method == "POST" && path == "/admin/transact_perms_check" {
+        // Wait until the full JSON body has arrived before dispatching.
+        let content_len = content_length_or_zero(head)
+        let body_start = split + 4
+        // Saturating comparison: body_start + content_len could overflow
+        // for a hostile Content-Length header.
+        let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
+        if body_avail < content_len {
+            return
+        }
+        let body = text[body_start..body_start + content_len].clone()
+        let app_id = match header_value(head, "app-id") {
+            .Some(v) => Option.Some(v),
+            .None => query_param(target, "app_id"),
+        }
+        let response = admin_handle_transact_perms_check(mut storage, app_id, bearer_token(head), admin_impersonation_from_head(head), body)
+        queue_http_json(mut conns, idx, response.status, response.body)
+        conns[idx].closed = true
+        conns[idx].inbuf.clear()
+        return
+    }
+    if path == "/admin/schema" && (method == "GET" || method == "POST") {
+        if method == "POST" {
+            // Wait until the full JSON body has arrived before dispatching.
+            let content_len = content_length_or_zero(head)
+            let body_start = split + 4
+            // Saturating comparison: body_start + content_len could
+            // overflow for a hostile Content-Length header.
+            let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
+            if body_avail < content_len {
+                return
+            }
+        }
+        let app_id = match header_value(head, "app-id") {
+            .Some(v) => Option.Some(v),
+            .None => query_param(target, "app_id"),
+        }
+        let response = admin_handle_schema(mut storage, app_id, bearer_token(head))
+        queue_http_json(mut conns, idx, response.status, response.body)
+        conns[idx].closed = true
+        conns[idx].inbuf.clear()
         return
     }
     queue_http(mut conns, idx, 404, "not found")
@@ -390,6 +496,72 @@ priv fn queue_http(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
     out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     out.push_str(body)
     conns[idx].outbuf.push_bytes(out.view_of())
+}
+
+// JSON variant of queue_http for the admin API responses.
+priv fn queue_http_json(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
+    let reason = if status == 200 { "OK" } else { "Bad Request" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_str(u64_text(body.len()))
+    out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    out.push_str(body)
+    conns[idx].outbuf.push_bytes(out.view_of())
+}
+
+priv fn content_length_or_zero(head: str) -> u64 {
+    let v = header_value(head, "content-length") ?? return 0
+    std.num.parse_u64(v) catch { _ => 0 }
+}
+
+// "Authorization: Bearer <token>" - the scheme must match exactly.
+priv fn bearer_token(head: str) -> Option<str> {
+    let value = header_value(head, "authorization") ?? return .None
+    if value.len() < 7 { return .None }
+    if value[0..7] != "Bearer " { return .None }
+    .Some(value[7..value.len()].clone().trim())
+}
+
+// Impersonation headers set by @instantdb/admin's withImpersonation:
+// "as-email", "as-token" and "as-guest". "as-guest" matches the exact
+// lowercase string "true" (fail-closed; the official client always
+// sends exactly "true").
+priv fn admin_impersonation_from_head(head: str) -> AdminImpersonation {
+    let guest = match header_value(head, "as-guest") {
+        .Some(v) => {
+            if v == "true" {
+                Option.Some(v)
+            } else {
+                Option.None<str>
+            }
+        }
+        .None => Option.None<str>,
+    }
+    AdminImpersonation {
+        email: header_value(head, "as-email"),
+        token: header_value(head, "as-token"),
+        guest: guest,
+    }
+}
+
+// First occurrence of name in the request target's query string.
+priv fn query_param(target: str, name: str) -> Option<str> {
+    let qmark = target.find("?") ?? return .None
+    let query = target[qmark + 1..target.len()].clone()
+    let pairs = query.split("&")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i].clone()
+        let eq = pair.find("=") ?? {
+            i += 1
+            continue
+        }
+        if pair[0..eq] == name {
+            return .Some(pair[eq + 1..pair.len()].clone())
+        }
+        i += 1
+    }
+    Option.None<str>
 }
 
 priv fn path_only(target: str) -> str {

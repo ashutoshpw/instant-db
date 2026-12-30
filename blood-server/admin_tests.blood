@@ -1,0 +1,541 @@
+namespace instant_blood
+
+// Tests for the phase 3 step A admin API: token authentication and the
+// POST /admin/query plain object-tree response. Postgres-tagged tests run
+// against a real database (INSTANT_BLOOD_DB_URL) like the other storage tests.
+
+fn adm_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn adm_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn adm_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: adm_database_url() })?
+}
+
+fn adm_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail StorageError.Codec { message: "storage slot was empty" },
+    }
+}
+
+fn adm_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn adm_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn adm_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn adm_exec_slot(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = adm_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(adm_exec(mut s, sql, params, stmt)?)
+    } catch { e => .Err(e) }
+    adm_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_commit_slot(mut slot: Option<Storage>, app_id: str, plan: TransactionPlan) -> CommitResult needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = adm_take(mut slot)?
+    let res: Result<CommitResult, StorageError> = try {
+        .Ok(Storage.commit_plan(mut s, app_id, plan)?)
+    } catch { e => .Err(e) }
+    adm_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_cleanup_opt(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let s = adm_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(adm_exec(mut s, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 702)?)
+    } catch { e => .Err(e) }
+    adm_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_create_app(mut storage: Storage, app_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let _ = adm_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'adm-test')", [adm_uuid_param(app_id)?, adm_uuid_param(SYSTEM_CREATOR)?], 700)?
+}
+
+fn adm_create_app_slot(mut slot: Option<Storage>, app_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = adm_take(mut slot)?
+    let res: Result<bool, StorageError> = try {
+        .Ok({
+            adm_create_app(mut s, app_id)?
+            true
+        })
+    } catch { e => .Err(e) }
+    adm_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_uuid_param(value: str) -> pg.Param fails { StorageError } {
+    let u = try { pg.decode_uuid(value)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    pg.Param.uuid(u)
+}
+
+fn adm_invalid_body() -> str {
+    admin_invalid_token_body()
+}
+
+// Impersonation helpers matching @instantdb/admin's withImpersonation
+// (as-email / as-token / as-guest request headers).
+fn adm_imp_none() -> AdminImpersonation {
+    admin_impersonation_none()
+}
+
+fn adm_imp_email(email: str) -> AdminImpersonation {
+    AdminImpersonation { email: Option.Some(email.clone()), token: Option.None<str>, guest: Option.None<str> }
+}
+
+fn adm_imp_token(token: str) -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.Some(token.clone()), guest: Option.None<str> }
+}
+
+fn adm_imp_guest() -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.None<str>, guest: Option.Some("true".clone()) }
+}
+
+test "admin error bodies match the phase 3 contract exactly" {
+    assert adm_invalid_body() == "{\"type\":\"record-not-found\",\"message\":\"This admin token may be expired or invalid. Or you may have provided an incorrect app ID.\"}"
+    assert admin_error_json("boom", "bad") == "{\"type\":\"boom\",\"message\":\"bad\"}"
+}
+
+@tag("postgres")
+test "postgres admin query rejects missing identity bad tokens and malformed bodies" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 703)?
+        assert n == 1
+
+        let body_all = "{\"query\":{\"goal\":{}}}"
+        let exact_400 = adm_invalid_body()
+
+        // Missing app id and missing token.
+        let r = admin_handle_query(mut opt, Option.None<str>, Option.Some(token.clone()), adm_imp_none(), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_none(), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Valid uuid token that does not exist.
+        let wrong_token = adm_new_uuid()?
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(wrong_token.clone()), adm_imp_none(), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Valid token against an app id with no row.
+        let other_app = adm_new_uuid()?
+        let r = admin_handle_query(mut opt, Option.Some(other_app.clone()), Option.Some(token.clone()), adm_imp_none(), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Malformed uuid app id and token.
+        let r = admin_handle_query(mut opt, Option.Some("not-a-uuid".clone()), Option.Some(token.clone()), adm_imp_none(), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some("not-a-uuid".clone()), adm_imp_none(), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Token is app-scoped: app A's token fails on app B (separate row).
+        let app_b = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_b.clone())?
+        adm_create_app_slot(mut opt, app_b.clone())?
+        let r = admin_handle_query(mut opt, Option.Some(app_b.clone()), Option.Some(token.clone()), adm_imp_none(), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Malformed body and missing query key use the param-missing shape.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "not-json")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{}")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+
+        // A non-object query is rejected with the same shape.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":3}")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+    }
+}
+
+@tag("postgres")
+test "postgres admin transact commits steps then query reads them back" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 715)?
+        assert n == 1
+
+        let attr_id = adm_new_uuid()?
+        let ident_id = adm_new_uuid()?
+        let g1 = adm_new_uuid()?
+        let missing_attr = adm_new_uuid()?
+
+        // Create the attribute and one object through POST /admin/transact.
+        let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), tx_body)
+        assert r.status == 200
+        assert r.body.contains("\"tx-id\":")
+        assert !r.body.contains("\"tx-id\":\"")
+
+        // The committed object is readable through POST /admin/query.
+        let q_body = "{\"query\":{\"goal\":{}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), q_body)
+        assert r.status == 200
+        assert r.body.contains("\"goal\":[")
+        assert r.body.contains(g1.clone())
+        assert r.body.contains("ship")
+
+        // Invalid steps render the upstream-style error shape, not a crash.
+        let bad_body = "{\"steps\":[[\"add-triple\",\"${g1}\",\"${missing_attr}\",\"x\"]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), bad_body)
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"")
+        assert r.body.contains("\"message\":\"")
+
+        // Auth failures on transact use the exact invalid-token body.
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_none(), tx_body)
+        assert r.status == 400
+        assert r.body.contains("record-not-found")
+    }
+}
+
+@tag("postgres")
+test "postgres admin query returns a plain object tree for valid tokens" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 705)?
+        assert n == 1
+
+        let attr_goal_title = adm_new_uuid()?
+        let ident_goal_title = adm_new_uuid()?
+        let attr_goal_tasks = adm_new_uuid()?
+        let ident_goal_tasks = adm_new_uuid()?
+        let ident_task_goal = adm_new_uuid()?
+        let attr_task_title = adm_new_uuid()?
+        let ident_task_title = adm_new_uuid()?
+        let g1 = adm_new_uuid()?
+        let g2 = adm_new_uuid()?
+        let t1 = adm_new_uuid()?
+        let t2 = adm_new_uuid()?
+
+        let plan = TransactionPlan {
+            app_id: app_id.clone(),
+            attrs_upsert: [
+                Attr {
+                    id: attr_goal_title.clone(),
+                    value_type: .Blob,
+                    cardinality: .One,
+                    forward: Ident { id: ident_goal_title.clone(), etype: "goal".clone(), label: "title".clone() },
+                    reverse: .None,
+                    unique: false,
+                    index: true,
+                    required: false,
+                    inferred_types: [],
+                },
+                Attr {
+                    id: attr_goal_tasks.clone(),
+                    value_type: .Ref,
+                    cardinality: .Many,
+                    forward: Ident { id: ident_goal_tasks.clone(), etype: "goal".clone(), label: "tasks".clone() },
+                    reverse: Option.Some(Ident { id: ident_task_goal.clone(), etype: "task".clone(), label: "goal".clone() }),
+                    unique: false,
+                    index: false,
+                    required: false,
+                    inferred_types: [],
+                },
+                Attr {
+                    id: attr_task_title.clone(),
+                    value_type: .Blob,
+                    cardinality: .One,
+                    forward: Ident { id: ident_task_title.clone(), etype: "task".clone(), label: "title".clone() },
+                    reverse: .None,
+                    unique: false,
+                    index: false,
+                    required: false,
+                    inferred_types: [],
+                },
+            ],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: g1.clone(), a: attr_goal_title.clone(), v: std.json.Value.parse("\"First\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g2.clone(), a: attr_goal_title.clone(), v: std.json.Value.parse("\"Second\"") ?? std.json.Value.Null, t: 2 },
+                Triple { e: t1.clone(), a: attr_task_title.clone(), v: std.json.Value.parse("\"T1\"") ?? std.json.Value.Null, t: 3 },
+                Triple { e: t2.clone(), a: attr_task_title.clone(), v: std.json.Value.parse("\"T2\"") ?? std.json.Value.Null, t: 4 },
+                Triple { e: g1.clone(), a: attr_goal_tasks.clone(), v: std.json.Value.parse("\"${t1}\"") ?? std.json.Value.Null, t: 5 },
+                Triple { e: g1.clone(), a: attr_goal_tasks.clone(), v: std.json.Value.parse("\"${t2}\"") ?? std.json.Value.Null, t: 6 },
+            ],
+            triples_delete: [],
+        }
+        adm_commit_slot(mut opt, app_id.clone(), plan)?
+
+        // Flat query: root array, entity ids, blob titles, unqueried ref as uuids.
+        let body_all = "{\"query\":{\"goal\":{}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), body_all.clone())
+        assert r.status == 200
+        assert r.body.contains("\"goal\":[")
+        assert r.body.contains("\"title\":\"First\"")
+        assert r.body.contains("\"title\":\"Second\"")
+        assert r.body.contains(g1.clone())
+        assert r.body.contains(g2.clone())
+        let tasks_a = "\"tasks\":[\"${t1}\",\"${t2}\"]"
+        let tasks_b = "\"tasks\":[\"${t2}\",\"${t1}\"]"
+        assert r.body.contains(tasks_a) || r.body.contains(tasks_b)
+        // Plain object tree: no {data: ...} wrapper.
+        assert !r.body.contains("\"data\"")
+
+        // Nested query resolves tasks into child entity objects.
+        let nested = "{\"query\":{\"goal\":{\"tasks\":{}}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), nested)
+        assert r.status == 200
+        assert r.body.contains("\"tasks\":[{\"id\":\"")
+        assert r.body.contains("\"title\":\"T1\"")
+        assert r.body.contains("\"title\":\"T2\"")
+
+        // An etype with no entities yields an empty array.
+        let empty_q = "{\"query\":{\"nothing\":{}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), empty_q)
+        assert r.status == 200
+        assert r.body == "{\"nothing\":[]}"
+    }
+}
+
+@tag("postgres")
+test "postgres admin perm checks plan without committing and reject admin impersonation" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 716)?
+        assert n == 1
+
+        // Query perms check as an anonymous guest (as-guest header, no
+        // admin token) with no rules: all three keys are present and
+        // every check is default-allow.
+        let g1 = adm_new_uuid()?
+        let qp_body = "{\"query\":{\"goal\":{}}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), qp_body)
+        assert r.status == 200
+        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
+        assert r.body.contains("\"result\":{\"goal\":[]}")
+        assert r.body.contains("\"rule-wheres\":[]}")
+
+        // Transact perms check: the dry run reports a numeric tx id, every
+        // check ok, and nothing committed.
+        let attr_id = adm_new_uuid()?
+        let ident_id = adm_new_uuid()?
+        let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), tx_body)
+        assert r.status == 200
+        assert r.body.contains("\"tx-id\":")
+        assert !r.body.contains("\"tx-id\":\"")
+        assert r.body.contains("\"all-checks-ok?\":true")
+        assert r.body.contains("\"committed?\":false")
+        assert r.body.contains("[\"add-attr\",\"${attr_id}\",true]")
+        assert r.body.contains("[\"add-triple\",\"${g1}\",\"${attr_id}\",true]")
+
+        // Nothing was written: the planned object is absent via admin query.
+        let q_body = "{\"query\":{\"goal\":{}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), q_body)
+        assert r.status == 200
+        assert r.body == "{\"goal\":[]}"
+
+        // The admin principal is rejected on perm-check routes with the
+        // exact upstream error.
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body.contains("Cannot test perms as admin")
+        assert r.body.contains("\"type\":\"")
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"steps\":[[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}")
+        assert r.status == 400
+        assert r.body.contains("Cannot test perms as admin")
+
+        // No impersonation headers and no token is the exact invalid body.
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_none(), qp_body)
+        assert r.status == 400
+        assert r.body.contains("record-not-found")
+    }
+}
+
+@tag("postgres")
+test "postgres admin schema renders catalog and as-email/as-token/as-guest headers resolve" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 717)?
+        assert n == 1
+
+        // Seed one $users row with an email and a refresh token, then one
+        // app object with a blob attr so the schema has something to show.
+        let user_id = adm_new_uuid()?
+        let email = "imp-${app_id}@example.com"
+        let refresh = adm_new_uuid()?
+        let s = adm_take(mut opt)?
+        let ok = create_app_user(mut s, app_id.clone(), user_id.clone(), .Some(email.clone()), "user".clone(), .None)
+        let rhash = create_refresh_token(mut s, app_id.clone(), user_id.clone(), refresh.clone())
+        adm_restore(mut opt, move s)
+        assert ok
+        assert rhash.is_some()
+
+        let attr_id = adm_new_uuid()?
+        let ident_id = adm_new_uuid()?
+        let g1 = adm_new_uuid()?
+        let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), tx_body)
+        assert r.status == 200
+
+        // GET /admin/schema renders the upstream refs/blobs shape: the
+        // seeded etype and attr appear; refresh-token system attrs do not.
+        let r = admin_handle_schema(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()))
+        assert r.status == 200
+        assert r.body.contains("\"schema\":{\"refs\":{")
+        assert r.body.contains("\"blobs\":{")
+        let etype = SYSTEM_USERS_ETYPE
+        assert r.body.contains("\"${etype}\":{")
+        assert r.body.contains("\"goal\":{\"title\":{")
+        assert r.body.contains(attr_id.clone())
+        assert !r.body.contains("user_refresh_tokens")
+        let r = admin_handle_schema(mut opt, Option.Some(app_id.clone()), Option.Some(adm_new_uuid()?))
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+
+        // Impersonation matrix (header-based, matching
+        // @instantdb/admin's withImpersonation).
+
+        // as-email resolves the seeded user WITH an admin token and
+        // requires one: no token is the exact invalid body.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_email(email.clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains(g1.clone())
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_email(email.clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+
+        // as-token (a valid refresh token) needs NO authorization header
+        // and queries read as that user.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(refresh.clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains(g1.clone())
+
+        // A non-UUID as-token value is the malformed-param error shape.
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token("not-a-uuid".clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"malformed-param\"")
+
+        // as-guest needs NO authorization header: a guest query on an
+        // empty etype returns [] and a guest transact commits a
+        // guest-visible triple.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"widget\":{}}}")
+        assert r.status == 200
+        assert r.body == "{\"widget\":[]}"
+        let g2 = adm_new_uuid()?
+        let guest_tx = "{\"steps\":[[\"add-triple\",\"${g2}\",\"${attr_id}\",\"guest\"]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), guest_tx)
+        assert r.status == 200
+        assert r.body.contains("\"tx-id\":")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains(g2.clone())
+
+        // Precedence: as-token wins over as-email when both are set (an
+        // email-first resolution would fail on the unknown email). The
+        // admin token is required here because as-email is present.
+        let both = AdminImpersonation { email: Option.Some("nobody@example.com".clone()), token: Option.Some(refresh.clone()), guest: Option.None<str> }
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), both, "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains(g1.clone())
+
+        // as-email combined with as-guest and NO authorization header
+        // still requires the admin token: the exact invalid body, not
+        // the email user.
+        let both_guest = AdminImpersonation { email: Option.Some(email.clone()), token: Option.None<str>, guest: Option.Some("true".clone()) }
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, both_guest, "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+
+        // No headers: the admin principal. Without a token that is the
+        // exact invalid body; with one, plain query and transact work.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_none(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+
+        // Perm-check routes reject the admin principal with the exact
+        // upstream error; an impersonated perm check still works.
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body.contains("Cannot test perms as admin")
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
+
+        // Unresolvable principals use the param-missing error shape.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_email("nobody@example.com".clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+        let unknown_token = adm_new_uuid()?
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(unknown_token), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+    }
+}
