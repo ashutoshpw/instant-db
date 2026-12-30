@@ -71,6 +71,25 @@ fn auth_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> {
     }
 }
 
+// Compatibility policy: the minimum canonical upstream bootstrap may omit
+// attrs.deletion_marked_at and triples.deletion. Check column presence before
+// referencing optional columns; default to including the filters if the
+// capability lookup itself fails so lookups fail closed.
+fn auth_has_column(mut storage: Storage, table: str, column: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let rows = storage.conn.query(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name=$1 AND column_name=$2)",
+        [pg.Param.text(table), pg.Param.text(column)],
+        604,
+        .Auto,
+    ) catch {
+        _ => return true,
+    }
+    for row in rows.rows {
+        return auth_row_text(row, 0) == Option.Some("t".clone())
+    }
+    true
+}
+
 // Test/helper insertion of an app-scoped user as system-catalog triples.
 // Returns false on invalid ids, duplicate keys, or database errors so callers
 // fail closed.
@@ -99,7 +118,8 @@ pub fn create_app_user(
         .Some(value) => pg.Param.text(value),
         .None => pg.Param.null(),
     }
-    let sql = "INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,$2::uuid,a.id,to_jsonb(v.val),md5(to_jsonb(v.val)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM (VALUES ('${SYSTEM_USERS_ID_ATTR}'::uuid,$2::uuid::text),('${SYSTEM_USERS_EMAIL_ATTR}'::uuid,$3::text),('${SYSTEM_USERS_TYPE_ATTR}'::uuid,$4::text),('${SYSTEM_USERS_IMAGE_URL_ATTR}'::uuid,$5::text)) AS v(attr_id,val) JOIN attrs a ON a.id=v.attr_id AND a.deletion_marked_at IS NULL WHERE v.val IS NOT NULL"
+    let attr_deletion = if auth_has_column(mut storage, "attrs", "deletion_marked_at") { " AND a.deletion_marked_at IS NULL" } else { "" }
+    let sql = "INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,$2::uuid,a.id,to_jsonb(v.val),md5(to_jsonb(v.val)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM (VALUES ('${SYSTEM_USERS_ID_ATTR}'::uuid,$2::uuid::text),('${SYSTEM_USERS_EMAIL_ATTR}'::uuid,$3::text),('${SYSTEM_USERS_TYPE_ATTR}'::uuid,$4::text),('${SYSTEM_USERS_IMAGE_URL_ATTR}'::uuid,$5::text)) AS v(attr_id,val) JOIN attrs a ON a.id=v.attr_id${attr_deletion} WHERE v.val IS NOT NULL"
     let inserted = storage.conn.exec(
         sql,
         [pg.Param.uuid(aid), pg.Param.uuid(uid), email_param, pg.Param.text(user_type), image_param],
@@ -126,7 +146,9 @@ pub fn create_refresh_token(mut storage: Storage, app_id: str, user_id: str, tok
         .Some(value) => value,
         .None => return Option.None<str>,
     }
-    let sql = "WITH e AS (SELECT md5($3::text)::uuid AS id) INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,e.id,a.id,to_jsonb(v.val),md5(to_jsonb(v.val)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM e CROSS JOIN LATERAL (VALUES ('${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid,$3::text),('${SYSTEM_USER_REFRESH_TOKENS_ID_ATTR}'::uuid,e.id::text),('${SYSTEM_USER_REFRESH_TOKENS_USER_ATTR}'::uuid,$2::uuid::text)) AS v(attr_id,val) JOIN attrs a ON a.id=v.attr_id AND a.deletion_marked_at IS NULL WHERE EXISTS (SELECT 1 FROM triples u WHERE u.app_id=$1::uuid AND u.entity_id=$2::uuid AND u.attr_id='${SYSTEM_USERS_ID_ATTR}'::uuid AND NOT u.deletion)"
+    let attr_deletion = if auth_has_column(mut storage, "attrs", "deletion_marked_at") { " AND a.deletion_marked_at IS NULL" } else { "" }
+    let user_deletion = if auth_has_column(mut storage, "triples", "deletion") { " AND NOT u.deletion" } else { "" }
+    let sql = "WITH e AS (SELECT md5($3::text)::uuid AS id) INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,e.id,a.id,to_jsonb(v.val),md5(to_jsonb(v.val)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM e CROSS JOIN LATERAL (VALUES ('${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid,$3::text),('${SYSTEM_USER_REFRESH_TOKENS_ID_ATTR}'::uuid,e.id::text),('${SYSTEM_USER_REFRESH_TOKENS_USER_ATTR}'::uuid,$2::uuid::text)) AS v(attr_id,val) JOIN attrs a ON a.id=v.attr_id${attr_deletion} WHERE EXISTS (SELECT 1 FROM triples u WHERE u.app_id=$1::uuid AND u.entity_id=$2::uuid AND u.attr_id='${SYSTEM_USERS_ID_ATTR}'::uuid${user_deletion})"
     let inserted = storage.conn.exec(
         sql,
         [pg.Param.uuid(aid), pg.Param.uuid(uid), pg.Param.text(hashed.clone())],
@@ -150,7 +172,14 @@ pub fn resolve_refresh_token(mut storage: Storage, app_id: str, token: str) -> O
         .Some(value) => value,
         .None => return Option.None<User>,
     }
-    let sql = "SELECT uid.value #>> '{}',email.value #>> '{}',utype.value #>> '{}',image.value #>> '{}' FROM triples ht JOIN triples r ON r.app_id=ht.app_id AND r.entity_id=ht.entity_id AND r.attr_id='${SYSTEM_USER_REFRESH_TOKENS_USER_ATTR}'::uuid AND NOT r.deletion JOIN triples uid ON uid.app_id=ht.app_id AND uid.entity_id=(r.value #>> '{}')::uuid AND uid.attr_id='${SYSTEM_USERS_ID_ATTR}'::uuid AND NOT uid.deletion LEFT JOIN triples email ON email.app_id=ht.app_id AND email.entity_id=uid.entity_id AND email.attr_id='${SYSTEM_USERS_EMAIL_ATTR}'::uuid AND NOT email.deletion LEFT JOIN triples utype ON utype.app_id=ht.app_id AND utype.entity_id=uid.entity_id AND utype.attr_id='${SYSTEM_USERS_TYPE_ATTR}'::uuid AND NOT utype.deletion LEFT JOIN triples image ON image.app_id=ht.app_id AND image.entity_id=uid.entity_id AND image.attr_id='${SYSTEM_USERS_IMAGE_URL_ATTR}'::uuid AND NOT image.deletion WHERE ht.app_id=$1::uuid AND ht.attr_id='${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid AND ht.value=to_jsonb($2::text) AND NOT ht.deletion LIMIT 1"
+    let has_triple_deletion = auth_has_column(mut storage, "triples", "deletion")
+    let ht_del = if has_triple_deletion { " AND NOT ht.deletion" } else { "" }
+    let r_del = if has_triple_deletion { " AND NOT r.deletion" } else { "" }
+    let uid_del = if has_triple_deletion { " AND NOT uid.deletion" } else { "" }
+    let email_del = if has_triple_deletion { " AND NOT email.deletion" } else { "" }
+    let utype_del = if has_triple_deletion { " AND NOT utype.deletion" } else { "" }
+    let image_del = if has_triple_deletion { " AND NOT image.deletion" } else { "" }
+    let sql = "SELECT uid.value #>> '{}',email.value #>> '{}',utype.value #>> '{}',image.value #>> '{}' FROM triples ht JOIN triples r ON r.app_id=ht.app_id AND r.entity_id=ht.entity_id AND r.attr_id='${SYSTEM_USER_REFRESH_TOKENS_USER_ATTR}'::uuid${r_del} JOIN triples uid ON uid.app_id=ht.app_id AND uid.entity_id=(r.value #>> '{}')::uuid AND uid.attr_id='${SYSTEM_USERS_ID_ATTR}'::uuid${uid_del} LEFT JOIN triples email ON email.app_id=ht.app_id AND email.entity_id=uid.entity_id AND email.attr_id='${SYSTEM_USERS_EMAIL_ATTR}'::uuid${email_del} LEFT JOIN triples utype ON utype.app_id=ht.app_id AND utype.entity_id=uid.entity_id AND utype.attr_id='${SYSTEM_USERS_TYPE_ATTR}'::uuid${utype_del} LEFT JOIN triples image ON image.app_id=ht.app_id AND image.entity_id=uid.entity_id AND image.attr_id='${SYSTEM_USERS_IMAGE_URL_ATTR}'::uuid${image_del} WHERE ht.app_id=$1::uuid AND ht.attr_id='${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid AND ht.value=to_jsonb($2::text)${ht_del} LIMIT 1"
     let res = storage.conn.query(
         sql,
         [pg.Param.uuid(aid), pg.Param.text(hashed)],
