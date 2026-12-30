@@ -1,0 +1,891 @@
+namespace instant_blood
+
+// Phase 3 CEL permissions, task B: lexer + Pratt parser for the Blood CEL
+// subset (specs/phase3-cel-permissions.md, "CEL subset"). Produces the AST
+// consumed by the task C evaluator. Malformed syntax and every
+// "unsupported in v1" feature (ref(...), rateLimit, matches, string()/bytes()
+// conversions, has() with a non-field argument, unknown identifiers or
+// functions) fail with a CelError whose message names the offending feature.
+// There are no panics: every failure path is a returned error.
+//
+// Notes kept for later tasks:
+// - `timestamp(...)`, `cel.bind(...)` and member calls like `.getTime()`
+//   parse as ordinary calls; their special semantics live in task C. The
+//   parser only enforces cel.bind's 3-argument shape and string-literal name.
+// - Identifiers are accepted when they are one of the spec's bound variables
+//   (union across actions) or a name introduced by an enclosing cel.bind;
+//   anything else is rejected here so rules-put validation (task D) can
+//   surface it as a 400.
+
+pub enum CelError {
+    Lex { message: str },
+    Parse { message: str },
+    Unsupported { message: str },
+}
+
+pub enum TokKind {
+    Ident { name: str },
+    IntLit { value: i64 },
+    DoubleLit { value: f64 },
+    StrLit { value: str },
+    KwNull,
+    KwTrue,
+    KwFalse,
+    KwIn,
+    KwHas,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Colon,
+    Dot,
+    Question,
+    AmpAmp,
+    PipePipe,
+    Bang,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eof,
+}
+
+pub struct Token {
+    pub kind: TokKind,
+    pub pos: u64,
+}
+
+pub enum UnaryOp {
+    Not,
+    Neg,
+}
+
+pub enum BinOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    In,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+pub struct CelMapEntry {
+    pub key: Cel,
+    pub value: Cel,
+}
+
+pub enum Cel {
+    NullLit,
+    BoolLit { value: bool },
+    IntLit { value: i64 },
+    DoubleLit { value: f64 },
+    StrLit { value: str },
+    ListLit { items: Vec<Cel> },
+    MapLit { entries: Vec<CelMapEntry> },
+    Ident { name: str },
+    Member { obj: Cel, field: str },
+    Index { obj: Cel, index: Cel },
+    CallFn { name: str, args: Vec<Cel> },
+    CallMethod { obj: Cel, name: str, args: Vec<Cel> },
+    Has { operand: Cel },
+    Unary { op: UnaryOp, operand: Cel },
+    Binary { op: BinOp, left: Cel, right: Cel },
+    Ternary { cond: Cel, if_true: Cel, if_false: Cel },
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers. CEL grammar tokens are pure ASCII, so the lexer works on
+// bytes (`str.byte(i)`); string-literal contents are copied as raw slices so
+// multi-byte UTF-8 characters pass through untouched.
+// ---------------------------------------------------------------------------
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 0x30 && b <= 0x39
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x5f
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_digit(b) || is_ident_start(b)
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
+}
+
+// Renders a byte for an error message (printable ASCII verbatim, else '?').
+priv fn byte_text(b: u8) -> str {
+    if b >= 0x20 && b < 0x7f {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(b)
+        return out.to_str() ?? "?"
+    }
+    "?"
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+priv struct LexOut {
+    kind: TokKind,
+    next: u64,
+}
+
+pub fn cel_lex(src: str) -> Vec<Token> fails { CelError } {
+    let acc: Vec<Token> = []
+    lex_loop(mut acc, src, 0, src.len())?
+    acc
+}
+
+priv fn lex_loop(mut acc: Vec<Token>, src: str, i: u64, n: u64) -> () fails { CelError } {
+    if i >= n {
+        acc.push(Token { kind: TokKind.Eof, pos: n })
+        return ()
+    }
+    let c = src.byte(i)
+    if is_space(c) {
+        return lex_loop(mut acc, src, i + 1, n)?
+    }
+    if c == 0x2f && i + 1 < n && src.byte(i + 1) == 0x2f {
+        return lex_loop(mut acc, src, skip_line(src, i, n), n)?
+    }
+    let out = lex_one(src, i, n)?
+    acc.push(Token { kind: out.kind, pos: i })
+    lex_loop(mut acc, src, out.next, n)?
+}
+
+priv fn skip_line(src: str, i: u64, n: u64) -> u64 {
+    if i >= n {
+        return n
+    }
+    if src.byte(i) == 0x0a {
+        return i + 1
+    }
+    skip_line(src, i + 1, n)
+}
+
+priv fn lex_one(src: str, i: u64, n: u64) -> LexOut fails { CelError } {
+    let c = src.byte(i)
+    if c == 0x28 {
+        return LexOut { kind: TokKind.LParen, next: i + 1 }
+    }
+    if c == 0x29 {
+        return LexOut { kind: TokKind.RParen, next: i + 1 }
+    }
+    if c == 0x5b {
+        return LexOut { kind: TokKind.LBracket, next: i + 1 }
+    }
+    if c == 0x5d {
+        return LexOut { kind: TokKind.RBracket, next: i + 1 }
+    }
+    if c == 0x7b {
+        return LexOut { kind: TokKind.LBrace, next: i + 1 }
+    }
+    if c == 0x7d {
+        return LexOut { kind: TokKind.RBrace, next: i + 1 }
+    }
+    if c == 0x2c {
+        return LexOut { kind: TokKind.Comma, next: i + 1 }
+    }
+    if c == 0x3a {
+        return LexOut { kind: TokKind.Colon, next: i + 1 }
+    }
+    if c == 0x2e {
+        return LexOut { kind: TokKind.Dot, next: i + 1 }
+    }
+    if c == 0x3f {
+        return LexOut { kind: TokKind.Question, next: i + 1 }
+    }
+    if c == 0x27 {
+        return lex_string(src, i, n)?
+    }
+    if is_digit(c) {
+        return lex_number(src, i, n)?
+    }
+    if is_ident_start(c) {
+        return lex_ident(src, i, n)?
+    }
+    if c == 0x26 {
+        if i + 1 < n && src.byte(i + 1) == 0x26 {
+            return LexOut { kind: TokKind.AmpAmp, next: i + 2 }
+        }
+        fail .Lex { message: "unexpected character '${byte_text(c)}'" }
+    }
+    if c == 0x7c {
+        if i + 1 < n && src.byte(i + 1) == 0x7c {
+            return LexOut { kind: TokKind.PipePipe, next: i + 2 }
+        }
+        fail .Lex { message: "unexpected character '${byte_text(c)}'" }
+    }
+    if c == 0x3d {
+        if i + 1 < n && src.byte(i + 1) == 0x3d {
+            return LexOut { kind: TokKind.EqEq, next: i + 2 }
+        }
+        fail .Lex { message: "unexpected character '${byte_text(c)}'" }
+    }
+    if c == 0x21 {
+        if i + 1 < n && src.byte(i + 1) == 0x3d {
+            return LexOut { kind: TokKind.BangEq, next: i + 2 }
+        }
+        return LexOut { kind: TokKind.Bang, next: i + 1 }
+    }
+    if c == 0x3c {
+        if i + 1 < n && src.byte(i + 1) == 0x3d {
+            return LexOut { kind: TokKind.Le, next: i + 2 }
+        }
+        return LexOut { kind: TokKind.Lt, next: i + 1 }
+    }
+    if c == 0x3e {
+        if i + 1 < n && src.byte(i + 1) == 0x3d {
+            return LexOut { kind: TokKind.Ge, next: i + 2 }
+        }
+        return LexOut { kind: TokKind.Gt, next: i + 1 }
+    }
+    if c == 0x2b {
+        return LexOut { kind: TokKind.Plus, next: i + 1 }
+    }
+    if c == 0x2d {
+        return LexOut { kind: TokKind.Minus, next: i + 1 }
+    }
+    if c == 0x2a {
+        return LexOut { kind: TokKind.Star, next: i + 1 }
+    }
+    if c == 0x2f {
+        return LexOut { kind: TokKind.Slash, next: i + 1 }
+    }
+    if c == 0x25 {
+        return LexOut { kind: TokKind.Percent, next: i + 1 }
+    }
+    fail .Lex { message: "unexpected character '${byte_text(c)}'" }
+}
+
+priv fn scan_digits(src: str, i: u64, n: u64) -> u64 {
+    if i < n && is_digit(src.byte(i)) {
+        return scan_digits(src, i + 1, n)
+    }
+    i
+}
+
+priv fn scan_ident_end(src: str, i: u64, n: u64) -> u64 {
+    if i < n && is_ident_char(src.byte(i)) {
+        return scan_ident_end(src, i + 1, n)
+    }
+    i
+}
+
+priv fn scan_opt_exponent(src: str, i: u64, n: u64) -> u64 {
+    if i >= n {
+        return i
+    }
+    let c = src.byte(i)
+    if c != 0x65 && c != 0x45 {
+        return i
+    }
+    if i + 1 >= n {
+        return i
+    }
+    let c2 = src.byte(i + 1)
+    if c2 == 0x2b || c2 == 0x2d {
+        if i + 2 < n && is_digit(src.byte(i + 2)) {
+            return scan_digits(src, i + 2, n)
+        }
+        return i
+    }
+    if is_digit(c2) {
+        return scan_digits(src, i + 1, n)
+    }
+    i
+}
+
+priv fn lex_number(src: str, i: u64, n: u64) -> LexOut fails { CelError } {
+    let int_end = scan_digits(src, i, n)
+    if int_end < n && src.byte(int_end) == 0x2e && int_end + 1 < n && is_digit(src.byte(int_end + 1)) {
+        let frac_end = scan_digits(src, int_end + 1, n)
+        let end = scan_opt_exponent(src, frac_end, n)
+        let text = src[i..end].clone()
+        let value = std.num.parse_f64(text) catch { _ => fail .Lex { message: "invalid double literal" } }
+        return LexOut { kind: TokKind.DoubleLit { value }, next: end }
+    }
+    let exp_end = scan_opt_exponent(src, int_end, n)
+    if exp_end > int_end {
+        let text = src[i..exp_end].clone()
+        let value = std.num.parse_f64(text) catch { _ => fail .Lex { message: "invalid double literal" } }
+        return LexOut { kind: TokKind.DoubleLit { value }, next: exp_end }
+    }
+    let text = src[i..int_end].clone()
+    let value = std.num.parse_i64(text) catch { _ => fail .Lex { message: "integer literal out of range" } }
+    LexOut { kind: TokKind.IntLit { value }, next: int_end }
+}
+
+priv fn lex_ident(src: str, i: u64, n: u64) -> LexOut fails { CelError } {
+    let end = scan_ident_end(src, i, n)
+    let name = src[i..end].clone()
+    if name == "null" {
+        return LexOut { kind: TokKind.KwNull, next: end }
+    }
+    if name == "true" {
+        return LexOut { kind: TokKind.KwTrue, next: end }
+    }
+    if name == "false" {
+        return LexOut { kind: TokKind.KwFalse, next: end }
+    }
+    if name == "in" {
+        return LexOut { kind: TokKind.KwIn, next: end }
+    }
+    if name == "has" {
+        return LexOut { kind: TokKind.KwHas, next: end }
+    }
+    LexOut { kind: TokKind.Ident { name }, next: end }
+}
+
+priv fn scan_str_end(src: str, i: u64, n: u64) -> u64 fails { CelError } {
+    if i >= n {
+        fail .Lex { message: "unterminated string literal" }
+    }
+    let c = src.byte(i)
+    if c == 0x27 {
+        return i
+    }
+    if c == 0x0a {
+        fail .Lex { message: "unterminated string literal (newline in string)" }
+    }
+    if c == 0x5c {
+        if i + 1 >= n {
+            fail .Lex { message: "unterminated string literal" }
+        }
+        return scan_str_end(src, i + 2, n)?
+    }
+    scan_str_end(src, i + 1, n)?
+}
+
+// Copies the literal's characters (runs between escapes as raw slices, so
+// UTF-8 passes through) decoding only \' and \\.
+priv fn decode_str(mut out: std.bytes.Bytes, src: str, i: u64, end: u64) -> () fails { CelError } {
+    if i >= end {
+        return ()
+    }
+    if src.byte(i) == 0x5c {
+        if i + 1 >= end {
+            fail .Lex { message: "unterminated string literal" }
+        }
+        let e = src.byte(i + 1)
+        if e == 0x27 {
+            out.push_str("'")
+            return decode_str(mut out, src, i + 2, end)?
+        }
+        if e == 0x5c {
+            out.push_str("\\")
+            return decode_str(mut out, src, i + 2, end)?
+        }
+        fail .Lex { message: "unsupported string escape '${byte_text(e)}'" }
+    }
+    let j = scan_plain_end(src, i, end)
+    out.push_str(src[i..j].clone())
+    decode_str(mut out, src, j, end)?
+}
+
+priv fn scan_plain_end(src: str, i: u64, end: u64) -> u64 {
+    if i < end && src.byte(i) != 0x5c {
+        return scan_plain_end(src, i + 1, end)
+    }
+    i
+}
+
+priv fn lex_string(src: str, i: u64, n: u64) -> LexOut fails { CelError } {
+    let end = scan_str_end(src, i + 1, n)?
+    let out = std.bytes.Bytes.new()
+    decode_str(mut out, src, i + 1, end)?
+    let value = out.to_str() ?? ""
+    LexOut { kind: TokKind.StrLit { value }, next: end + 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Parser (Pratt, purely functional: position is threaded through ParseOut)
+// ---------------------------------------------------------------------------
+
+priv struct ParseOut {
+    expr: Cel,
+    pos: u64,
+}
+
+priv struct ArgsOut {
+    args: Vec<Cel>,
+    pos: u64,
+}
+
+priv struct EntriesOut {
+    entries: Vec<CelMapEntry>,
+    pos: u64,
+}
+
+pub fn cel_parse(src: str) -> Cel fails { CelError } {
+    let tokens = cel_lex(src)?
+    let out = p_ternary(tokens, 0)?
+    match p_kind(tokens, out.pos) {
+        .Eof => {},
+        _ => fail .Parse { message: "unexpected input after expression" },
+    }
+    let expr = out.expr
+    cel_check(expr, [])?
+    expr
+}
+
+priv fn p_kind(tokens: Vec<Token>, pos: u64) -> TokKind {
+    tokens[pos].kind.clone()
+}
+
+// Ternary is the lowest-precedence form; the condition is parsed at the ||
+// level, and both branches are full ternary expressions (right-assoc chains).
+priv fn p_ternary(tokens: Vec<Token>, pos: u64) -> ParseOut fails { CelError } {
+    let cond = p_binary(tokens, pos, 1)?
+    match p_kind(tokens, cond.pos) {
+        .Question => {
+            let if_true = p_ternary(tokens, cond.pos + 1)?
+            match p_kind(tokens, if_true.pos) {
+                .Colon => {},
+                _ => fail .Parse { message: "expected ':' in ternary expression" },
+            }
+            let if_false = p_ternary(tokens, if_true.pos + 1)?
+            ParseOut { expr: Cel.Ternary { cond: cond.expr, if_true: if_true.expr, if_false: if_false.expr }, pos: if_false.pos }
+        },
+        _ => cond,
+    }
+}
+
+// Binary operators, left-associative. Binding-power levels (low to high):
+// || =1, && =2, == != in =3, < <= > >= =4, + - =5, * / % =6.
+priv fn p_binary(tokens: Vec<Token>, pos: u64, min_bp: u64) -> ParseOut fails { CelError } {
+    let lhs = p_unary(tokens, pos)?
+    p_binary_loop(tokens, lhs, min_bp)?
+}
+
+priv fn p_binary_loop(tokens: Vec<Token>, move lhs: ParseOut, min_bp: u64) -> ParseOut fails { CelError } {
+    let k = p_kind(tokens, lhs.pos)
+    let bp = bin_lbp(k)
+    if bp > 0 && bp >= min_bp {
+        let rhs = p_binary(tokens, lhs.pos + 1, bp + 1)?
+        let merged = ParseOut { expr: Cel.Binary { op: bin_op(k)?, left: lhs.expr, right: rhs.expr }, pos: rhs.pos }
+        return p_binary_loop(tokens, merged, min_bp)?
+    }
+    lhs
+}
+
+priv fn bin_lbp(k: TokKind) -> u64 {
+    match k {
+        .PipePipe => 1
+        .AmpAmp => 2
+        .EqEq => 3
+        .BangEq => 3
+        .KwIn => 3
+        .Lt => 4
+        .Le => 4
+        .Gt => 4
+        .Ge => 4
+        .Plus => 5
+        .Minus => 5
+        .Star => 6
+        .Slash => 6
+        .Percent => 6
+        _ => 0
+    }
+}
+
+priv fn bin_op(k: TokKind) -> BinOp fails { CelError } {
+    match k {
+        .PipePipe => BinOp.Or
+        .AmpAmp => BinOp.And
+        .EqEq => BinOp.Eq
+        .BangEq => BinOp.Ne
+        .KwIn => BinOp.In
+        .Lt => BinOp.Lt
+        .Le => BinOp.Le
+        .Gt => BinOp.Gt
+        .Ge => BinOp.Ge
+        .Plus => BinOp.Add
+        .Minus => BinOp.Sub
+        .Star => BinOp.Mul
+        .Slash => BinOp.Div
+        .Percent => BinOp.Mod
+        _ => fail .Parse { message: "internal error: not a binary operator" }
+    }
+}
+
+priv fn p_unary(tokens: Vec<Token>, pos: u64) -> ParseOut fails { CelError } {
+    match p_kind(tokens, pos) {
+        .Bang => {
+            let operand = p_unary(tokens, pos + 1)?
+            ParseOut { expr: Cel.Unary { op: UnaryOp.Not, operand: operand.expr }, pos: operand.pos }
+        },
+        .Minus => {
+            let operand = p_unary(tokens, pos + 1)?
+            ParseOut { expr: Cel.Unary { op: UnaryOp.Neg, operand: operand.expr }, pos: operand.pos }
+        },
+        _ => p_postfix(tokens, pos)?,
+    }
+}
+
+// Postfix chain: member access m.f, indexing m[e], calls f(...) / x.f(...).
+priv fn p_postfix(tokens: Vec<Token>, pos: u64) -> ParseOut fails { CelError } {
+    let prim = p_primary(tokens, pos)?
+    p_postfix_loop(tokens, prim)?
+}
+
+priv fn p_postfix_loop(tokens: Vec<Token>, move cur: ParseOut) -> ParseOut fails { CelError } {
+    match p_kind(tokens, cur.pos) {
+        .Dot => {
+            match p_kind(tokens, cur.pos + 1) {
+                .Ident { name } => {
+                    match p_kind(tokens, cur.pos + 2) {
+                        .LParen => {
+                            let args = p_call_args(tokens, cur.pos + 2)?
+                            let called = ParseOut { expr: Cel.CallMethod { obj: cur.expr, name: name, args: args.args }, pos: args.pos }
+                            p_postfix_loop(tokens, called)?
+                        },
+                        _ => {
+                            let member = ParseOut { expr: Cel.Member { obj: cur.expr, field: name }, pos: cur.pos + 2 }
+                            p_postfix_loop(tokens, member)?
+                        },
+                    }
+                },
+                _ => fail .Parse { message: "expected field name after '.'" },
+            }
+        },
+        .LBracket => {
+            let index = p_ternary(tokens, cur.pos + 1)?
+            match p_kind(tokens, index.pos) {
+                .RBracket => {},
+                _ => fail .Parse { message: "expected ']' after index expression" },
+            }
+            let indexed = ParseOut { expr: Cel.Index { obj: cur.expr, index: index.expr }, pos: index.pos + 1 }
+            p_postfix_loop(tokens, indexed)?
+        },
+        .LParen => {
+            match cur.expr {
+                .Ident { name } => {
+                    let args = p_call_args(tokens, cur.pos)?
+                    let called = ParseOut { expr: Cel.CallFn { name: name, args: args.args }, pos: args.pos }
+                    p_postfix_loop(tokens, called)?
+                },
+                _ => fail .Parse { message: "unexpected '(' (only named functions can be called)" },
+            }
+        },
+        _ => cur,
+    }
+}
+
+priv fn p_call_args(tokens: Vec<Token>, lparen: u64) -> ArgsOut fails { CelError } {
+    match p_kind(tokens, lparen + 1) {
+        .RParen => ArgsOut { args: [], pos: lparen + 2 },
+        _ => {
+            let out: Vec<Cel> = []
+            let cur = lparen + 1
+            let done = false
+            let result_pos = lparen + 1
+            while !done {
+                let arg = p_ternary(tokens, cur)?
+                out.push(arg.expr)
+                match p_kind(tokens, arg.pos) {
+                    .Comma => { cur = arg.pos + 1 },
+                    .RParen => {
+                        done = true
+                        result_pos = arg.pos + 1
+                    },
+                    _ => fail .Parse { message: "expected ',' or ')' after argument" },
+                }
+            }
+            ArgsOut { args: out, pos: result_pos }
+        },
+    }
+}
+
+priv fn p_primary(tokens: Vec<Token>, pos: u64) -> ParseOut fails { CelError } {
+    match p_kind(tokens, pos) {
+        .IntLit { value } => ParseOut { expr: Cel.IntLit { value }, pos: pos + 1 },
+        .DoubleLit { value } => ParseOut { expr: Cel.DoubleLit { value }, pos: pos + 1 },
+        .StrLit { value } => ParseOut { expr: Cel.StrLit { value }, pos: pos + 1 },
+        .KwTrue => ParseOut { expr: Cel.BoolLit { value: true }, pos: pos + 1 },
+        .KwFalse => ParseOut { expr: Cel.BoolLit { value: false }, pos: pos + 1 },
+        .KwNull => ParseOut { expr: Cel.NullLit, pos: pos + 1 },
+        .Ident { name } => ParseOut { expr: Cel.Ident { name }, pos: pos + 1 },
+        .KwHas => p_has(tokens, pos)?,
+        .LParen => {
+            let inner = p_ternary(tokens, pos + 1)?
+            match p_kind(tokens, inner.pos) {
+                .RParen => {},
+                _ => fail .Parse { message: "expected ')'" },
+            }
+            ParseOut { expr: inner.expr, pos: inner.pos + 1 }
+        },
+        .LBracket => {
+            match p_kind(tokens, pos + 1) {
+                .RBracket => ParseOut { expr: Cel.ListLit { items: [] }, pos: pos + 2 },
+                _ => {
+                    let acc: Vec<Cel> = []
+                    let items = p_list_items(tokens, pos + 1)?
+                    ParseOut { expr: Cel.ListLit { items: items.args }, pos: items.pos }
+                },
+            }
+        },
+        .LBrace => {
+            match p_kind(tokens, pos + 1) {
+                .RBrace => ParseOut { expr: Cel.MapLit { entries: [] }, pos: pos + 2 },
+                _ => {
+                    let acc: Vec<CelMapEntry> = []
+                    let entries = p_map_entries(tokens, pos + 1)?
+                    ParseOut { expr: Cel.MapLit { entries: entries.entries }, pos: entries.pos }
+                },
+            }
+        },
+        .Eof => fail .Parse { message: "unexpected end of input" },
+        _ => fail .Parse { message: "unexpected token at position ${std.text.show(pos)}" },
+    }
+}
+
+// has(...) parses to a Has node; the argument-shape check (must be a field
+// selection) happens with the other unsupported-feature checks.
+priv fn p_has(tokens: Vec<Token>, pos: u64) -> ParseOut fails { CelError } {
+    match p_kind(tokens, pos + 1) {
+        .LParen => {},
+        _ => fail .Parse { message: "expected '(' after has" },
+    }
+    match p_kind(tokens, pos + 2) {
+        .RParen => fail .Unsupported { message: "unsupported function: has (argument must be a field selection)" },
+        _ => {},
+    }
+    let arg = p_ternary(tokens, pos + 2)?
+    match p_kind(tokens, arg.pos) {
+        .RParen => {},
+        _ => fail .Parse { message: "expected ')' after has argument" },
+    }
+    ParseOut { expr: Cel.Has { operand: arg.expr }, pos: arg.pos + 1 }
+}
+
+priv fn p_list_items(tokens: Vec<Token>, pos: u64) -> ArgsOut fails { CelError } {
+    let out: Vec<Cel> = []
+    let cur = pos
+    let done = false
+    let result_pos = pos
+    while !done {
+        let item = p_ternary(tokens, cur)?
+        out.push(item.expr)
+        match p_kind(tokens, item.pos) {
+            .Comma => { cur = item.pos + 1 },
+            .RBracket => {
+                done = true
+                result_pos = item.pos + 1
+            },
+            _ => fail .Parse { message: "expected ',' or ']' in list literal" },
+        }
+    }
+    ArgsOut { args: out, pos: result_pos }
+}
+
+priv fn p_map_entries(tokens: Vec<Token>, pos: u64) -> EntriesOut fails { CelError } {
+    let out: Vec<CelMapEntry> = []
+    let cur = pos
+    let done = false
+    let result_pos = pos
+    while !done {
+        // Keys are parsed below the ternary level (a ':' would be ambiguous).
+        let key = p_binary(tokens, cur, 1)?
+        match p_kind(tokens, key.pos) {
+            .Colon => {},
+            _ => fail .Parse { message: "expected ':' in map literal" },
+        }
+        let value = p_ternary(tokens, key.pos + 1)?
+        out.push(CelMapEntry { key: key.expr, value: value.expr })
+        match p_kind(tokens, value.pos) {
+            .Comma => { cur = value.pos + 1 },
+            .RBrace => {
+                done = true
+                result_pos = value.pos + 1
+            },
+            _ => fail .Parse { message: "expected ',' or '}' in map literal" },
+        }
+    }
+    EntriesOut { entries: out, pos: result_pos }
+}
+
+// ---------------------------------------------------------------------------
+// Unsupported-feature checks
+// ---------------------------------------------------------------------------
+
+priv fn known_cel_vars() -> Vec<str> {
+    ["data", "newData", "linkedData", "actions", "auth", "ruleParams", "request"]
+}
+
+priv fn in_str_list(names: Vec<str>, i: u64, s: str) -> bool {
+    if i >= names.len() {
+        return false
+    }
+    if names[i] == s {
+        return true
+    }
+    in_str_list(names, i + 1, s)
+}
+
+priv fn is_known_ident(name: str, binds: Vec<str>) -> bool {
+    if in_str_list(known_cel_vars(), 0, name) {
+        return true
+    }
+    in_str_list(binds, 0, name)
+}
+
+// Builds binds + extra as a fresh Vec.
+priv fn binds_with(names: Vec<str>, extra: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < names.len() {
+        out.push(names[i].clone())
+        i += 1
+    }
+    out.push(extra.clone())
+    out
+}
+
+// Rejects every "unsupported in v1" feature with an error naming it, and
+// checks identifiers against the bound variables plus cel.bind-introduced
+// names. Pure walk, no panics.
+priv fn cel_check(expr: Cel, binds: Vec<str>) -> () fails { CelError } {
+    match expr {
+        .NullLit => {},
+        .BoolLit { value: _ } => {},
+        .IntLit { value: _ } => {},
+        .DoubleLit { value: _ } => {},
+        .StrLit { value: _ } => {},
+        .Ident { name } => {
+            if !is_known_ident(name, binds) {
+                fail .Unsupported { message: "unsupported identifier: ${name}" }
+            }
+        },
+        .Member { obj, field: _ } => cel_check(obj, binds)?,
+        .Index { obj, index } => {
+            cel_check(obj, binds)?
+            cel_check(index, binds)?
+        },
+        .ListLit { items } => cel_check_args(items, 0, binds)?,
+        .MapLit { entries } => cel_check_entries(entries, 0, binds)?,
+        .CallFn { name, args } => cel_check_call(name, args, binds)?,
+        .CallMethod { obj, name, args } => cel_check_method(obj, name, args, binds)?,
+        .Has { operand } => {
+            match operand {
+                .Member { obj, field: _ } => cel_check(obj, binds)?,
+                _ => fail .Unsupported { message: "unsupported function: has (argument must be a field selection)" },
+            }
+        },
+        .Unary { op: _, operand } => cel_check(operand, binds)?,
+        .Binary { op: _, left, right } => {
+            cel_check(left, binds)?
+            cel_check(right, binds)?
+        },
+        .Ternary { cond, if_true, if_false } => {
+            cel_check(cond, binds)?
+            cel_check(if_true, binds)?
+            cel_check(if_false, binds)?
+        },
+    }
+}
+
+priv fn cel_check_args(args: Vec<Cel>, i: u64, binds: Vec<str>) -> () fails { CelError } {
+    if i >= args.len() {
+        return ()
+    }
+    cel_check(args[i], binds)?
+    cel_check_args(args, i + 1, binds)?
+}
+
+priv fn cel_check_entries(entries: Vec<CelMapEntry>, i: u64, binds: Vec<str>) -> () fails { CelError } {
+    if i >= entries.len() {
+        return ()
+    }
+    cel_check(entries[i].key, binds)?
+    cel_check(entries[i].value, binds)?
+    cel_check_entries(entries, i + 1, binds)?
+}
+
+priv fn cel_check_call(name: str, args: Vec<Cel>, binds: Vec<str>) -> () fails { CelError } {
+    if name == "ref" {
+        fail .Unsupported { message: "unsupported function: ref" }
+    }
+    if name == "rateLimit" {
+        fail .Unsupported { message: "unsupported function: rateLimit" }
+    }
+    if name == "matches" {
+        fail .Unsupported { message: "unsupported function: matches" }
+    }
+    if name == "string" {
+        fail .Unsupported { message: "unsupported function: string" }
+    }
+    if name == "bytes" {
+        fail .Unsupported { message: "unsupported function: bytes" }
+    }
+    if name == "has" {
+        fail .Unsupported { message: "unsupported function: has (argument must be a field selection)" }
+    }
+    if name == "size" || name == "timestamp" {
+        cel_check_args(args, 0, binds)?
+        return ()
+    }
+    fail .Unsupported { message: "unsupported function: ${name}" }
+}
+
+priv fn cel_check_method(obj: Cel, name: str, args: Vec<Cel>, binds: Vec<str>) -> () fails { CelError } {
+    match obj {
+        .Ident { name: n } => {
+            if n == "cel" {
+                check_cel_bind(name, args, binds)?
+                return ()
+            }
+        },
+        _ => {},
+    }
+    if name == "matches" {
+        fail .Unsupported { message: "unsupported function: matches" }
+    }
+    if name == "contains" || name == "startsWith" || name == "endsWith" || name == "getTime" {
+        cel_check(obj, binds)?
+        cel_check_args(args, 0, binds)?
+        return ()
+    }
+    fail .Unsupported { message: "unsupported function: ${name}" }
+}
+
+// cel.bind(name, expr, body): exactly 3 arguments, name a string literal.
+// The body sees the bound name; the initializer is evaluated in the outer
+// scope (upstream cel.bind semantics), so only the body extends the known
+// identifier set.
+priv fn check_cel_bind(name: str, args: Vec<Cel>, binds: Vec<str>) -> () fails { CelError } {
+    if name != "bind" {
+        fail .Unsupported { message: "unsupported function: cel.${name}" }
+    }
+    if args.len() != 3 {
+        fail .Unsupported { message: "unsupported function: cel.bind (requires exactly 3 arguments)" }
+    }
+    let bind_name = match args[0] {
+        .StrLit { value } => value
+        _ => fail .Unsupported { message: "unsupported function: cel.bind (name must be a string literal)" }
+    }
+    cel_check(args[1], binds)?
+    cel_check(args[2], binds_with(binds, bind_name))?
+}

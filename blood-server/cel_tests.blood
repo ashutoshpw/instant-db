@@ -1,0 +1,376 @@
+namespace instant_blood
+
+// Tests for the CEL permissions stream task B: the cel.blood lexer + Pratt
+// parser. Seeds a rules row through rules_put, parses the stored allow
+// expressions back out of the row's code JSON, and asserts AST shape and
+// operator precedence; then exercises unsupported-feature compile errors
+// (each message names the feature) and malformed-syntax failures (error, not
+// crash). Postgres-tagged like the other storage tests.
+
+fn cle_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn cle_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn cle_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: cle_database_url() })?
+}
+
+fn cle_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail StorageError.Codec { message: "storage slot was empty" },
+    }
+}
+
+fn cle_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn cle_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn cle_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn cle_exec_slot(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cle_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(cle_exec(mut s, sql, params, stmt)?)
+    } catch { e => .Err(e) }
+    cle_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn cle_cleanup_opt(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let s = cle_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(cle_exec(mut s, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 760)?)
+    } catch { e => .Err(e) }
+    cle_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+fn cle_uuid_param(value: str) -> pg.Param fails { StorageError } {
+    let u = try { pg.decode_uuid(value)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    pg.Param.uuid(u)
+}
+
+fn cle_create_app_slot(mut slot: Option<Storage>, app_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cle_take(mut slot)?
+    let res: Result<bool, StorageError> = try {
+        .Ok({
+            let _ = cle_exec(mut s, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'cle-test')", [cle_uuid_param(app_id.clone())?, cle_uuid_param(SYSTEM_CREATOR)?], 761)?
+            true
+        })
+    } catch { e => .Err(e) }
+    cle_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+fn cle_put_slot(mut slot: Option<Storage>, app_id: str, code: std.json.Value) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cle_take(mut slot)?
+    let res: Result<RulesRow, StorageError> = try {
+        .Ok(rules_put(mut s, app_id.clone(), code)?)
+    } catch { e => .Err(e) }
+    cle_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser test helpers
+// ---------------------------------------------------------------------------
+
+fn cle_try_parse(src: str) -> Result<Cel, CelError> {
+    try {
+        .Ok(cel_parse(src)?)
+    } catch { e => .Err(e) }
+}
+
+fn cel_error_message(e: CelError) -> str {
+    match e {
+        .Lex { message } => message.clone()
+        .Parse { message } => message.clone()
+        .Unsupported { message } => message.clone()
+    }
+}
+
+fn cle_expect_ok(src: str) {
+    match cle_try_parse(src) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+fn cle_expect_error(src: str, want: str) {
+    match cle_try_parse(src) {
+        .Ok(_) => assert false
+        .Err(e) => assert cel_error_message(e) == want
+    }
+}
+
+fn cle_expect_shape(src: str, want: str) {
+    match cle_try_parse(src) {
+        .Ok(e) => assert cle_shape(e) == want
+        .Err(_) => assert false
+    }
+}
+
+// Reads code[etype].allow[action] as a string, mirroring the resolution
+// chain's first hops.
+fn cle_allow_expr(code: std.json.Value, etype: str, action: str) -> Option<str> {
+    match json_get(code, etype) {
+        .None => .None
+        .Some(block) => match json_get(block, "allow") {
+            .None => .None
+            .Some(allow) => json_str_field(allow, action)
+        }
+    }
+}
+
+fn cle_bin_text(op: BinOp) -> str {
+    match op {
+        .Or => "||"
+        .And => "&&"
+        .Eq => "=="
+        .Ne => "!="
+        .In => "in"
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Mod => "%"
+    }
+}
+
+// Renders the AST as a fully parenthesized prefix string so precedence and
+// associativity are visible in one equality assert.
+fn cle_shape_into(mut out: std.bytes.Bytes, e: Cel) {
+    match e {
+        .NullLit => out.push_str("null")
+        .BoolLit { value } => out.push_str(std.text.show(value))
+        .IntLit { value } => out.push_str(std.text.show(value))
+        .DoubleLit { value } => out.push_str(std.text.show(value))
+        .StrLit { value } => {
+            out.push_str("(str ")
+            out.push_str(value)
+            out.push_str(")")
+        }
+        .ListLit { items } => {
+            out.push_str("(list")
+            let i: u64 = 0
+            while i < items.len() {
+                out.push_str(" ")
+                cle_shape_into(mut out, items[i])
+                i += 1
+            }
+            out.push_str(")")
+        }
+        .MapLit { entries } => {
+            out.push_str("(map")
+            let i: u64 = 0
+            while i < entries.len() {
+                out.push_str(" ")
+                cle_shape_into(mut out, entries[i].key)
+                out.push_str(" ")
+                cle_shape_into(mut out, entries[i].value)
+                i += 1
+            }
+            out.push_str(")")
+        }
+        .Ident { name } => {
+            out.push_str("(id ")
+            out.push_str(name)
+            out.push_str(")")
+        }
+        .Member { obj, field } => {
+            out.push_str("(member ")
+            cle_shape_into(mut out, obj)
+            out.push_str(" ")
+            out.push_str(field)
+            out.push_str(")")
+        }
+        .Index { obj, index } => {
+            out.push_str("(index ")
+            cle_shape_into(mut out, obj)
+            out.push_str(" ")
+            cle_shape_into(mut out, index)
+            out.push_str(")")
+        }
+        .CallFn { name, args } => {
+            out.push_str("(call ")
+            out.push_str(name)
+            cle_shape_args(mut out, args)
+        }
+        .CallMethod { obj, name, args } => {
+            out.push_str("(method ")
+            cle_shape_into(mut out, obj)
+            out.push_str(" ")
+            out.push_str(name)
+            cle_shape_args(mut out, args)
+        }
+        .Has { operand } => {
+            out.push_str("(has ")
+            cle_shape_into(mut out, operand)
+            out.push_str(")")
+        }
+        .Unary { op, operand } => {
+            match op {
+                .Not => out.push_str("(not "),
+                .Neg => out.push_str("(neg "),
+            }
+            cle_shape_into(mut out, operand)
+            out.push_str(")")
+        }
+        .Binary { op, left, right } => {
+            out.push_str("(")
+            out.push_str(cle_bin_text(op))
+            out.push_str(" ")
+            cle_shape_into(mut out, left)
+            out.push_str(" ")
+            cle_shape_into(mut out, right)
+            out.push_str(")")
+        }
+        .Ternary { cond, if_true, if_false } => {
+            out.push_str("(?: ")
+            cle_shape_into(mut out, cond)
+            out.push_str(" ")
+            cle_shape_into(mut out, if_true)
+            out.push_str(" ")
+            cle_shape_into(mut out, if_false)
+            out.push_str(")")
+        }
+    }
+}
+
+fn cle_shape_args(mut out: std.bytes.Bytes, args: Vec<Cel>) {
+    let i: u64 = 0
+    while i < args.len() {
+        out.push_str(" ")
+        cle_shape_into(mut out, args[i])
+        i += 1
+    }
+    out.push_str(")")
+}
+
+fn cle_shape(e: Cel) -> str {
+    let out = std.bytes.Bytes.new()
+    cle_shape_into(mut out, e)
+    out.to_str() ?? ""
+}
+
+@tag("postgres")
+test "postgres cel parses stored rules allow expressions with precedence and rejects unsupported and malformed input" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(cle_open_storage()?)
+        defer cle_close_opt(move opt)
+        let app_id = cle_new_uuid()?
+        defer cle_cleanup_opt(mut opt, app_id.clone())?
+        cle_create_app_slot(mut opt, app_id.clone())?
+
+        // Seed a rules row whose allow expressions cover precedence, member
+        // chains, calls, binds, has, lists and maps; then parse them back out
+        // of the stored row.
+        let code_text = "{\"$$default\":{\"allow\":{\"$$default\":\"auth.id != null && data.id == auth.id || 1 + 2 * 3 >= 7\"}},\"$$users\":{\"allow\":{\"create\":\"cel.bind('aid', auth.id, has(data.a) ? {'id': aid, 'tags': ['x', 'y']} : {})\"}},\"$$files\":{\"allow\":{\"view\":\"request.time != null && timestamp('2026-01-01T00:00:00Z').getTime() > 0 ? size(data.s) : data.arr[0]\"}}}"
+        let code = std.json.Value.parse(code_text) ?? std.json.Value.Null
+        let row = cle_put_slot(mut opt, app_id.clone(), code)?
+        assert row.version == 0
+
+        // allow.$default: && binds tighter than ||, * tighter than +, and the
+        // >= comparison takes the whole arithmetic sum as its left side.
+        let view_expr = cle_allow_expr(row.code, "$$default", "$$default")
+        match view_expr {
+            .None => assert false
+            .Some(src) => cle_expect_shape(src, "(|| (&& (!= (member (id auth) id) null) (== (member (id data) id) (member (id auth) id))) (>= (+ 1 (* 2 3)) 7))")
+        }
+
+        // allow.create: cel.bind introduces its name for the body only, and
+        // map/list literals with string keys parse inside a ternary branch.
+        let create_expr = cle_allow_expr(row.code, "$$users", "create")
+        match create_expr {
+            .None => assert false
+            .Some(src) => cle_expect_shape(src, "(method (id cel) bind (str aid) (member (id auth) id) (?: (has (member (id data) a)) (map (str id) (id aid) (str tags) (list (str x) (str y))) (map)))")
+        }
+
+        // allow.view: postfix chains on call results, method calls, indexing
+        // and the size/timestamp/getTime builtins.
+        let files_expr = cle_allow_expr(row.code, "$$files", "view")
+        match files_expr {
+            .None => assert false
+            .Some(src) => cle_expect_shape(src, "(?: (&& (!= (member (id request) time) null) (> (method (call timestamp (str 2026-01-01T00:00:00Z)) getTime) 0)) (call size (member (id data) s)) (index (member (id data) arr) 0))")
+        }
+
+        // Ternary chains associate to the right.
+        cle_expect_shape("1 > 0 ? 'a' : 2 > 0 ? 'b' : 'c'", "(?: (> 1 0) (str a) (?: (> 2 0) (str b) (str c)))")
+
+        // Expressions inside the supported subset parse cleanly.
+        cle_expect_ok("data.x['y'].startsWith('a')")
+        cle_expect_ok("!false && -1 < 2 || true ? 1 : 2")
+        cle_expect_ok("{'k': {'inner': [1, 2.5, null]}}['k'].inner[0] == 1")
+        cle_expect_ok("size('abc') == 3")
+        cle_expect_ok("'it\\'s a \\\\ test' != null")
+        cle_expect_ok("cel.bind('aid', auth.id, aid == data.id)")
+
+        // Every unsupported-in-v1 feature is a compile error naming it.
+        cle_expect_error("ref(data.x)", "unsupported function: ref")
+        cle_expect_error("rateLimit('r')", "unsupported function: rateLimit")
+        cle_expect_error("data.x.matches('a')", "unsupported function: matches")
+        cle_expect_error("string(1)", "unsupported function: string")
+        cle_expect_error("data.s.string()", "unsupported function: string")
+        cle_expect_error("bytes('a')", "unsupported function: bytes")
+        cle_expect_error("has(1 + 2)", "unsupported function: has (argument must be a field selection)")
+        cle_expect_error("has()", "unsupported function: has (argument must be a field selection)")
+        cle_expect_error("has(data)", "unsupported function: has (argument must be a field selection)")
+        cle_expect_error("ghost", "unsupported identifier: ghost")
+        cle_expect_error("cel.bind('aid', auth.id, other == data.id)", "unsupported identifier: other")
+        cle_expect_error("nope(1)", "unsupported function: nope")
+        cle_expect_error("data.bogus(1)", "unsupported function: bogus")
+        cle_expect_error("cel.bind('a', 1)", "unsupported function: cel.bind (requires exactly 3 arguments)")
+        cle_expect_error("cel.bind(1, 2, 3)", "unsupported function: cel.bind (name must be a string literal)")
+        cle_expect_error("cel.map('x')", "unsupported function: cel.map")
+
+        // Malformed syntax fails with a parse/lex error instead of crashing.
+        cle_expect_error("(1 + 2", "expected ')'")
+        cle_expect_error("1 +", "unexpected end of input")
+        cle_expect_error("1 2", "unexpected input after expression")
+        cle_expect_error("1 (2)", "unexpected '(' (only named functions can be called)")
+        cle_expect_error("'abc", "unterminated string literal")
+        cle_expect_error("'a\\zb'", "unsupported string escape 'z'")
+        cle_expect_error("(1 ? 2)", "expected ':' in ternary expression")
+        cle_expect_error("&", "unexpected character '&'")
+        cle_expect_error("}", "unexpected token at position 0")
+        cle_expect_error("[1, 2", "expected ',' or ']' in list literal")
+        cle_expect_error("{1}", "expected ':' in map literal")
+        cle_expect_error("data.", "expected field name after '.'")
+        cle_expect_error("has(data.x", "expected ')' after has argument")
+    }
+}
