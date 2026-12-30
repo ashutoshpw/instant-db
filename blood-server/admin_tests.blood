@@ -1,0 +1,286 @@
+namespace instant_blood
+
+// Tests for the phase 3 step A admin API: token authentication and the
+// POST /admin/query plain object-tree response. Postgres-tagged tests run
+// against a real database (INSTANT_BLOOD_DB_URL) like the other storage tests.
+
+fn adm_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn adm_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn adm_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: adm_database_url() })?
+}
+
+fn adm_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail StorageError.Codec { message: "storage slot was empty" },
+    }
+}
+
+fn adm_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn adm_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn adm_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn adm_exec_slot(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = adm_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(adm_exec(mut s, sql, params, stmt)?)
+    } catch { e => .Err(e) }
+    adm_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_commit_slot(mut slot: Option<Storage>, app_id: str, plan: TransactionPlan) -> CommitResult needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = adm_take(mut slot)?
+    let res: Result<CommitResult, StorageError> = try {
+        .Ok(Storage.commit_plan(mut s, app_id, plan)?)
+    } catch { e => .Err(e) }
+    adm_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_cleanup_opt(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let s = adm_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(adm_exec(mut s, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 702)?)
+    } catch { e => .Err(e) }
+    adm_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_create_app(mut storage: Storage, app_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let _ = adm_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'adm-test')", [adm_uuid_param(app_id)?, adm_uuid_param(SYSTEM_CREATOR)?], 700)?
+}
+
+fn adm_create_app_slot(mut slot: Option<Storage>, app_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = adm_take(mut slot)?
+    let res: Result<bool, StorageError> = try {
+        .Ok({
+            adm_create_app(mut s, app_id)?
+            true
+        })
+    } catch { e => .Err(e) }
+    adm_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_uuid_param(value: str) -> pg.Param fails { StorageError } {
+    let u = try { pg.decode_uuid(value)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    pg.Param.uuid(u)
+}
+
+fn adm_invalid_body() -> str {
+    admin_invalid_token_body()
+}
+
+test "admin error bodies match the phase 3 contract exactly" {
+    assert adm_invalid_body() == "{\"type\":\"record-not-found\",\"message\":\"This admin token may be expired or invalid. Or you may have provided an incorrect app ID.\"}"
+    assert admin_error_json("boom", "bad") == "{\"type\":\"boom\",\"message\":\"bad\"}"
+}
+
+@tag("postgres")
+test "postgres admin query rejects missing identity bad tokens and malformed bodies" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 703)?
+        assert n == 1
+
+        let body_all = "{\"query\":{\"goal\":{}}}"
+        let exact_400 = adm_invalid_body()
+
+        // Missing app id and missing token.
+        let r = admin_handle_query(mut opt, Option.None<str>, Option.Some(token.clone()), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Valid uuid token that does not exist.
+        let wrong_token = adm_new_uuid()?
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(wrong_token.clone()), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Valid token against an app id with no row.
+        let other_app = adm_new_uuid()?
+        let r = admin_handle_query(mut opt, Option.Some(other_app.clone()), Option.Some(token.clone()), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Malformed uuid app id and token.
+        let r = admin_handle_query(mut opt, Option.Some("not-a-uuid".clone()), Option.Some(token.clone()), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some("not-a-uuid".clone()), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Token is app-scoped: app A's token fails on app B (separate row).
+        let app_b = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_b.clone())?
+        adm_create_app_slot(mut opt, app_b.clone())?
+        let r = admin_handle_query(mut opt, Option.Some(app_b.clone()), Option.Some(token.clone()), body_all.clone())
+        assert r.status == 400
+        assert r.body == exact_400
+
+        // Malformed body and missing query key use the param-missing shape.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "not-json")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{}")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+
+        // A non-object query is rejected with the same shape.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{\"query\":3}")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+    }
+}
+
+@tag("postgres")
+test "postgres admin query returns a plain object tree for valid tokens" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 705)?
+        assert n == 1
+
+        let attr_goal_title = adm_new_uuid()?
+        let ident_goal_title = adm_new_uuid()?
+        let attr_goal_tasks = adm_new_uuid()?
+        let ident_goal_tasks = adm_new_uuid()?
+        let ident_task_goal = adm_new_uuid()?
+        let attr_task_title = adm_new_uuid()?
+        let ident_task_title = adm_new_uuid()?
+        let g1 = adm_new_uuid()?
+        let g2 = adm_new_uuid()?
+        let t1 = adm_new_uuid()?
+        let t2 = adm_new_uuid()?
+
+        let plan = TransactionPlan {
+            app_id: app_id.clone(),
+            attrs_upsert: [
+                Attr {
+                    id: attr_goal_title.clone(),
+                    value_type: .Blob,
+                    cardinality: .One,
+                    forward: Ident { id: ident_goal_title.clone(), etype: "goal".clone(), label: "title".clone() },
+                    reverse: .None,
+                    unique: false,
+                    index: true,
+                    required: false,
+                    inferred_types: [],
+                },
+                Attr {
+                    id: attr_goal_tasks.clone(),
+                    value_type: .Ref,
+                    cardinality: .Many,
+                    forward: Ident { id: ident_goal_tasks.clone(), etype: "goal".clone(), label: "tasks".clone() },
+                    reverse: Option.Some(Ident { id: ident_task_goal.clone(), etype: "task".clone(), label: "goal".clone() }),
+                    unique: false,
+                    index: false,
+                    required: false,
+                    inferred_types: [],
+                },
+                Attr {
+                    id: attr_task_title.clone(),
+                    value_type: .Blob,
+                    cardinality: .One,
+                    forward: Ident { id: ident_task_title.clone(), etype: "task".clone(), label: "title".clone() },
+                    reverse: .None,
+                    unique: false,
+                    index: false,
+                    required: false,
+                    inferred_types: [],
+                },
+            ],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: g1.clone(), a: attr_goal_title.clone(), v: std.json.Value.parse("\"First\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g2.clone(), a: attr_goal_title.clone(), v: std.json.Value.parse("\"Second\"") ?? std.json.Value.Null, t: 2 },
+                Triple { e: t1.clone(), a: attr_task_title.clone(), v: std.json.Value.parse("\"T1\"") ?? std.json.Value.Null, t: 3 },
+                Triple { e: t2.clone(), a: attr_task_title.clone(), v: std.json.Value.parse("\"T2\"") ?? std.json.Value.Null, t: 4 },
+                Triple { e: g1.clone(), a: attr_goal_tasks.clone(), v: std.json.Value.parse("\"${t1}\"") ?? std.json.Value.Null, t: 5 },
+                Triple { e: g1.clone(), a: attr_goal_tasks.clone(), v: std.json.Value.parse("\"${t2}\"") ?? std.json.Value.Null, t: 6 },
+            ],
+            triples_delete: [],
+        }
+        adm_commit_slot(mut opt, app_id.clone(), plan)?
+
+        // Flat query: root array, entity ids, blob titles, unqueried ref as uuids.
+        let body_all = "{\"query\":{\"goal\":{}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), body_all.clone())
+        assert r.status == 200
+        assert r.body.contains("\"goal\":[")
+        assert r.body.contains("\"title\":\"First\"")
+        assert r.body.contains("\"title\":\"Second\"")
+        assert r.body.contains(g1.clone())
+        assert r.body.contains(g2.clone())
+        let tasks_a = "\"tasks\":[\"${t1}\",\"${t2}\"]"
+        let tasks_b = "\"tasks\":[\"${t2}\",\"${t1}\"]"
+        assert r.body.contains(tasks_a) || r.body.contains(tasks_b)
+        // Plain object tree: no {data: ...} wrapper.
+        assert !r.body.contains("\"data\"")
+
+        // Nested query resolves tasks into child entity objects.
+        let nested = "{\"query\":{\"goal\":{\"tasks\":{}}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), nested)
+        assert r.status == 200
+        assert r.body.contains("\"tasks\":[{\"id\":\"")
+        assert r.body.contains("\"title\":\"T1\"")
+        assert r.body.contains("\"title\":\"T2\"")
+
+        // An etype with no entities yields an empty array.
+        let empty_q = "{\"query\":{\"nothing\":{}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), empty_q)
+        assert r.status == 200
+        assert r.body == "{\"nothing\":[]}"
+    }
+}

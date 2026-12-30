@@ -1,0 +1,336 @@
+namespace instant_blood
+
+// Phase 3 app-admin HTTP API (step A). App admin tokens are matched against
+// app_admin_tokens by both token and app id; POST /admin/query evaluates
+// InstaQL and renders the plain object tree expected by @instantdb/admin
+// (no {data} wrapper). Every authentication failure - missing identity,
+// missing token, malformed uuid, unknown pair or storage error - renders
+// the exact upstream record-not-found body with status 400.
+
+pub struct AdminResponse {
+    pub status: u64,
+    pub body: str,
+}
+
+priv enum QueryOutcome {
+    Invalid,
+    StorageFail,
+    Bad { message: str },
+    Ready { body: str },
+}
+
+pub fn admin_error_json(error_type: str, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    json_escape_into(mut out, error_type)
+    out.push_str(",\"message\":")
+    json_escape_into(mut out, message)
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+pub fn admin_invalid_token_body() -> str {
+    admin_error_json("record-not-found", "This admin token may be expired or invalid. Or you may have provided an incorrect app ID.")
+}
+
+priv fn admin_param_response(message: str) -> AdminResponse {
+    AdminResponse { status: 400, body: admin_error_json("param-missing", message) }
+}
+
+priv fn admin_discard_storage_option(move storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match storage {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+// Admin tokens are plain uuids stored in app_admin_tokens; both the token
+// and the app id must match a row. Malformed uuids and storage failures
+// simply fail verification (the caller renders the exact invalid body).
+pub fn verify_admin_token(mut storage: Storage, app_id: str, token: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let app_uuid = pg.decode_uuid(app_id) catch { _ => return false }
+    let token_uuid = pg.decode_uuid(token) catch { _ => return false }
+    let rows = storage.conn.query("SELECT 1 FROM app_admin_tokens WHERE token=$1 AND app_id=$2 LIMIT 1", [pg.Param.uuid(token_uuid), pg.Param.uuid(app_uuid)], 701, .Auto) catch { _ => return false }
+    rows.rows.len() > 0
+}
+
+// Entry point for POST /admin/query. `storage` is borrowed and restored so
+// the server loop keeps its connection; nothing here consumes it.
+pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let token_v = match token {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let q = match json_get(parsed, "query") {
+        .Some(v) => v,
+        .None => return admin_param_response("The query param is missing."),
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    let outcome = admin_run_query(mut s, app_id_v, token_v, q)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    match outcome {
+        .Invalid => invalid,
+        .StorageFail => invalid,
+        .Bad { message } => admin_param_response(message),
+        .Ready { body } => AdminResponse { status: 200, body: body },
+    }
+}
+
+// Storage failures collapse into .StorageFail so the caller renders the
+// exact record-not-found body; malformed queries produce .Bad with a
+// human-readable message.
+priv fn admin_run_query(mut s: Storage, app_id: str, token: str, q: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
+    if !verify_admin_token(mut s, app_id.clone(), token) {
+        return .Invalid
+    }
+    let loaded = Storage.load_app(mut s, app_id) catch { _ => return .StorageFail }
+    let db = match loaded {
+        .Some(snapshot) => AppDb.from_snapshot(snapshot),
+        .None => return .Invalid,
+    }
+    let output = eval_query_with_page_info(db, q) catch {
+        e => return .Bad { message: query_error_message(e) }
+    }
+    .Ready { body: admin_object_tree_json(db, q, output) }
+}
+
+// Renders the plain InstaQL object tree: one key per top-level etype in
+// query order, each mapping to the array of its matching entity objects.
+priv fn admin_object_tree_json(db: AppDb, q: std.json.Value, output: QueryOutput) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7b)
+    let wrote: u64 = 0
+    match q {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let etype = keys[i].clone()
+                let form = values[i].clone()
+                let ids = admin_root_ids(db, output.triples, etype.clone())
+                if wrote > 0 { out.push_byte(0x2c) }
+                json_escape_into(mut out, etype.clone())
+                out.push_byte(0x3a)
+                out.push_str(admin_entities_json(db, etype.clone(), form.clone(), ids))
+                wrote += 1
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+priv fn admin_ids_has(list: Vec<str>, s: str) -> bool {
+    for item in list {
+        if item == s { return true }
+    }
+    false
+}
+
+// Root entity ids are the subjects of output triples whose attr is owned by
+// the etype (forward ident). Self-referencing queries that nest the same
+// etype under itself may surface linked children as roots in step A.
+priv fn admin_root_ids(db: AppDb, triples: Vec<Triple>, etype: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in triples {
+        match db.attrs.lookup(t.a.clone()) {
+            .Some(attr) => {
+                if attr.forward.etype == etype && !admin_ids_has(out, t.e.clone()) {
+                    out.push(t.e.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn admin_entities_json(db: AppDb, etype: str, form: std.json.Value, ids: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let i: u64 = 0
+    while i < ids.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        out.push_str(admin_entity_json(db, etype.clone(), ids[i].clone(), form.clone()))
+        i += 1
+    }
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+// Builds one entity object: the id, every forward attr of the etype present
+// on the entity (blob values verbatim, unqueried refs as raw uuid strings,
+// queried refs as arrays of child objects) plus reverse labels that the
+// form queries as child objects.
+priv fn admin_entity_json(db: AppDb, etype: str, eid: str, form: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7b)
+    out.push_str("\"id\":")
+    json_escape_into(mut out, eid.clone())
+    let wrote: u64 = 1
+    for t in db.triples_for_entity(eid.clone()) {
+        match db.attrs.lookup(t.a.clone()) {
+            .Some(attr) => {
+                if attr.forward.etype == etype {
+                    let label = attr.forward.label.clone()
+                    let values = admin_dedup_values(db.values_for(eid.clone(), attr.id.clone()))
+                    if wrote > 0 { out.push_byte(0x2c) }
+                    json_escape_into(mut out, label.clone())
+                    out.push_byte(0x3a)
+                    match attr.value_type {
+                        .Ref => {
+                            if admin_form_has_key(form.clone(), label.clone()) {
+                                out.push_str(admin_child_entities_json(db, admin_fwd_child_etype(label.clone(), attr.clone()), admin_child_form(form.clone(), label.clone()), values))
+                            } else {
+                                out.push_str(admin_values_json(values, false))
+                            }
+                        }
+                        .Blob => {
+                            out.push_str(admin_values_json(values, attr.cardinality is .One))
+                        }
+                    }
+                    wrote += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    // Reverse labels appear only when queried (upstream resolves them via
+    // child nodes; unqueried reverse links are omitted from the object).
+    let attr_ids = db.attrs.keys()
+    for aid in attr_ids {
+        match db.attrs.lookup(aid.clone()) {
+            .Some(attr) => {
+                match attr.reverse {
+                    .Some(rev) => {
+                        if rev.etype == etype && admin_form_has_key(form.clone(), rev.label.clone()) {
+                            let label = rev.label.clone()
+                            let linked = admin_rev_linked_ids(db, attr.id.clone(), eid.clone())
+                            if wrote > 0 { out.push_byte(0x2c) }
+                            json_escape_into(mut out, label)
+                            out.push_byte(0x3a)
+                            out.push_str(admin_child_entities_json(db, attr.forward.etype.clone(), admin_child_form(form.clone(), label.clone()), linked))
+                            wrote += 1
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+priv fn admin_fwd_child_etype(label: str, attr: Attr) -> str {
+    match attr.reverse {
+        .Some(rev) => rev.etype.clone(),
+        .None => label.clone(),
+    }
+}
+
+priv fn admin_child_form(form: std.json.Value, label: str) -> std.json.Value {
+    json_get(form, label) ?? std.json.Value.Null
+}
+
+priv fn admin_form_has_key(form: std.json.Value, key: str) -> bool {
+    match json_get(form, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Renders the queried ref values as an array of child entity objects,
+// skipping ids that repeat.
+priv fn admin_child_entities_json(db: AppDb, child_etype: str, child_form: std.json.Value, ids: Vec<std.json.Value>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let wrote: u64 = 0
+    let seen: Vec<str> = []
+    for v in ids {
+        match v.as_str() {
+            .Some(id) => {
+                if !admin_ids_has(seen, id.clone()) {
+                    seen.push(id.clone())
+                    if wrote > 0 { out.push_byte(0x2c) }
+                    out.push_str(admin_entity_json(db, child_etype.clone(), id.clone(), child_form.clone()))
+                    wrote += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+// Singular (cardinality one) renders the first value or null; otherwise an
+// array of the values' encodings.
+priv fn admin_values_json(values: Vec<std.json.Value>, singular: bool) -> str {
+    if singular {
+        if values.len() > 0 {
+            return values[0].encode()
+        }
+        return "null"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        out.push_str(values[i].encode())
+        i += 1
+    }
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+priv fn admin_dedup_values(values: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for v in values {
+        let key = match v.as_str() {
+            .Some(s) => s,
+            .None => v.encode(),
+        }
+        if !admin_ids_has(seen, key.clone()) {
+            seen.push(key.clone())
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+// Inverse-linked ids: subjects of triples on the attr whose value is eid.
+priv fn admin_rev_linked_ids(db: AppDb, attr_id: str, eid: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for t in db.triples {
+        if t.a == attr_id {
+            match t.v.as_str() {
+                .Some(id) => {
+                    if id == eid && !admin_ids_has(seen, id.clone()) {
+                        seen.push(id.clone())
+                        out.push(t.v.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    out
+}
