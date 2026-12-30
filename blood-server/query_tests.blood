@@ -229,6 +229,36 @@ fn seed_query_options() -> AppDb {
     db
 }
 
+fn seed_cursor_users() -> AppDb {
+    let db = AppDb.new("app")
+    db.put_attr(one_blob_attr("uid", "users", "id", true, false))
+    db.put_attr(one_blob_attr("uhandle", "users", "handle", false, false))
+
+    db.add_triple("eid-stopa", "uid", parse_json("\"eid-stopa\""), 10) ?? ()
+    db.add_triple("eid-stopa", "uhandle", parse_json("\"stopa\""), 11) ?? ()
+    db.add_triple("eid-joe", "uid", parse_json("\"eid-joe\""), 20) ?? ()
+    db.add_triple("eid-joe", "uhandle", parse_json("\"joe\""), 21) ?? ()
+    db.add_triple("eid-alex", "uid", parse_json("\"eid-alex\""), 30) ?? ()
+    db.add_triple("eid-alex", "uhandle", parse_json("\"alex\""), 31) ?? ()
+    db.add_triple("eid-nicole", "uid", parse_json("\"eid-nicole\""), 40) ?? ()
+    db.add_triple("eid-nicole", "uhandle", parse_json("\"nicolegf\""), 41) ?? ()
+    db
+}
+
+fn seed_cursor_ties() -> AppDb {
+    let db = AppDb.new("app")
+    db.put_attr(one_blob_attr("tid", "things", "id", true, false))
+    db.put_attr(one_blob_attr("tlabel", "things", "label", false, false))
+
+    db.add_triple("t2", "tid", parse_json("\"t2\""), 10) ?? ()
+    db.add_triple("t2", "tlabel", parse_json("\"two\""), 100) ?? ()
+    db.add_triple("t1", "tid", parse_json("\"t1\""), 10) ?? ()
+    db.add_triple("t1", "tlabel", parse_json("\"one\""), 101) ?? ()
+    db.add_triple("t3", "tid", parse_json("\"t3\""), 20) ?? ()
+    db.add_triple("t3", "tlabel", parse_json("\"three\""), 102) ?? ()
+    db
+}
+
 fn ids_in_order(triples: Vec<Triple>, id_attr: str) -> str {
     let seen: Vec<str> = []
     let out = std.bytes.Bytes.new()
@@ -250,9 +280,13 @@ fn count_attr(triples: Vec<Triple>, attr_id: str) -> u64 {
     n
 }
 
-fn query_goal_ids(db: AppDb, query_json: str) -> str fails { QueryError } {
+fn query_ids(db: AppDb, query_json: str, id_attr: str) -> str fails { QueryError } {
     let triples = eval_query(db, parse_json(query_json))?
-    ids_in_order(triples, "gid")
+    ids_in_order(triples, id_attr)
+}
+
+fn query_goal_ids(db: AppDb, query_json: str) -> str fails { QueryError } {
+    query_ids(db, query_json, "gid")?
 }
 
 fn query_fails_with(db: AppDb, q: std.json.Value, expected: str) -> bool {
@@ -524,4 +558,365 @@ test "page info reports cursors and page flags for root pagination" {
     assert last_pi.end_cursor == r#"["g3","gid","g3",50]"#
     assert !last_pi.has_next_page
     assert last_pi.has_previous_page
+}
+
+test "cursor options validate shapes types and inclusive booleans" {
+    let db = seed_query_options()
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"before":"bad"}}}"#),
+        r#"Expected a join row for the cursor, got "bad"."#,
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"after":[]}}}"#),
+        "Expected a join row with 4 items for the cursor, got [].",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"before":["g1","gid"]}}}"#),
+        r#"Expected a join row with 4 items for the cursor, got ["g1","gid"]."#,
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"before":["g1","gid","g1",1,2]}}}"#),
+        r#"Expected a join row with 4 items for the cursor, got ["g1","gid","g1",1,2]."#,
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"after":[1,"gid","g1",1]}}}"#),
+        "Expected a join row with a string entity id in the first position, got 1.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"before":["g1",2,"g1",1]}}}"#),
+        "Expected a join row with a uuid attribute id in the second position, got 2.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"before":["g1","gid","g1","x"]}}}"#),
+        r#"Expected a join row with an integer created_at in the last position, got "x"."#,
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"after":["g1","gid","g1",1.5]}}}"#),
+        "Expected a join row with an integer created_at in the last position, got 1.5.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"beforeInclusive":"yes"}}}"#),
+        r#"The beforeInclusive field must be a boolean. Got "yes"."#,
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"afterInclusive":1}}}"#),
+        "The afterInclusive field must be a boolean. Got 1.",
+    )
+
+    let nulls = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"before":null,"after":null,"beforeInclusive":null,"afterInclusive":null}}}"#),
+    )?
+    assert ids_in_order(nulls.triples, "gid") == "g1,g2,g3,g4,g5"
+    assert nulls.page_info.len() == 0
+
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1"]}}}"#)? == "g2,g4,g1,g5,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30]}}}"#)? == "g5,g3"
+}
+
+test "cursor attributes must match the primary order attribute" {
+    let db = seed_query_options()
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"order":{"title":"asc"},"before":["g2","gid","g2",10]}}}"#),
+        "Invalid before cursor. The query orders by `title`, but the query that returned the cursor orders by `serverCreatedAt`.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"order":{"title":"asc"},"after":["g2","missing","missing",10]}}}"#),
+        "Invalid after cursor. The query orders by `title`, but the query that returned the cursor orders by a missing attribute.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"order":{"serverCreatedAt":"asc"},"before":["g2","gtitle","alpha",111]}}}"#),
+        "Invalid before cursor. The query orders by `serverCreatedAt`, but the query that returned the cursor orders by `title`.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"after":["g2","gtitle","alpha",111]}}}"#),
+        "Invalid after cursor. The query orders by `serverCreatedAt`, but the query that returned the cursor orders by `title`.",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"goals":{"$":{"before":["g2","ghost","x",1]}}}"#),
+        "Invalid before cursor. The query orders by `serverCreatedAt`, but the query that returned the cursor orders by a missing attribute.",
+    )
+}
+
+test "cursor bounds filter ascending and descending order before slicing" {
+    let db = seed_query_options()
+    // Default serverCreatedAt asc order: g2, g4, g1, g5, g3
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30]}}}"#)? == "g5,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30],"limit":1}}}"#)? == "g5"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30],"offset":1}}}"#)? == "g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30],"last":1}}}"#)? == "g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"before":["g1","gid","g1",30]}}}"#)? == "g2,g4"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"before":["g1","gid","g1",30],"limit":1}}}"#)? == "g2"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"before":["g1","gid","g1",30],"offset":1}}}"#)? == "g4"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"before":["g1","gid","g1",30],"last":1}}}"#)? == "g4"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g2","gid","g2",10],"before":["g3","gid","g3",50]}}}"#)? == "g4,g1,g5"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30],"before":["g5","gid","g5",40]}}}"#)? == ""
+
+    // serverCreatedAt desc order: g3, g5, g1, g4, g2
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"},"after":["g1","gid","g1",30]}}}"#)? == "g4,g2"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"},"after":["g1","gid","g1",30],"limit":1}}}"#)? == "g4"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"},"before":["g1","gid","g1",30]}}}"#)? == "g3,g5"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"},"before":["g1","gid","g1",30],"last":1}}}"#)? == "g5"
+
+    // title asc order: g2, g5, g4, g3, g1 (alpha ties break by entity id)
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"},"after":["g2","gtitle","alpha",111]}}}"#)? == "g5,g4,g3,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"},"after":["g5","gtitle","alpha",141]}}}"#)? == "g4,g3,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"},"before":["g2","gtitle","alpha",111]}}}"#)? == ""
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"},"before":["g5","gtitle","alpha",141],"limit":1}}}"#)? == "g2"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"desc"},"after":["g3","gtitle","charlie",121],"limit":2}}}"#)? == "g4,g5"
+
+    // id order: g1, g2, g3, g4, g5
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"id":"asc"},"after":["g2","gid","g2",10]}}}"#)? == "g3,g4,g5"
+}
+
+test "cursor inclusive flags include boundary rows in both directions" {
+    let db = seed_query_options()
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30],"afterInclusive":true}}}"#)? == "g1,g5,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30],"afterInclusive":false}}}"#)? == "g5,g3"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"before":["g1","gid","g1",30],"beforeInclusive":true}}}"#)? == "g2,g4,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"before":["g1","gid","g1",30],"beforeInclusive":false}}}"#)? == "g2,g4"
+
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"},"after":["g1","gid","g1",30],"afterInclusive":true}}}"#)? == "g1,g4,g2"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"},"after":["g1","gid","g1",30],"afterInclusive":false}}}"#)? == "g4,g2"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"},"before":["g1","gid","g1",30],"beforeInclusive":true}}}"#)? == "g3,g5,g1"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"serverCreatedAt":"desc"},"before":["g1","gid","g1",30],"beforeInclusive":false}}}"#)? == "g3,g5"
+    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g2","gid","g2",10],"before":["g4","gid","g4",20],"afterInclusive":true,"beforeInclusive":true}}}"#)? == "g2,g4"
+
+    let inclusive_only = eval_query_with_page_info(
+        db,
+        parse_json(r#"{"goals":{"$":{"beforeInclusive":true,"afterInclusive":true}}}"#),
+    )?
+    assert ids_in_order(inclusive_only.triples, "gid") == "g2,g4,g1,g5,g3"
+    assert inclusive_only.page_info.len() == 1
+    let pi = inclusive_only.page_info[0].clone()
+    assert !pi.has_next_page
+    assert !pi.has_previous_page
+}
+
+test "serverCreatedAt ties and 3-tuple cursors use timestamp and entity id" {
+    let db = seed_cursor_ties()
+    assert query_ids(db, r#"{"things":{"$":{"order":{"serverCreatedAt":"asc"}}}}"#, "tid")? == "t1,t2,t3"
+    assert query_ids(db, r#"{"things":{"$":{"order":{"serverCreatedAt":"desc"}}}}"#, "tid")? == "t3,t2,t1"
+    assert query_ids(db, r#"{"things":{"$":{"after":["t1","tid","t1",10]}}}"#, "tid")? == "t2,t3"
+    assert query_ids(db, r#"{"things":{"$":{"after":["t2","tid","t2",10]}}}"#, "tid")? == "t3"
+    assert query_ids(db, r#"{"things":{"$":{"before":["t2","tid","t2",10]}}}"#, "tid")? == "t1"
+    assert query_ids(db, r#"{"things":{"$":{"after":["t2","tid","t2",10],"afterInclusive":true}}}"#, "tid")? == "t2,t3"
+    assert query_ids(db, r#"{"things":{"$":{"before":["t2","tid","t2",10],"beforeInclusive":true}}}"#, "tid")? == "t1,t2"
+    assert query_ids(db, r#"{"things":{"$":{"order":{"serverCreatedAt":"desc"},"before":["t2","tid","t2",10]}}}"#, "tid")? == "t3"
+    assert query_ids(db, r#"{"things":{"$":{"order":{"serverCreatedAt":"desc"},"after":["t2","tid","t2",10]}}}"#, "tid")? == "t1"
+
+    // A 3-tuple serverCreatedAt cursor carries timestamp 0.
+    assert query_ids(db, r#"{"things":{"$":{"after":["t2","tid","t2"]}}}"#, "tid")? == "t1,t2,t3"
+    assert query_ids(db, r#"{"things":{"$":{"before":["t2","tid","t2"]}}}"#, "tid")? == ""
+
+    let goal_db = seed_query_options()
+    assert query_goal_ids(
+        goal_db,
+        r#"{"goals":{"$":{"order":{"title":"asc"},"after":["g2","gtitle","alpha"]}}}"#,
+    )? == "g5,g4,g3,g1"
+}
+
+test "cursor bounds page info is computed against the full ordered list" {
+    let db = seed_query_options()
+    let before_g1 = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"before":["g1","gid","g1",30]}}}"#),
+    )?
+    assert ids_in_order(before_g1.triples, "gid") == "g2,g4"
+    let before_pi = before_g1.page_info[0].clone()
+    assert before_pi.start_cursor == r#"["g2","gid","g2",10]"#
+    assert before_pi.end_cursor == r#"["g4","gid","g4",20]"#
+    assert before_pi.has_next_page
+    assert !before_pi.has_previous_page
+
+    let after_g1 = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"after":["g1","gid","g1",30]}}}"#),
+    )?
+    assert ids_in_order(after_g1.triples, "gid") == "g5,g3"
+    let after_pi = after_g1.page_info[0].clone()
+    assert after_pi.start_cursor == r#"["g5","gid","g5",40]"#
+    assert after_pi.end_cursor == r#"["g3","gid","g3",50]"#
+    assert !after_pi.has_next_page
+    assert after_pi.has_previous_page
+
+    let both = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"after":["g2","gid","g2",10],"before":["g3","gid","g3",50]}}}"#),
+    )?
+    assert ids_in_order(both.triples, "gid") == "g4,g1,g5"
+    let both_pi = both.page_info[0].clone()
+    assert both_pi.has_next_page
+    assert both_pi.has_previous_page
+
+    let empty_before = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"before":["g2","gid","g2",10]}}}"#),
+    )?
+    assert ids_in_order(empty_before.triples, "gid") == ""
+    let empty_before_pi = empty_before.page_info[0].clone()
+    assert empty_before_pi.start_cursor == "null"
+    assert empty_before_pi.end_cursor == "null"
+    assert !empty_before_pi.has_next_page
+    assert !empty_before_pi.has_previous_page
+
+    let empty_after = eval_query_with_page_info(
+        db,
+        parse_json(r#"{"goals":{"$":{"after":["g3","gid","g3",50]}}}"#),
+    )?
+    assert ids_in_order(empty_after.triples, "gid") == ""
+    let empty_after_pi = empty_after.page_info[0].clone()
+    assert empty_after_pi.start_cursor == "null"
+    assert empty_after_pi.end_cursor == "null"
+    assert !empty_after_pi.has_next_page
+    assert empty_after_pi.has_previous_page
+}
+
+test "cursor options resolve default order and reject nested usage" {
+    let db = seed_query_options()
+    let after = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"after":["g1","gid","g1",30]}}}"#),
+    )?
+    assert ids_in_order(after.triples, "gid") == "g5,g3"
+    assert after.page_info.len() == 1
+    let after_pi = after.page_info[0].clone()
+    assert after_pi.key == "goals"
+    assert after_pi.start_cursor == r#"["g5","gid","g5",40]"#
+    assert after_pi.end_cursor == r#"["g3","gid","g3",50]"#
+    assert !after_pi.has_next_page
+    assert after_pi.has_previous_page
+
+    assert query_fails_with(
+        db.clone(),
+        parse_json(r#"{"users":{"goals":{"$":{"before":["g1","gid","g1",30]}}}}"#),
+        "We currently only support `offset`, `before`, and `after` clauses on the top-level field. Limit fields will be ignored",
+    )
+    assert query_fails_with(
+        db,
+        parse_json(r#"{"users":{"goals":{"$":{"after":["g1","gid","g1",30]}}}}"#),
+        "We currently only support `offset`, `before`, and `after` clauses on the top-level field. Limit fields will be ignored",
+    )
+}
+
+test "cursor page info matches upstream pagination flags" {
+    let db = seed_cursor_users()
+    let alex_query = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"users":{"$":{"limit":1,"where":{"handle":"alex"}}}}"#),
+    )?
+    assert ids_in_order(alex_query.triples, "uid") == "eid-alex"
+    let alex_pi = alex_query.page_info[0].clone()
+    assert alex_pi.start_cursor == r#"["eid-alex","uid","eid-alex",30]"#
+    assert alex_pi.end_cursor == r#"["eid-alex","uid","eid-alex",30]"#
+    let alex_cursor = alex_pi.start_cursor.clone()
+
+    let nicole_query = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"users":{"$":{"limit":1,"where":{"handle":"nicolegf"}}}}"#),
+    )?
+    assert ids_in_order(nicole_query.triples, "uid") == "eid-nicole"
+    let nicole_cursor = nicole_query.page_info[0].start_cursor.clone()
+
+    let all_asc = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"users":{"$":{"order":{"serverCreatedAt":"asc"}}}}"#),
+    )?
+    assert ids_in_order(all_asc.triples, "uid") == "eid-stopa,eid-joe,eid-alex,eid-nicole"
+    let all_pi = all_asc.page_info[0].clone()
+    assert all_pi.start_cursor == r#"["eid-stopa","uid","eid-stopa",10]"#
+    assert all_pi.end_cursor == r#"["eid-nicole","uid","eid-nicole",40]"#
+    assert !all_pi.has_next_page
+    assert !all_pi.has_previous_page
+
+    let limit_two = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"users":{"$":{"limit":2,"order":{"serverCreatedAt":"asc"}}}}"#),
+    )?
+    assert ids_in_order(limit_two.triples, "uid") == "eid-stopa,eid-joe"
+    let limit_pi = limit_two.page_info[0].clone()
+    assert limit_pi.has_next_page
+    assert !limit_pi.has_previous_page
+
+    let limit_offset = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"users":{"$":{"limit":2,"offset":1,"order":{"serverCreatedAt":"asc"}}}}"#),
+    )?
+    assert ids_in_order(limit_offset.triples, "uid") == "eid-joe,eid-alex"
+    let limit_offset_pi = limit_offset.page_info[0].clone()
+    assert limit_offset_pi.has_next_page
+    assert limit_offset_pi.has_previous_page
+
+    let past_end = eval_query_with_page_info(
+        db.clone(),
+        parse_json(r#"{"users":{"$":{"limit":1,"offset":999}}}"#),
+    )?
+    assert ids_in_order(past_end.triples, "uid") == ""
+    let past_end_pi = past_end.page_info[0].clone()
+    assert past_end_pi.start_cursor == "null"
+    assert past_end_pi.end_cursor == "null"
+    assert !past_end_pi.has_next_page
+    assert past_end_pi.has_previous_page
+
+    let last_two_before_alex = eval_query_with_page_info(
+        db.clone(),
+        parse_json("{\"users\":{\"$\":{\"last\":2,\"before\":${alex_cursor},\"order\":{\"serverCreatedAt\":\"asc\"}}}}"),
+    )?
+    assert ids_in_order(last_two_before_alex.triples, "uid") == "eid-stopa,eid-joe"
+    let last_two_pi = last_two_before_alex.page_info[0].clone()
+    assert last_two_pi.has_next_page
+    assert !last_two_pi.has_previous_page
+
+    let last_one_before_alex = eval_query_with_page_info(
+        db.clone(),
+        parse_json("{\"users\":{\"$\":{\"last\":1,\"before\":${alex_cursor},\"order\":{\"serverCreatedAt\":\"asc\"}}}}"),
+    )?
+    assert ids_in_order(last_one_before_alex.triples, "uid") == "eid-joe"
+    let last_one_pi = last_one_before_alex.page_info[0].clone()
+    assert last_one_pi.has_next_page
+    assert last_one_pi.has_previous_page
+
+    let first_after_alex_asc = eval_query_with_page_info(
+        db.clone(),
+        parse_json("{\"users\":{\"$\":{\"first\":1,\"after\":${alex_cursor},\"order\":{\"serverCreatedAt\":\"asc\"}}}}"),
+    )?
+    assert ids_in_order(first_after_alex_asc.triples, "uid") == "eid-nicole"
+    let first_asc_pi = first_after_alex_asc.page_info[0].clone()
+    assert !first_asc_pi.has_next_page
+    assert first_asc_pi.has_previous_page
+
+    let first_after_last_asc = eval_query_with_page_info(
+        db.clone(),
+        parse_json("{\"users\":{\"$\":{\"first\":1,\"after\":${nicole_cursor},\"order\":{\"serverCreatedAt\":\"asc\"}}}}"),
+    )?
+    assert ids_in_order(first_after_last_asc.triples, "uid") == ""
+    let first_after_last_pi = first_after_last_asc.page_info[0].clone()
+    assert first_after_last_pi.start_cursor == "null"
+    assert first_after_last_pi.end_cursor == "null"
+    assert !first_after_last_pi.has_next_page
+    assert first_after_last_pi.has_previous_page
+
+    let first_after_alex_desc = eval_query_with_page_info(
+        db,
+        parse_json("{\"users\":{\"$\":{\"first\":1,\"after\":${alex_cursor},\"order\":{\"serverCreatedAt\":\"desc\"}}}}"),
+    )?
+    assert ids_in_order(first_after_alex_desc.triples, "uid") == "eid-joe"
+    let first_desc_pi = first_after_alex_desc.page_info[0].clone()
+    assert first_desc_pi.has_next_page
+    assert first_desc_pi.has_previous_page
 }
