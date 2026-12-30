@@ -233,6 +233,45 @@ async function testLookupTransactions(writer) {
   }
 }
 
+async function testDeepMergeTransactions(writer) {
+  const mergeId = id();
+  await writer.transact(
+    writer.tx.goals[mergeId].update({
+      title: 'Deep Merge',
+      profile: {
+        name: 'Ada',
+        nested: { keep: true, n: 1 },
+        tags: ['a'],
+      },
+    }),
+  );
+  await writer.transact(
+    writer.tx.goals[mergeId].merge({
+      profile: {
+        name: 'Grace',
+        nested: { n: 2, added: 'x' },
+        tags: ['b', 'c'],
+      },
+    }),
+  );
+
+  const queried = await writer.queryOnce({ goals: {} });
+  const goal = (queried.data.goals || []).find((g) => g.id === mergeId);
+  const profile = goal?.profile;
+  if (!profile) {
+    throw new Error(`deep merge did not persist: ${JSON.stringify(goal)}`);
+  }
+  if (profile.name !== 'Grace') {
+    throw new Error(`deep merge did not overwrite nested key: ${JSON.stringify(profile)}`);
+  }
+  if (!profile.nested || profile.nested.keep !== true || profile.nested.n !== 2 || profile.nested.added !== 'x') {
+    throw new Error(`deep merge did not recursively merge nested objects: ${JSON.stringify(profile)}`);
+  }
+  if (JSON.stringify(profile.tags) !== JSON.stringify(['b', 'c'])) {
+    throw new Error(`deep merge did not replace array leaf: ${JSON.stringify(profile)}`);
+  }
+}
+
 async function main() {
   const health = await fetch(`${apiURI}/health`);
   if (!health.ok) {
@@ -275,11 +314,12 @@ async function main() {
 
   await testOffsetPagination(writer);
   await testLookupTransactions(writer);
+  await testDeepMergeTransactions(writer);
 
   readerSub.unsub();
   reader.shutdown();
   writer.shutdown();
-  console.log('integration ok: connect, write, query, live update, offset pagination, lookups');
+  console.log('integration ok: connect, write, query, live update, offset pagination, lookups, deep merge');
   process.exit(0);
 }
 
