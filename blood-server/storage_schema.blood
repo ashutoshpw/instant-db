@@ -51,6 +51,7 @@ pub const BOOTSTRAP_SQL: str = r#"
 DO $blood_bootstrap$
 DECLARE base_ready boolean;
         blobs_ready boolean;
+        rules_ready boolean;
         catalog_ready boolean;
         relation_count integer;
 BEGIN
@@ -116,6 +117,14 @@ BEGIN
     AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_file_blobs' AND column_name IN ('app_id','location_id','content'))=3
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_file_blobs') AND conname='blood_file_blobs_pkey')
   INTO blobs_ready;
+  SELECT
+    to_regclass('rules') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='rules' AND column_name IN ('app_id','code','version'))=3
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='rules' AND column_name='app_id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='rules' AND column_name='code' AND udt_name='jsonb' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='rules' AND column_name='version' AND udt_name='int4' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('rules') AND conname='rules_pkey')
+  INTO rules_ready;
   IF base_ready THEN
     SELECT
       EXISTS (SELECT 1 FROM instant_users WHERE id='e1111111-1111-1111-1111-111111111ca7')
@@ -170,7 +179,7 @@ BEGIN
   ELSE
     catalog_ready := false;
   END IF;
-  IF base_ready AND catalog_ready AND blobs_ready THEN
+  IF base_ready AND catalog_ready AND blobs_ready AND rules_ready THEN
     RETURN;
   END IF;
   PERFORM pg_advisory_xact_lock(742019385113);
@@ -236,6 +245,14 @@ BEGIN
     AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='blood_file_blobs' AND column_name IN ('app_id','location_id','content'))=3
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('blood_file_blobs') AND conname='blood_file_blobs_pkey')
   INTO blobs_ready;
+  SELECT
+    to_regclass('rules') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='rules' AND column_name IN ('app_id','code','version'))=3
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='rules' AND column_name='app_id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='rules' AND column_name='code' AND udt_name='jsonb' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='rules' AND column_name='version' AND udt_name='int4' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('rules') AND conname='rules_pkey')
+  INTO rules_ready;
   IF base_ready THEN
     SELECT
       EXISTS (SELECT 1 FROM instant_users WHERE id='e1111111-1111-1111-1111-111111111ca7')
@@ -290,12 +307,15 @@ BEGIN
   ELSE
     catalog_ready := false;
   END IF;
-  IF base_ready AND catalog_ready AND blobs_ready THEN
+  IF base_ready AND catalog_ready AND blobs_ready AND rules_ready THEN
     RETURN;
   END IF;
   IF base_ready THEN
     IF to_regclass('blood_file_blobs') IS NOT NULL AND NOT blobs_ready THEN
       RAISE EXCEPTION 'unsupported database schema: blood_file_blobs has an incompatible definition';
+    END IF;
+    IF to_regclass('rules') IS NOT NULL AND NOT rules_ready THEN
+      RAISE EXCEPTION 'unsupported database schema: rules has an incompatible definition';
     END IF;
     IF EXISTS (
       SELECT 1 FROM pg_class c
@@ -424,6 +444,11 @@ BEGIN
       location_id text NOT NULL,
       content bytea NOT NULL,
       PRIMARY KEY (app_id, location_id)
+    );
+    CREATE TABLE IF NOT EXISTS rules(
+      app_id uuid PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+      code jsonb NOT NULL,
+      version integer NOT NULL DEFAULT 0
     );
     RETURN;
   END IF;
@@ -618,6 +643,11 @@ CREATE TABLE blood_file_blobs(
   location_id text NOT NULL,
   content bytea NOT NULL,
   PRIMARY KEY (app_id, location_id)
+);
+CREATE TABLE rules(
+  app_id uuid PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+  code jsonb NOT NULL,
+  version integer NOT NULL DEFAULT 0
 );
 INSERT INTO apps(id,creator_id,title) VALUES('a1111111-1111-1111-1111-111111111ca7','e1111111-1111-1111-1111-111111111ca7','System catalog') ON CONFLICT DO NOTHING;
 INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,checked_data_type,on_delete,forward_ident,reverse_ident,etype,label,reverse_etype,reverse_label,is_required) VALUES

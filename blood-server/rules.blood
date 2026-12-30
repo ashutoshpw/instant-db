@@ -1,0 +1,87 @@
+namespace instant_blood
+
+// Phase 3 permission rules storage (upstream `rules` table shape). Puts
+// replace the whole code object and bump `version` only when the code
+// actually changed (exact upstream rule-model/put! upsert). Loads go through
+// a process-local per-app cache on the Storage handle, invalidated on put,
+// mirroring upstream's in-memory rules cache. A missing row simply means the
+// app has no rules.
+
+pub struct RulesRow {
+    pub code: std.json.Value,
+    pub version: u64,
+}
+
+priv fn rules_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail .Codec { message: std.text.show(e) } },
+        .None => fail .Codec { message: "unexpected NULL in rules row" },
+    }
+}
+
+priv fn rules_row_from(row: Vec<Option<Vec<u8>>>) -> RulesRow fails { StorageError } {
+    let code_text = rules_row_text(row, 0)?
+    let version_text = rules_row_text(row, 1)?
+    let code = std.json.Value.parse(code_text) catch { e => fail .Codec { message: std.text.show(e) } }
+    let version = std.num.parse_u64(version_text) catch { _ => fail .Codec { message: "rules version is not a number" } }
+    RulesRow { code, version }
+}
+
+// Stores (replaces) the permission rules for an app and returns the
+// resulting row. The upsert is byte-exact with upstream rule-model/put!:
+// identical code leaves the row (and its version) untouched, and the
+// process-local cache is refreshed with the result.
+pub fn rules_put(mut storage: Storage, app_id: str, code: std.json.Value) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let app_uuid = pg.decode_uuid(app_id) catch { e => fail .Codec { message: std.text.show(e) } }
+    // RETURNING is empty when the ON CONFLICT WHERE clause skipped the
+    // update (stored code is already identical); the existing row is then
+    // the result of the put.
+    let rows = storage.conn.query(
+        "INSERT INTO rules (app_id, code) VALUES ($1::uuid, $2::jsonb) ON CONFLICT (app_id) DO UPDATE SET code = excluded.code, version = rules.version + 1 WHERE rules.code IS DISTINCT FROM excluded.code RETURNING code::text, version::text",
+        [pg.Param.uuid(app_uuid), pg.Param.text(code.encode())],
+        741,
+        .Auto,
+    ) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = if rows.rows.len() > 0 {
+        rules_row_from(rows.rows[0])?
+    } else {
+        let existing = storage.conn.query(
+            "SELECT code::text, version::text FROM rules WHERE app_id=$1",
+            [pg.Param.uuid(app_uuid)],
+            742,
+            .Auto,
+        ) catch { e => fail .Database { message: std.text.show(e) } }
+        if existing.rows.len() == 0 {
+            fail .Database { message: "rules put left no row behind" }
+        }
+        rules_row_from(existing.rows[0])?
+    }
+    storage.rules_cache.insert(app_id.clone(), out.clone())
+    out
+}
+
+// Loads the permission rules for an app, or .None when no row exists.
+// Reads are served from the process-local cache when present; a database
+// hit populates it.
+pub fn rules_get(mut storage: Storage, app_id: str) -> Option<RulesRow> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let cached: Option<RulesRow> = try {
+        .Some(storage.rules_cache.get(app_id.clone())?)
+    } catch { std.NotFound {} => Option.None<RulesRow> }
+    match cached {
+        .Some(row) => return Option.Some(row),
+        .None => {}
+    }
+    let app_uuid = pg.decode_uuid(app_id) catch { e => fail .Codec { message: std.text.show(e) } }
+    let rows = storage.conn.query(
+        "SELECT code::text, version::text FROM rules WHERE app_id=$1",
+        [pg.Param.uuid(app_uuid)],
+        743,
+        .Auto,
+    ) catch { e => fail .Database { message: std.text.show(e) } }
+    if rows.rows.len() == 0 {
+        return Option.None<RulesRow>
+    }
+    let out = rules_row_from(rows.rows[0])?
+    storage.rules_cache.insert(app_id.clone(), out.clone())
+    Option.Some(out)
+}

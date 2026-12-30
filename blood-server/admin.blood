@@ -1048,3 +1048,152 @@ priv fn admin_rev_linked_ids(db: AppDb, attr_id: str, eid: str) -> Vec<std.json.
     }
     out
 }
+
+// ---- Rules routes (POST /admin/rules and GET /admin/rules) ----
+
+// Unknown-app body for the rules routes; the spec pins 404 here (the other
+// admin routes 400). Matches the storage-files API's not-found body.
+priv fn admin_rules_not_found() -> AdminResponse {
+    AdminResponse { status: 404, body: file_error_body("App not found.") }
+}
+
+// {"rules":{"app_id":...,"code":...,"version":n}} for the row the put
+// produced or the get found.
+priv fn admin_rules_row_json(app_id: str, row: RulesRow) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"rules\":{\"app_id\":")
+    json_escape_into(mut out, app_id)
+    out.push_str(",\"code\":")
+    out.push_str(row.code.encode())
+    out.push_str(",\"version\":${row.version}}}")
+    out.to_str() ?? "{}"
+}
+
+// Auth + app-existence prologue shared by both rules routes: the admin
+// token must match app_admin_tokens (like the other admin routes), and a
+// known-but-ruleless app is fine while an unknown app is a 404. Storage
+// failures render the exact invalid body like everywhere else. Returns the
+// taken storage for the caller to restore.
+priv enum RulesAuth {
+    Denied { response: AdminResponse },
+    Granted { storage: Storage, app_id: str },
+}
+
+priv fn admin_rules_auth(mut slot: Option<Storage>, app_id: Option<str>, token: Option<str>) -> RulesAuth needs { std.sys.Net, std.sys.Poll } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v.clone(),
+        .None => return .Denied { response: invalid },
+    }
+    let s = match std.mem.replace(mut slot, Option.None<Storage>) {
+        .None => return .Denied { response: invalid },
+        .Some(v) => v,
+    }
+    // Upstream wrap-app-id style: unknown apps 404 before auth runs; a
+    // malformed app id simply matches no app.
+    let aid = pg.decode_uuid(app_id_v.clone()) catch { _ => {
+        let old_storage = std.mem.replace(mut slot, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return .Denied { response: admin_rules_not_found() }
+    } }
+    let app_rows = s.conn.query("SELECT 1 FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 744, .Auto) catch { _ => {
+        let old_storage = std.mem.replace(mut slot, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return .Denied { response: invalid }
+    } }
+    let app_exists = false
+    for row in app_rows.rows {
+        let _ = row
+        app_exists = true
+    }
+    if !app_exists {
+        let old_storage = std.mem.replace(mut slot, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return .Denied { response: admin_rules_not_found() }
+    }
+    // Then admin token auth, identical to the other admin routes.
+    let token_v = match token {
+        .Some(v) => v.clone(),
+        .None => {
+            let old_storage = std.mem.replace(mut slot, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return .Denied { response: invalid }
+        }
+    }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut slot, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return .Denied { response: invalid }
+    }
+    .Granted { storage: s, app_id: app_id_v }
+}
+
+// Entry point for GET /admin/rules: {"rules": null} when the app has no
+// rules row, else the upstream {"rules": {app_id, code, version}} shape.
+pub fn admin_handle_rules_get(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let auth = admin_rules_auth(mut storage, app_id, token)
+    match auth {
+        .Denied { response } => response,
+        .Granted { storage: s, app_id } => {
+            let loaded: Result<Option<RulesRow>, StorageError> = try {
+                .Ok(rules_get(mut s, app_id.clone())?)
+            } catch { e => .Err(e) }
+            let response = match loaded {
+                .Ok(found) => {
+                    let body = match found {
+                        .Some(row) => admin_rules_row_json(app_id.clone(), row),
+                        .None => "{\"rules\":null}",
+                    }
+                    AdminResponse { status: 200, body: body }
+                }
+                .Err(_) => invalid,
+            }
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            response
+        }
+    }
+}
+
+// Entry point for POST /admin/rules. Task D owns full rules validation;
+// until then the body only has to be {"rules":{"code":<object>}} with
+// code an actual JSON object (the rules document's top level).
+pub fn admin_handle_rules_put(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let rules_obj = match json_get(parsed, "rules") {
+        .Some(v) => v,
+        .None => return admin_param_response("The rules param is missing."),
+    }
+    let code_v = match json_get(rules_obj, "code") {
+        .Some(v) => v,
+        .None => return admin_param_response("The rules.code param is missing."),
+    }
+    let code_is_object = match code_v {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !code_is_object {
+        return admin_param_response("The rules.code value must be a JSON object.")
+    }
+    let auth = admin_rules_auth(mut storage, app_id, token)
+    match auth {
+        .Denied { response } => response,
+        .Granted { storage: s, app_id } => {
+            let outcome: Result<AdminResponse, StorageError> = try {
+                let row = rules_put(mut s, app_id.clone(), code_v)?
+                .Ok(AdminResponse { status: 200, body: admin_rules_row_json(app_id.clone(), row) })
+            } catch { e => .Err(e) }
+            let response = match outcome {
+                .Ok(r) => r,
+                .Err(_) => invalid,
+            }
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            response
+        }
+    }
+}

@@ -1,0 +1,192 @@
+namespace instant_blood
+
+// Tests for the CEL permissions stream task A: rules_put/rules_get upsert
+// semantics and the POST/GET /admin/rules routes (auth, unknown-app 404,
+// absent-rules null, non-object code rejection). Postgres-tagged like the
+// other storage tests.
+
+fn rls_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn rls_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn rls_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: rls_database_url() })?
+}
+
+fn rls_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail StorageError.Codec { message: "storage slot was empty" },
+    }
+}
+
+fn rls_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn rls_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn rls_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn rls_exec_slot(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = rls_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(rls_exec(mut s, sql, params, stmt)?)
+    } catch { e => .Err(e) }
+    rls_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn rls_cleanup_opt(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let s = rls_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(rls_exec(mut s, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 746)?)
+    } catch { e => .Err(e) }
+    rls_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+fn rls_uuid_param(value: str) -> pg.Param fails { StorageError } {
+    let u = try { pg.decode_uuid(value)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    pg.Param.uuid(u)
+}
+
+fn rls_create_app_slot(mut slot: Option<Storage>, app_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = rls_take(mut slot)?
+    let res: Result<bool, StorageError> = try {
+        .Ok({
+            let _ = rls_exec(mut s, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'rls-test')", [rls_uuid_param(app_id.clone())?, rls_uuid_param(SYSTEM_CREATOR)?], 700)?
+            true
+        })
+    } catch { e => .Err(e) }
+    rls_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+@tag("postgres")
+test "postgres admin rules put and get round-trip replace and version semantics" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(rls_open_storage()?)
+        defer rls_close_opt(move opt)
+        let app_id = rls_new_uuid()?
+        defer rls_cleanup_opt(mut opt, app_id.clone())?
+        rls_create_app_slot(mut opt, app_id.clone())?
+
+        let token = rls_new_uuid()?
+        let n = rls_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [rls_uuid_param(token.clone())?, rls_uuid_param(app_id.clone())?], 747)?
+        assert n == 1
+
+        let code_1 = "{\"$$default\":{\"allow\":{\"view\":\"true\"}}}"
+        let code_2 = "{\"$$users\":{\"allow\":{\"create\":\"false\"}}}"
+        let expected_1 = "{\"rules\":{\"app_id\":\"${app_id}\",\"code\":${code_1},\"version\":0}}"
+        let expected_2 = "{\"rules\":{\"app_id\":\"${app_id}\",\"code\":${code_2},\"version\":1}}"
+
+        // Put round-trips through get at version 0.
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{\"rules\":{\"code\":${code_1}}}")
+        assert r.status == 200
+        assert r.body == expected_1
+        let r = admin_handle_rules_get(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()))
+        assert r.status == 200
+        assert r.body == expected_1
+
+        // Re-putting identical code is a no-op and keeps version 0.
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{\"rules\":{\"code\":${code_1}}}")
+        assert r.status == 200
+        assert r.body == expected_1
+
+        // A changed code replaces the whole document and bumps the version
+        // by exactly one.
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{\"rules\":{\"code\":${code_2}}}")
+        assert r.status == 200
+        assert r.body == expected_2
+        let r = admin_handle_rules_get(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()))
+        assert r.status == 200
+        assert r.body == expected_2
+    }
+}
+
+@tag("postgres")
+test "postgres admin rules enforces auth renders absent null and unknown app 404" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(rls_open_storage()?)
+        defer rls_close_opt(move opt)
+        let app_id = rls_new_uuid()?
+        defer rls_cleanup_opt(mut opt, app_id.clone())?
+        rls_create_app_slot(mut opt, app_id.clone())?
+
+        let token = rls_new_uuid()?
+        let n = rls_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [rls_uuid_param(token.clone())?, rls_uuid_param(app_id.clone())?], 747)?
+        assert n == 1
+
+        let invalid = admin_invalid_token_body()
+
+        // Missing identity and missing/bad tokens are rejected exactly like
+        // the other admin routes.
+        let r = admin_handle_rules_get(mut opt, Option.None<str>, Option.Some(token.clone()))
+        assert r.status == 400
+        assert r.body == invalid
+        let r = admin_handle_rules_get(mut opt, Option.Some(app_id.clone()), Option.None<str>)
+        assert r.status == 400
+        assert r.body == invalid
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.None<str>, "{\"rules\":{\"code\":{}}}")
+        assert r.status == 400
+        assert r.body == invalid
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.Some(rls_new_uuid()?), "{\"rules\":{\"code\":{}}}")
+        assert r.status == 400
+        assert r.body == invalid
+
+        // GET with no rules row renders null.
+        let r = admin_handle_rules_get(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()))
+        assert r.status == 200
+        assert r.body == "{\"rules\":null}"
+
+        // Non-object code (and malformed bodies) fail validation with 400.
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{\"rules\":{\"code\":\"nope\"}}")
+        assert r.status == 400
+        assert r.body == "{\"type\":\"param-missing\",\"message\":\"The rules.code value must be a JSON object.\"}"
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{\"rules\":{}}")
+        assert r.status == 400
+        assert r.body == "{\"type\":\"param-missing\",\"message\":\"The rules.code param is missing.\"}"
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "not-json")
+        assert r.status == 400
+        assert r.body == "{\"type\":\"param-missing\",\"message\":\"The request body must be valid JSON.\"}"
+
+        // Unknown apps 404 (upstream wrap-app-id style) even before auth;
+        // malformed app ids simply match no app.
+        let other_app = rls_new_uuid()?
+        let r = admin_handle_rules_get(mut opt, Option.Some(other_app.clone()), Option.Some(token.clone()))
+        assert r.status == 404
+        assert r.body == "{\"error\":{\"message\":\"App not found.\"}}"
+        let r = admin_handle_rules_put(mut opt, Option.Some(other_app.clone()), Option.Some(token.clone()), "{\"rules\":{\"code\":{}}}")
+        assert r.status == 404
+        assert r.body == "{\"error\":{\"message\":\"App not found.\"}}"
+        let r = admin_handle_rules_get(mut opt, Option.Some("not-a-uuid".clone()), Option.Some(token.clone()))
+        assert r.status == 404
+        assert r.body == "{\"error\":{\"message\":\"App not found.\"}}"
+    }
+}
