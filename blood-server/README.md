@@ -9,7 +9,7 @@ The unmodified `@instantdb/core` client can connect, write, query, and receive l
 - `/runtime/session` WebSocket protocol: `init` / `init-ok`, `add-query` / `add-query-ok`, `remove-query`, `transact` / `transact-ok`, `refresh-ok`
 - Ephemeral rooms and presence: `join-room` / `join-room-ok`, `leave-room` / `leave-room-ok`, `set-presence` / `set-presence-ok`, `refresh-presence`, `patch-presence`, `client-broadcast` / `client-broadcast-ok`, and `server-broadcast`
 - Instant data model: triples, attributes, cardinality one/many, uniqueness
-- InstaQL: namespace queries, `where` equality, `$in` / `in`, `$not` / `$ne`, `$isNull`, comparisons, `$like` / `$ilike`, `and` / `or`, `limit` / `first` / `last`, nested links
+- InstaQL: namespace queries, `where` equality, `$in` / `in`, `$not` / `$ne`, `$isNull`, comparisons, `$like` / `$ilike`, `and` / `or`, `order` (multi-key, `asc` / `desc`), `limit` / `first` / `last`, `offset`, `fields` projection, nested links
 - Writes: `add-attr`, `add-triple`, `retract-triple`, `delete-entity`, `deep-merge-triple`, lookup refs
 - Live updates pushed to every subscribed session of the same app
 
@@ -99,7 +99,7 @@ The integration test uses the published `@instantdb/core@1.0.67` package with no
 ./scripts/test.sh
 ```
 
-That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update. It also runs `restart.mjs`, which writes through the client, restarts the server against the same Postgres database, and verifies the data persisted.
+That script runs unit tests, starts the server, then checks that one client can write and query while another client receives the live update, and that offset/limit pagination returns the expected rows and `pageInfo` through the unmodified client. It also runs `restart.mjs`, which writes through the client, restarts the server against the same Postgres database, and verifies the data persisted.
 
 The test suite uses `INSTANT_BLOOD_DB_URL` (default `postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable`), `INSTANT_BLOOD_MIG_DB_URL` (default `postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_mig_test?sslmode=disable`), and `INSTANT_BLOOD_PORT` (default `8899`). Override those environment variables to target a different database or port; the Blood test files honor `INSTANT_BLOOD_DB_URL` and `INSTANT_BLOOD_MIG_DB_URL`, the integration scripts honor `INSTANT_BLOOD_DB_URL` and `INSTANT_BLOOD_PORT`, and `scripts/test.sh` drops and recreates the migration database derived from `INSTANT_BLOOD_MIG_DB_URL` and replays all `server/resources/migrations/*.up.sql` files in numeric order.
 
@@ -129,7 +129,7 @@ The Postgres-backed sustained-load harness (8 warmup + 32 measured rounds, 12 go
 - Dashboard and admin HTTP API
 - Streams and sync tables (client-broadcast topics are supported within ephemeral rooms)
 - Schema migrations and indexing jobs
-- `$fields`, cursors (`after` / `before`), aggregates
+- Cursors (`after` / `before`), aggregates
 - Cascade `on-delete` beyond removing inbound ref triples
 - TLS (plain `ws://` only)
 - Multi-app isolation beyond the `app-id` on `init`
