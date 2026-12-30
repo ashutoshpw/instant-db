@@ -107,6 +107,24 @@ fn adm_invalid_body() -> str {
     admin_invalid_token_body()
 }
 
+// Impersonation helpers matching @instantdb/admin's withImpersonation
+// (as-email / as-token / as-guest request headers).
+fn adm_imp_none() -> AdminImpersonation {
+    admin_impersonation_none()
+}
+
+fn adm_imp_email(email: str) -> AdminImpersonation {
+    AdminImpersonation { email: Option.Some(email.clone()), token: Option.None<str>, guest: Option.None<str> }
+}
+
+fn adm_imp_token(token: str) -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.Some(token.clone()), guest: Option.None<str> }
+}
+
+fn adm_imp_guest() -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.None<str>, guest: Option.Some("true".clone()) }
+}
+
 test "admin error bodies match the phase 3 contract exactly" {
     assert adm_invalid_body() == "{\"type\":\"record-not-found\",\"message\":\"This admin token may be expired or invalid. Or you may have provided an incorrect app ID.\"}"
     assert admin_error_json("boom", "bad") == "{\"type\":\"boom\",\"message\":\"bad\"}"
@@ -129,30 +147,30 @@ test "postgres admin query rejects missing identity bad tokens and malformed bod
         let exact_400 = adm_invalid_body()
 
         // Missing app id and missing token.
-        let r = admin_handle_query(mut opt, Option.None<str>, Option.Some(token.clone()), body_all.clone())
+        let r = admin_handle_query(mut opt, Option.None<str>, Option.Some(token.clone()), adm_imp_none(), body_all.clone())
         assert r.status == 400
         assert r.body == exact_400
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, body_all.clone())
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_none(), body_all.clone())
         assert r.status == 400
         assert r.body == exact_400
 
         // Valid uuid token that does not exist.
         let wrong_token = adm_new_uuid()?
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(wrong_token.clone()), body_all.clone())
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(wrong_token.clone()), adm_imp_none(), body_all.clone())
         assert r.status == 400
         assert r.body == exact_400
 
         // Valid token against an app id with no row.
         let other_app = adm_new_uuid()?
-        let r = admin_handle_query(mut opt, Option.Some(other_app.clone()), Option.Some(token.clone()), body_all.clone())
+        let r = admin_handle_query(mut opt, Option.Some(other_app.clone()), Option.Some(token.clone()), adm_imp_none(), body_all.clone())
         assert r.status == 400
         assert r.body == exact_400
 
         // Malformed uuid app id and token.
-        let r = admin_handle_query(mut opt, Option.Some("not-a-uuid".clone()), Option.Some(token.clone()), body_all.clone())
+        let r = admin_handle_query(mut opt, Option.Some("not-a-uuid".clone()), Option.Some(token.clone()), adm_imp_none(), body_all.clone())
         assert r.status == 400
         assert r.body == exact_400
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some("not-a-uuid".clone()), body_all.clone())
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some("not-a-uuid".clone()), adm_imp_none(), body_all.clone())
         assert r.status == 400
         assert r.body == exact_400
 
@@ -160,20 +178,20 @@ test "postgres admin query rejects missing identity bad tokens and malformed bod
         let app_b = adm_new_uuid()?
         defer adm_cleanup_opt(mut opt, app_b.clone())?
         adm_create_app_slot(mut opt, app_b.clone())?
-        let r = admin_handle_query(mut opt, Option.Some(app_b.clone()), Option.Some(token.clone()), body_all.clone())
+        let r = admin_handle_query(mut opt, Option.Some(app_b.clone()), Option.Some(token.clone()), adm_imp_none(), body_all.clone())
         assert r.status == 400
         assert r.body == exact_400
 
         // Malformed body and missing query key use the param-missing shape.
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "not-json")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "not-json")
         assert r.status == 400
         assert r.body.contains("\"type\":\"param-missing\"")
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{}")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{}")
         assert r.status == 400
         assert r.body.contains("\"type\":\"param-missing\"")
 
         // A non-object query is rejected with the same shape.
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{\"query\":3}")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":3}")
         assert r.status == 400
         assert r.body.contains("\"type\":\"param-missing\"")
     }
@@ -199,14 +217,14 @@ test "postgres admin transact commits steps then query reads them back" {
 
         // Create the attribute and one object through POST /admin/transact.
         let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
-        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), tx_body)
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), tx_body)
         assert r.status == 200
         assert r.body.contains("\"tx-id\":")
         assert !r.body.contains("\"tx-id\":\"")
 
         // The committed object is readable through POST /admin/query.
         let q_body = "{\"query\":{\"goal\":{}}}"
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), q_body)
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), q_body)
         assert r.status == 200
         assert r.body.contains("\"goal\":[")
         assert r.body.contains(g1.clone())
@@ -214,13 +232,13 @@ test "postgres admin transact commits steps then query reads them back" {
 
         // Invalid steps render the upstream-style error shape, not a crash.
         let bad_body = "{\"steps\":[[\"add-triple\",\"${g1}\",\"${missing_attr}\",\"x\"]]}"
-        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), bad_body)
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), bad_body)
         assert r.status == 400
         assert r.body.contains("\"type\":\"")
         assert r.body.contains("\"message\":\"")
 
         // Auth failures on transact use the exact invalid-token body.
-        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.None<str>, tx_body)
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_none(), tx_body)
         assert r.status == 400
         assert r.body.contains("record-not-found")
     }
@@ -303,7 +321,7 @@ test "postgres admin query returns a plain object tree for valid tokens" {
 
         // Flat query: root array, entity ids, blob titles, unqueried ref as uuids.
         let body_all = "{\"query\":{\"goal\":{}}}"
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), body_all.clone())
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), body_all.clone())
         assert r.status == 200
         assert r.body.contains("\"goal\":[")
         assert r.body.contains("\"title\":\"First\"")
@@ -318,7 +336,7 @@ test "postgres admin query returns a plain object tree for valid tokens" {
 
         // Nested query resolves tasks into child entity objects.
         let nested = "{\"query\":{\"goal\":{\"tasks\":{}}}}"
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), nested)
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), nested)
         assert r.status == 200
         assert r.body.contains("\"tasks\":[{\"id\":\"")
         assert r.body.contains("\"title\":\"T1\"")
@@ -326,7 +344,7 @@ test "postgres admin query returns a plain object tree for valid tokens" {
 
         // An etype with no entities yields an empty array.
         let empty_q = "{\"query\":{\"nothing\":{}}}"
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), empty_q)
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), empty_q)
         assert r.status == 200
         assert r.body == "{\"nothing\":[]}"
     }
@@ -345,11 +363,12 @@ test "postgres admin perm checks plan without committing and reject admin impers
         let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 716)?
         assert n == 1
 
-        // Query perms check as a guest with no rules: all three keys are
-        // present and every check is default-allow.
+        // Query perms check as an anonymous guest (as-guest header, no
+        // admin token) with no rules: all three keys are present and
+        // every check is default-allow.
         let g1 = adm_new_uuid()?
-        let qp_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"guest\":\"${g1}\"}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), qp_body)
+        let qp_body = "{\"query\":{\"goal\":{}}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), qp_body)
         assert r.status == 200
         assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
         assert r.body.contains("\"result\":{\"goal\":[]}")
@@ -359,8 +378,8 @@ test "postgres admin perm checks plan without committing and reject admin impers
         // check ok, and nothing committed.
         let attr_id = adm_new_uuid()?
         let ident_id = adm_new_uuid()?
-        let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]],\"as-user\":{\"guest\":\"${g1}\"}}"
-        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), tx_body)
+        let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), tx_body)
         assert r.status == 200
         assert r.body.contains("\"tx-id\":")
         assert !r.body.contains("\"tx-id\":\"")
@@ -371,23 +390,22 @@ test "postgres admin perm checks plan without committing and reject admin impers
 
         // Nothing was written: the planned object is absent via admin query.
         let q_body = "{\"query\":{\"goal\":{}}}"
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), q_body)
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), q_body)
         assert r.status == 200
         assert r.body == "{\"goal\":[]}"
 
-        // Admin impersonation is rejected with the exact upstream error.
-        let admin_body = "{\"query\":{\"goal\":{}},\"as-user\":\"admin\"}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), admin_body)
+        // The admin principal is rejected on perm-check routes with the
+        // exact upstream error.
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":{\"goal\":{}}}")
         assert r.status == 400
         assert r.body.contains("Cannot test perms as admin")
         assert r.body.contains("\"type\":\"")
-        let admin_body = "{\"steps\":[[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]],\"as-user\":{\"admin\":true}}"
-        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), admin_body)
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"steps\":[[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}")
         assert r.status == 400
         assert r.body.contains("Cannot test perms as admin")
 
-        // Auth failures use the exact invalid-token body.
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, qp_body)
+        // No impersonation headers and no token is the exact invalid body.
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_none(), qp_body)
         assert r.status == 400
         assert r.body.contains("record-not-found")
     }
@@ -422,7 +440,7 @@ test "postgres admin schema renders catalog and as-user resolves email token gue
         let ident_id = adm_new_uuid()?
         let g1 = adm_new_uuid()?
         let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
-        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), tx_body)
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), tx_body)
         assert r.status == 200
 
         // GET /admin/schema renders the upstream refs/blobs shape: the
@@ -440,49 +458,74 @@ test "postgres admin schema renders catalog and as-user resolves email token gue
         assert r.status == 400
         assert r.body == adm_invalid_body()
 
-        // Admin query as the seeded user by email.
-        let email_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"email\":\"${email}\"}}"
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), email_body)
+        // Impersonation matrix (header-based, matching
+        // @instantdb/admin's withImpersonation).
+
+        // as-email resolves the seeded user WITH an admin token and
+        // requires one: no token is the exact invalid body.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_email(email.clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains(g1.clone())
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_email(email.clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+
+        // as-token (a valid refresh token) needs NO authorization header
+        // and queries read as that user.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(refresh.clone()), "{\"query\":{\"goal\":{}}}")
         assert r.status == 200
         assert r.body.contains(g1.clone())
 
-        // Perm check as the seeded user by refresh token.
-        let token_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"token\":\"${refresh}\"}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), token_body)
-        assert r.status == 200
-        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
+        // A non-UUID as-token value is the malformed-param error shape.
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token("not-a-uuid".clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"malformed-param\"")
 
-        // A guest with an opaque numeric id resolves too.
-        let guest_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"guest\":7}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), guest_body)
+        // as-guest needs NO authorization header: a guest query on an
+        // empty etype returns [] and a guest transact commits a
+        // guest-visible triple.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"widget\":{}}}")
         assert r.status == 200
-        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
-
-        // Transact perm check as the user's own entity id.
-        let id_body = "{\"steps\":[[\"add-triple\",\"${g1}\",\"${attr_id}\",\"v2\"]],\"as-user\":{\"id\":\"${user_id}\"}}"
-        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), id_body)
+        assert r.body == "{\"widget\":[]}"
+        let g2 = adm_new_uuid()?
+        let guest_tx = "{\"steps\":[[\"add-triple\",\"${g2}\",\"${attr_id}\",\"guest\"]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), guest_tx)
         assert r.status == 200
-        assert r.body.contains("\"all-checks-ok?\":true")
-        assert r.body.contains("\"committed?\":false")
+        assert r.body.contains("\"tx-id\":")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains(g2.clone())
 
-        // Admin impersonation stays rejected with the exact upstream error.
-        let admin_body = "{\"query\":{\"goal\":{}},\"as-user\":\"admin\"}"
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), admin_body)
+        // Precedence: as-token wins over as-email when both are set (an
+        // email-first resolution would fail on the unknown email).
+        let both = AdminImpersonation { email: Option.Some("nobody@example.com".clone()), token: Option.Some(refresh.clone()), guest: Option.None<str> }
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, both, "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains(g1.clone())
+
+        // No headers: the admin principal. Without a token that is the
+        // exact invalid body; with one, plain query and transact work.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_none(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+
+        // Perm-check routes reject the admin principal with the exact
+        // upstream error; an impersonated perm check still works.
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":{\"goal\":{}}}")
         assert r.status == 400
         assert r.body.contains("Cannot test perms as admin")
-        let admin_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"admin\":true}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), admin_body)
-        assert r.status == 400
-        assert r.body.contains("Cannot test perms as admin")
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 200
+        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
 
         // Unresolvable principals use the param-missing error shape.
-        let unknown_email = "{\"query\":{\"goal\":{}},\"as-user\":{\"email\":\"nobody@example.com\"}}"
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), unknown_email)
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_email("nobody@example.com".clone()), "{\"query\":{\"goal\":{}}}")
         assert r.status == 400
         assert r.body.contains("\"type\":\"param-missing\"")
         let unknown_token = adm_new_uuid()?
-        let unknown_token_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"token\":\"${unknown_token}\"}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), unknown_token_body)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(unknown_token), "{\"query\":{\"goal\":{}}}")
         assert r.status == 400
         assert r.body.contains("\"type\":\"param-missing\"")
     }

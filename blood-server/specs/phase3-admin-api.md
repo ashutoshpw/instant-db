@@ -22,3 +22,16 @@ Implement the upstream-compatible app-admin HTTP surface used by the dashboard a
 - Responses are plain JSON (no `{data}` wrapper) compatible with `@instantdb/admin`: query object tree, `tx-id`, perm-check shapes, schema shape.
 - `as-token`/`as-email`/`as-guest` contexts resolve per upstream; perm-check routes reject admin impersonation.
 - Tests pass under `BLOOD_NO_VERDICT_CACHE=1 BLOOD_CC=clang-18`.
+
+## Known gaps (follow-up streams)
+
+- Permission checks are default-allow: the CEL rule engine is a separate
+  phase 3 stream, so `rule-wheres` is always empty and `check-results`
+  never deny until it lands.
+- Rule-override, `ip-override`, `origin-override`, `dangerously-commit-tx`
+  and the inference/`throw-on-missing-attrs?` options are accepted but
+  ignored, matching the reduced perm-check shapes above.
+- Admin token verification and impersonation resolution
+  (`as-token`/`as-email`/`as-guest`) live in `admin.blood`, not
+  `auth.blood` as the plan sketch above suggests; `auth.blood` keeps
+  refresh-token resolution only.

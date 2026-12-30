@@ -56,13 +56,9 @@ pub fn verify_admin_token(mut storage: Storage, app_id: str, token: str) -> bool
 
 // Entry point for POST /admin/query. `storage` is borrowed and restored so
 // the server loop keeps its connection; nothing here consumes it.
-pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
     let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
     let app_id_v = match app_id {
-        .Some(v) => v,
-        .None => return invalid,
-    }
-    let token_v = match token {
         .Some(v) => v,
         .None => return invalid,
     }
@@ -73,30 +69,45 @@ pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, tok
         .Some(v) => v,
         .None => return admin_param_response("The query param is missing."),
     }
-    let as_user = match json_get(parsed, "as-user") {
-        .Some(v) => v,
-        .None => std.json.Value.Null,
-    }
     let s = match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => return invalid,
         .Some(v) => v,
     }
-    let principal = resolve_as_user(mut s, app_id_v.clone(), as_user)
-    match principal {
-        .Missing => {}
-        .Entity { .. } => {}
-        .Admin => {
+    // Authenticate before resolving any user/email/refresh-token row:
+    // the admin Bearer token is verified only when the impersonation
+    // headers require it (as-token and as-guest run without one).
+    if admin_requires_token(impersonation.clone()) {
+        let token_v = match token {
+            .Some(v) => v,
+            .None => {
+                let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+                admin_discard_storage_option(move old_storage)
+                return invalid
+            }
+        }
+        if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
-            return perms_admin_rejection()
+            return invalid
         }
+    }
+    let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
+    match principal {
+        .Admin => {}
+        .Guest => {}
+        .Entity { .. } => {}
         .Bad { message } => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return admin_param_response(message)
         }
+        .Malformed { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_malformed_param_response(message)
+        }
     }
-    let outcome = admin_run_query(mut s, app_id_v, token_v, q)
+    let outcome = admin_run_query(mut s, app_id_v, q)
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     admin_discard_storage_option(move old_storage)
     match outcome {
@@ -110,13 +121,9 @@ pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, tok
 // Entry point for POST /admin/transact. Same auth and JSON parsing path as
 // /admin/query; applies the tx steps through the normal transaction
 // machinery and returns the committed tx id.
-pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
     let app_id_v = match app_id {
-        .Some(v) => v,
-        .None => return invalid,
-    }
-    let token_v = match token {
         .Some(v) => v,
         .None => return invalid,
     }
@@ -127,30 +134,45 @@ pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, 
         .Some(v) => v,
         .None => return admin_param_response("The steps param is missing."),
     }
-    let as_user = match json_get(parsed, "as-user") {
-        .Some(v) => v,
-        .None => std.json.Value.Null,
-    }
     let s = match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => return invalid,
         .Some(v) => v,
     }
-    let principal = resolve_as_user(mut s, app_id_v.clone(), as_user)
-    match principal {
-        .Missing => {}
-        .Entity { .. } => {}
-        .Admin => {
+    // Authenticate before resolving any user/email/refresh-token row:
+    // the admin Bearer token is verified only when the impersonation
+    // headers require it (as-token and as-guest run without one).
+    if admin_requires_token(impersonation.clone()) {
+        let token_v = match token {
+            .Some(v) => v,
+            .None => {
+                let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+                admin_discard_storage_option(move old_storage)
+                return invalid
+            }
+        }
+        if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
-            return perms_admin_rejection()
+            return invalid
         }
+    }
+    let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
+    match principal {
+        .Admin => {}
+        .Guest => {}
+        .Entity { .. } => {}
         .Bad { message } => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return admin_param_response(message)
         }
+        .Malformed { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_malformed_param_response(message)
+        }
     }
-    let outcome = admin_run_transact(mut s, app_id_v, token_v, steps)
+    let outcome = admin_run_transact(mut s, app_id_v, steps)
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     admin_discard_storage_option(move old_storage)
     match outcome {
@@ -387,38 +409,56 @@ pub fn admin_handle_schema(mut storage: Option<Storage>, app_id: Option<str>, to
     AdminResponse { status: 200, body: body }
 }
 
-// ---- as-user impersonation resolution (step B) ----
+// ---- Impersonation (as-email / as-token / as-guest headers) ----
 
-// What an as-user param resolved to: no impersonation, the rejected admin
-// principal, an unresolvable param, or a concrete principal entity id.
+// Impersonation arrives as HTTP request headers set by @instantdb/admin's
+// withImpersonation: "as-email", "as-token" and "as-guest", with
+// precedence as-token > as-email > as-guest. Only as-email impersonation
+// still requires the admin Bearer token; as-token and as-guest run
+// without one.
+pub struct AdminImpersonation {
+    pub email: Option<str>,
+    pub token: Option<str>,
+    pub guest: Option<str>,
+}
+
+// No impersonation headers: the request runs as the admin principal.
+pub fn admin_impersonation_none() -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.None<str>, guest: Option.None<str> }
+}
+
+// Whether the request must carry (and verify) an admin Bearer token:
+// everything except as-token and as-guest impersonation does.
+priv fn admin_requires_token(imp: AdminImpersonation) -> bool {
+    match imp.token {
+        .Some(_) => return false
+        .None => {}
+    }
+    match imp.guest {
+        .Some(_) => return false
+        .None => {}
+    }
+    true
+}
+
 priv enum Impersonation {
-    Missing,
     Admin,
+    Guest,
     Bad { message: str },
+    Malformed { message: str },
     Entity { id: str },
 }
 
 priv fn as_user_unresolved() -> str {
-    "The as-user param could not be resolved: no matching user was found."
+    "The impersonation target could not be resolved: no matching user was found."
 }
 
-// {"guest": <id>} and {"id": <uuid>} name the principal entity directly.
-// Guests may use arbitrary opaque ids (the user row is created lazily), so
-// string and numeric ids are accepted verbatim.
-priv fn admin_principal_from_id(v: std.json.Value, bad: str) -> Impersonation {
-    match v.as_str() {
-        .Some(text) => {
-            if text.len() == 0 {
-                return .Bad { message: bad.clone() }
-            }
-            return .Entity { id: text }
-        }
-        .None => {}
-    }
-    if v.is_number() {
-        return .Entity { id: v.encode() }
-    }
-    .Bad { message: bad.clone() }
+priv fn as_token_malformed() -> str {
+    "The as-token header must be a UUID."
+}
+
+priv fn admin_malformed_param_response(message: str) -> AdminResponse {
+    AdminResponse { status: 400, body: admin_error_json("malformed-param", message) }
 }
 
 // Resolves {"email": <string>} against the app's $users triples.
@@ -440,79 +480,36 @@ priv fn admin_user_by_email(mut s: Storage, app_id: str, email: str) -> Imperson
     }
 }
 
-// Resolves the as-user JSON value the same way the runtime ops do:
-// the literal admin principal, {"admin": ...}, {"email": ...},
-// {"token": ...}, {"guest": <id>} or {"id": <uuid>}.
-priv fn resolve_as_user(mut s: Storage, app_id: str, v: std.json.Value) -> Impersonation needs { std.sys.Net, std.sys.Poll } {
-    if perms_as_admin(v) {
-        return .Admin
-    }
-    match json_get(v, "email") {
-        .Some(email_v) => {
-            if !email_v.is_null() {
-                match email_v.as_str() {
-                    .Some(email) => return admin_user_by_email(mut s, app_id, email)
-                    .None => return .Bad { message: "The as-user email param must be a string." }
-                }
+// Resolves the impersonation headers the same way the runtime ops do:
+// as-token looks up the refresh token, as-email matches the app's
+// $users triples and as-guest is an anonymous guest (current-user nil
+// upstream). No impersonation header means the admin principal.
+priv fn resolve_impersonation(mut s: Storage, app_id: str, imp: AdminImpersonation) -> Impersonation needs { std.sys.Net, std.sys.Poll } {
+    match imp.token {
+        .Some(token) => {
+            let _token_uuid = pg.decode_uuid(token) catch {
+                _ => return .Malformed { message: as_token_malformed() }
+            }
+            match resolve_refresh_token(mut s, app_id, token) {
+                .Some(user) => return .Entity { id: user.id }
+                .None => return .Bad { message: as_user_unresolved() }
             }
         }
         .None => {}
     }
-    match json_get(v, "token") {
-        .Some(token_v) => {
-            if !token_v.is_null() {
-                match token_v.as_str() {
-                    .Some(token) => {
-                        match resolve_refresh_token(mut s, app_id, token) {
-                            .Some(user) => return .Entity { id: user.id }
-                            .None => return .Bad { message: as_user_unresolved() }
-                        }
-                    }
-                    .None => return .Bad { message: "The as-user token param must be a string." }
-                }
-            }
-        }
+    match imp.email {
+        .Some(email) => return admin_user_by_email(mut s, app_id, email)
         .None => {}
     }
-    match json_get(v, "guest") {
-        .Some(guest_v) => {
-            if !guest_v.is_null() {
-                return admin_principal_from_id(guest_v, "The as-user guest param must be a string or a number.")
-            }
-        }
+    match imp.guest {
+        .Some(_) => return .Guest
         .None => {}
     }
-    match json_get(v, "id") {
-        .Some(id_v) => {
-            if !id_v.is_null() {
-                return admin_principal_from_id(id_v, "The as-user id param must be a string or a number.")
-            }
-        }
-        .None => {}
-    }
-    if v.is_null() {
-        return .Missing
-    }
-    .Bad { message: as_user_unresolved() }
+    .Admin
 }
 
 // ---- Perm-check routes (POST /admin/query_perms_check and
 // POST /admin/transact_perms_check) ----
-
-// Perm-check impersonation: the literal admin principal and {"admin": ...}
-// are rejected; {"email"}, {"token"}, {"guest"} and {"id"} resolve against
-// the app's users the same way the runtime ops resolve them.
-priv fn perms_as_admin(v: std.json.Value) -> bool {
-    match v.as_str() {
-        .Some(s) => return s == "admin",
-        .None => {}
-    }
-    match json_get(v, "admin") {
-        .Some(_) => return true,
-        .None => {}
-    }
-    false
-}
 
 priv fn perms_admin_rejection() -> AdminResponse {
     AdminResponse { status: 400, body: admin_error_json("bad-request", "Cannot test perms as admin") }
@@ -525,13 +522,9 @@ priv fn perms_admin_rejection() -> AdminResponse {
 // passes) and each checked rule renders as the reduced tuple
 // ["view", <etype>, true]; rule-wheres is empty. `result` carries the
 // plain object tree.
-pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
     let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
     let app_id_v = match app_id {
-        .Some(v) => v,
-        .None => return invalid,
-    }
-    let token_v = match token {
         .Some(v) => v,
         .None => return invalid,
     }
@@ -542,30 +535,50 @@ pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Opti
         .Some(v) => v,
         .None => return admin_param_response("The query param is missing."),
     }
-    let as_user = match json_get(parsed, "as-user") {
-        .Some(v) => v,
-        .None => std.json.Value.Null,
-    }
     let s = match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => return invalid,
         .Some(v) => v,
     }
-    let principal = resolve_as_user(mut s, app_id_v.clone(), as_user)
+    // Authenticate before resolving any user/email/refresh-token row:
+    // the admin Bearer token is verified only when the impersonation
+    // headers require it (as-token and as-guest run without one).
+    if admin_requires_token(impersonation.clone()) {
+        let token_v = match token {
+            .Some(v) => v,
+            .None => {
+                let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+                admin_discard_storage_option(move old_storage)
+                return invalid
+            }
+        }
+        if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return invalid
+        }
+    }
+    let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
     match principal {
-        .Missing => {}
-        .Entity { .. } => {}
+        // Only the perm-check routes reject the admin principal.
         .Admin => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return perms_admin_rejection()
         }
+        .Guest => {}
+        .Entity { .. } => {}
         .Bad { message } => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return admin_param_response(message)
         }
+        .Malformed { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_malformed_param_response(message)
+        }
     }
-    let outcome = admin_run_perms_query(mut s, app_id_v, token_v, q, principal)
+    let outcome = admin_run_perms_query(mut s, app_id_v, q, principal)
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     admin_discard_storage_option(move old_storage)
     match outcome {
@@ -576,16 +589,14 @@ pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Opti
     }
 }
 
-priv fn admin_run_perms_query(mut s: Storage, app_id: str, token: str, q: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
-    if !verify_admin_token(mut s, app_id.clone(), token) {
-        return .Invalid
-    }
+priv fn admin_run_perms_query(mut s: Storage, app_id: str, q: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
     // The impersonated principal rides along for rule evaluation; with no
     // rules installed, checks stay default-allow regardless of who it is.
     let _as_user = match principal {
-        .Missing => "".clone()
         .Admin => "admin".clone()
+        .Guest => "".clone()
         .Bad { .. } => "".clone()
+        .Malformed { .. } => "".clone()
         .Entity { id } => id
     }
     let loaded = Storage.load_app(mut s, app_id) catch { _ => return .StorageFail }
@@ -630,13 +641,9 @@ priv fn admin_run_perms_query(mut s: Storage, app_id: str, token: str, q: std.js
 // checks use default-allow semantics and each planned program step
 // renders as a reduced tuple; committed? is always false and tx-id is
 // the prospective next transaction id.
-pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
     let app_id_v = match app_id {
-        .Some(v) => v,
-        .None => return invalid,
-    }
-    let token_v = match token {
         .Some(v) => v,
         .None => return invalid,
     }
@@ -647,30 +654,50 @@ pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: O
         .Some(v) => v,
         .None => return admin_param_response("The steps param is missing."),
     }
-    let as_user = match json_get(parsed, "as-user") {
-        .Some(v) => v,
-        .None => std.json.Value.Null,
-    }
     let s = match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => return invalid,
         .Some(v) => v,
     }
-    let principal = resolve_as_user(mut s, app_id_v.clone(), as_user)
+    // Authenticate before resolving any user/email/refresh-token row:
+    // the admin Bearer token is verified only when the impersonation
+    // headers require it (as-token and as-guest run without one).
+    if admin_requires_token(impersonation.clone()) {
+        let token_v = match token {
+            .Some(v) => v,
+            .None => {
+                let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+                admin_discard_storage_option(move old_storage)
+                return invalid
+            }
+        }
+        if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return invalid
+        }
+    }
+    let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
     match principal {
-        .Missing => {}
-        .Entity { .. } => {}
+        // Only the perm-check routes reject the admin principal.
         .Admin => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return perms_admin_rejection()
         }
+        .Guest => {}
+        .Entity { .. } => {}
         .Bad { message } => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return admin_param_response(message)
         }
+        .Malformed { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_malformed_param_response(message)
+        }
     }
-    let outcome = admin_run_perms_transact(mut s, app_id_v, token_v, steps, principal)
+    let outcome = admin_run_perms_transact(mut s, app_id_v, steps, principal)
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     admin_discard_storage_option(move old_storage)
     match outcome {
@@ -681,16 +708,14 @@ pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: O
     }
 }
 
-priv fn admin_run_perms_transact(mut s: Storage, app_id: str, token: str, steps: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if !verify_admin_token(mut s, app_id.clone(), token) {
-        return .Invalid
-    }
+priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     // The impersonated principal rides along for rule evaluation; with no
     // rules installed, checks stay default-allow regardless of who it is.
     let _as_user = match principal {
-        .Missing => "".clone()
         .Admin => "admin".clone()
+        .Guest => "".clone()
         .Bad { .. } => "".clone()
+        .Malformed { .. } => "".clone()
         .Entity { id } => id
     }
     let base_tx: i64 = 0
@@ -748,10 +773,7 @@ priv fn admin_run_perms_transact(mut s: Storage, app_id: str, token: str, steps:
 // Storage failures collapse into .StorageFail so the caller renders the
 // exact record-not-found body; malformed queries produce .Bad with a
 // human-readable message.
-priv fn admin_run_query(mut s: Storage, app_id: str, token: str, q: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
-    if !verify_admin_token(mut s, app_id.clone(), token) {
-        return .Invalid
-    }
+priv fn admin_run_query(mut s: Storage, app_id: str, q: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
     let loaded = Storage.load_app(mut s, app_id) catch { _ => return .StorageFail }
     let db = match loaded {
         .Some(snapshot) => AppDb.from_snapshot(snapshot),
@@ -764,18 +786,17 @@ priv fn admin_run_query(mut s: Storage, app_id: str, token: str, q: std.json.Val
 }
 
 // Applies the transact steps with the same machinery as the runtime
-// /transact op: verify the token, load the app snapshot, run
+// /transact op: load the app snapshot, run
 // apply_tx_steps, diff a TransactionPlan and commit it. Bad steps carry
 // the model error message; storage failures collapse into .StorageFail
 // so the caller renders the exact invalid body (matching /admin/query).
-priv fn admin_run_transact(mut s: Storage, app_id: str, token: str, steps: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if !verify_admin_token(mut s, app_id.clone(), token) {
-        return .Invalid
-    }
+priv fn admin_run_transact(mut s: Storage, app_id: str, steps: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let loaded = Storage.load_app(mut s, app_id.clone()) catch { _ => return .StorageFail }
+    // Like the query path, a missing app renders the exact invalid body;
+    // never auto-create an app row just because a tx arrived for it.
     let before = match loaded {
         .Some(snapshot) => AppDb.from_snapshot(snapshot),
-        .None => AppDb.new(app_id.clone()),
+        .None => return .Invalid,
     }
     let next = before.clone()
     let _local_id = apply_tx_steps(mut next, steps, admin_now_millis()) catch {
