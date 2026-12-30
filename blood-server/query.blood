@@ -20,12 +20,23 @@ priv struct OrderSpec {
     is_created_at: bool,
 }
 
+priv struct Cursor {
+    eid: str,
+    attr_id: str,
+    value: std.json.Value,
+    created_at: i64,
+}
+
 priv struct QueryOptions {
     order_specs: Vec<OrderSpec>,
     limit: Option<u64>,
     last: bool,
     offset: Option<u64>,
     fields: Option<Vec<str>>,
+    before: Option<Cursor>,
+    after: Option<Cursor>,
+    before_inclusive: bool,
+    after_inclusive: bool,
     has_page_options: bool,
 }
 
@@ -86,6 +97,10 @@ priv fn empty_options() -> QueryOptions {
         last: false,
         offset: Option.None<u64>,
         fields: Option.None<Vec<str>>,
+        before: Option.None<Cursor>,
+        after: Option.None<Cursor>,
+        before_inclusive: false,
+        after_inclusive: false,
         has_page_options: false,
     }
 }
@@ -94,6 +109,75 @@ priv fn option_value(opts: std.json.Value, key: str) -> Option<std.json.Value> {
     match json_get(opts, key) {
         .Some(v) => if v.is_null() { Option.None<std.json.Value> } else { Option.Some(v) }
         .None => Option.None<std.json.Value>
+    }
+}
+
+priv fn parse_cursor(v: std.json.Value) -> Cursor fails { QueryError } {
+    let encoded = v.encode()
+    if !v.is_array() {
+        fail .BadQuery { message: "Expected a join row for the cursor, got ${encoded}." }
+    }
+    let n = v.len()
+    if n != 3 && n != 4 {
+        fail .BadQuery { message: "Expected a join row with 4 items for the cursor, got ${encoded}." }
+    }
+    let e_item = v.at(0) catch {
+        NotFound {} => fail .BadQuery { message: "Expected a join row for the cursor, got ${encoded}." }
+    }
+    let eid = match e_item.as_str() {
+        .Some(s) => s.clone()
+        .None => fail .BadQuery { message: "Expected a join row with a string entity id in the first position, got ${e_item.encode()}." }
+    }
+    let a_item = v.at(1) catch {
+        NotFound {} => fail .BadQuery { message: "Expected a join row for the cursor, got ${encoded}." }
+    }
+    let attr_id = match a_item.as_str() {
+        .Some(s) => s.clone()
+        .None => fail .BadQuery { message: "Expected a join row with a uuid attribute id in the second position, got ${a_item.encode()}." }
+    }
+    let val_item = v.at(2) catch {
+        NotFound {} => fail .BadQuery { message: "Expected a join row for the cursor, got ${encoded}." }
+    }
+    // 3-tuple cursors omit the created-at timestamp; upstream treats the
+    // missing timestamp as 0 when the query orders by serverCreatedAt.
+    let created_at: i64 = 0
+    if n == 4 {
+        let t_item = v.at(3) catch {
+            NotFound {} => fail .BadQuery { message: "Expected a join row for the cursor, got ${encoded}." }
+        }
+        match t_item.as_i64() {
+            .Some(t) => created_at = t
+            .None => fail .BadQuery { message: "Expected a join row with an integer created_at in the last position, got ${t_item.encode()}." }
+        }
+    }
+    Cursor { eid, attr_id, value: val_item.clone(), created_at }
+}
+
+priv fn parse_bool_option(v: std.json.Value, field_name: str) -> bool fails { QueryError } {
+    match v.as_bool() {
+        .Some(b) => b
+        .None => fail .BadQuery { message: "The ${field_name} field must be a boolean. Got ${v.encode()}." }
+    }
+}
+
+priv fn attr_label(db: AppDb, attr_id: str) -> Option<str> {
+    match db.attrs.lookup(attr_id.clone()) {
+        .Some(a) => {
+            let label = a.forward.label.clone()
+            if label == "id" { Option.Some("serverCreatedAt") } else { Option.Some(label) }
+        }
+        .None => Option.None<str>
+    }
+}
+
+priv fn wrong_attribute_message(db: AppDb, order_spec: OrderSpec, cursor_attr_id: str) -> str {
+    let order_label = match attr_label(db.clone(), order_spec.attr_id.clone()) {
+        .Some(l) => l
+        .None => order_spec.attr_id.clone()
+    }
+    match attr_label(db, cursor_attr_id) {
+        .Some(cursor_label) => "The query orders by `${order_label}`, but the query that returned the cursor orders by `${cursor_label}`."
+        .None => "The query orders by `${order_label}`, but the query that returned the cursor orders by a missing attribute."
     }
 }
 
@@ -123,6 +207,22 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
         .Some(v) => Option.Some(parse_non_negative_integer(v)?),
         .None => Option.None<u64>
     }
+    let before_val: Option<Cursor> = match option_value(opts_v.clone(), "before") {
+        .Some(v) => Option.Some(parse_cursor(v)?),
+        .None => Option.None<Cursor>
+    }
+    let after_val: Option<Cursor> = match option_value(opts_v.clone(), "after") {
+        .Some(v) => Option.Some(parse_cursor(v)?),
+        .None => Option.None<Cursor>
+    }
+    let before_incl_val: Option<bool> = match option_value(opts_v.clone(), "beforeInclusive") {
+        .Some(v) => Option.Some(parse_bool_option(v, "beforeInclusive")?),
+        .None => Option.None<bool>
+    }
+    let after_incl_val: Option<bool> = match option_value(opts_v.clone(), "afterInclusive") {
+        .Some(v) => Option.Some(parse_bool_option(v, "afterInclusive")?),
+        .None => Option.None<bool>
+    }
 
     let fields_v: Option<std.json.Value> = option_value(opts_v.clone(), "fields")
     match fields_v.clone() {
@@ -136,7 +236,7 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
 
     check_unknown_options(opts_v)?
 
-    if level > 0 && offset_val.is_some() {
+    if level > 0 && (offset_val.is_some() || before_val.is_some() || after_val.is_some()) {
         fail .BadQuery { message: "We currently only support `offset`, `before`, and `after` clauses on the top-level field. Limit fields will be ignored" }
     }
 
@@ -158,9 +258,34 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
         fail .BadQuery { message: "Only provide one of ${limit_names}." }
     }
 
+    let has_cursor_option = before_val.is_some()
+        || after_val.is_some()
+        || before_incl_val.is_some()
+        || after_incl_val.is_some()
     let resolved_order: Vec<OrderSpec> = []
-    if level == 0 && (raw_order.len() > 0 || limit_val.is_some() || first_val.is_some() || last_val.is_some() || offset_val.is_some()) {
-        resolved_order = resolve_order_specs(db, etype, raw_order)?
+    if level == 0 && (raw_order.len() > 0 || limit_val.is_some() || first_val.is_some() || last_val.is_some() || offset_val.is_some() || has_cursor_option) {
+        resolved_order = resolve_order_specs(db.clone(), etype, raw_order)?
+    }
+    if resolved_order.len() > 0 {
+        let primary = resolved_order[0].clone()
+        match before_val.clone() {
+            .Some(c) => {
+                if c.attr_id != primary.attr_id {
+                    let detail = wrong_attribute_message(db.clone(), primary.clone(), c.attr_id.clone())
+                    fail .BadQuery { message: "Invalid before cursor. ${detail}" }
+                }
+            }
+            .None => {}
+        }
+        match after_val.clone() {
+            .Some(c) => {
+                if c.attr_id != primary.attr_id {
+                    let detail = wrong_attribute_message(db.clone(), primary.clone(), c.attr_id.clone())
+                    fail .BadQuery { message: "Invalid after cursor. ${detail}" }
+                }
+            }
+            .None => {}
+        }
     }
 
     let validated_fields: Option<Vec<str>> = Option.None<Vec<str>>
@@ -199,13 +324,23 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
         chosen_last = true
     }
 
+    let before_inclusive = match before_incl_val.clone() {
+        .Some(b) => b
+        .None => false
+    }
+    let after_inclusive = match after_incl_val.clone() {
+        .Some(b) => b
+        .None => false
+    }
     let has_page_options = raw_order.len() > 0
         || limit_val.is_some()
         || first_val.is_some()
         || last_val.is_some()
         || offset_val.is_some()
-        || option_value(opts_v.clone(), "before").is_some()
-        || option_value(opts_v, "after").is_some()
+        || before_val.is_some()
+        || after_val.is_some()
+        || before_incl_val.is_some()
+        || after_incl_val.is_some()
 
     QueryOptions {
         order_specs: resolved_order,
@@ -213,6 +348,10 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
         last: chosen_last,
         offset: offset_val,
         fields: validated_fields,
+        before: before_val,
+        after: after_val,
+        before_inclusive,
+        after_inclusive,
         has_page_options,
     }
 }
@@ -474,6 +613,92 @@ priv fn slice_page(move ids: Vec<str>, offset: u64, limit: Option<u64>) -> Vec<s
     out
 }
 
+priv fn cursor_compare(db: AppDb, eid: str, cursor: Cursor, spec: OrderSpec) -> std.Ordering {
+    let primary_cmp: std.Ordering = if spec.is_created_at {
+        let t = triple_time(db.clone(), eid.clone(), spec.attr_id.clone())
+        if t < cursor.created_at {
+            std.Ordering.Less
+        } else if t > cursor.created_at {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    } else {
+        cmp_order_values(order_value(db, eid, spec), cursor.value)
+    }
+    match primary_cmp {
+        .Equal => query_cmp_str(eid, cursor.eid)
+        other => other
+    }
+}
+
+priv fn cursor_keeps(cmp: std.Ordering, dir: OrderDir, is_before: bool, inclusive: bool) -> bool {
+    match dir {
+        .Asc => if is_before {
+            match cmp {
+                .Less => true
+                .Equal => inclusive
+                .Greater => false
+            }
+        } else {
+            match cmp {
+                .Greater => true
+                .Equal => inclusive
+                .Less => false
+            }
+        }
+        .Desc => if is_before {
+            match cmp {
+                .Greater => true
+                .Equal => inclusive
+                .Less => false
+            }
+        } else {
+            match cmp {
+                .Less => true
+                .Equal => inclusive
+                .Greater => false
+            }
+        }
+    }
+}
+
+priv fn apply_cursors(db: AppDb, move ids: Vec<str>, opts: QueryOptions) -> Vec<str> {
+    if opts.before.is_none() && opts.after.is_none() {
+        return ids
+    }
+    if opts.order_specs.len() == 0 {
+        return ids
+    }
+    let spec = opts.order_specs[0].clone()
+    let out: Vec<str> = []
+    for eid in ids {
+        let keep = true
+        match opts.before.clone() {
+            .Some(cursor) => {
+                let cmp = cursor_compare(db.clone(), eid.clone(), cursor, spec.clone())
+                if !cursor_keeps(cmp, spec.dir, true, opts.before_inclusive) {
+                    keep = false
+                }
+            }
+            .None => {}
+        }
+        match opts.after.clone() {
+            .Some(cursor) => {
+                if keep {
+                    let cmp = cursor_compare(db.clone(), eid.clone(), cursor, spec.clone())
+                    if !cursor_keeps(cmp, spec.dir, false, opts.after_inclusive) {
+                        keep = false
+                    }
+                }
+            }
+            .None => {}
+        }
+        if keep { out.push(eid.clone()) }
+    }
+    out
+}
+
 priv fn apply_page(move ids: Vec<str>, opts: QueryOptions) -> Vec<str> {
     let offset = match opts.offset.clone() {
         .Some(n) => n
@@ -500,7 +725,8 @@ priv fn collect_form(db: AppDb, etype: str, form: std.json.Value, restrict: Opti
     } else {
         filtered
     }
-    let paged = if level == 0 { apply_page(ordered.clone(), opts.clone()) } else { ordered.clone() }
+    let bounded = if level == 0 { apply_cursors(db, ordered.clone(), opts.clone()) } else { ordered.clone() }
+    let paged = if level == 0 { apply_page(bounded, opts.clone()) } else { ordered.clone() }
     if level == 0 && root_key != "" && opts.has_page_options {
         page_info.push(root_page_info(db, root_key, ordered, paged.clone(), opts))
     }
@@ -548,17 +774,28 @@ priv fn root_page_info(db: AppDb, key: str, ordered: Vec<str>, paged: Vec<str>, 
     let selected = paged.len()
     let has_next = false
     let has_prev = false
-    if opts.last {
-        has_next = offset > 0
-        has_prev = total > offset + selected || (selected == 0 && offset > 0)
-    } else {
-        match opts.limit.clone() {
-            .Some(limit) => {
-                has_next = offset + limit < total
+    if selected > 0 {
+        let first_idx: u64 = 0
+        let last_idx: u64 = 0
+        let found_first = false
+        let found_last = false
+        let i: u64 = 0
+        while i < total {
+            if !found_first && ordered[i] == paged[0] {
+                first_idx = i
+                found_first = true
             }
-            .None => {}
+            if !found_last && ordered[i] == paged[selected - 1] {
+                last_idx = i
+                found_last = true
+            }
+            i += 1
         }
-        has_prev = offset > 0
+        has_next = found_last && last_idx + 1 < total
+        has_prev = found_first && first_idx > 0
+    } else {
+        has_next = false
+        has_prev = offset > 0 || opts.after.is_some()
     }
     let start_cursor = if selected > 0 {
         cursor_json(db, paged[0].clone(), spec.clone())
