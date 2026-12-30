@@ -222,3 +222,108 @@ test "postgres storage download serves blob bytes with upstream error contract" 
         assert dl_guest.status == 403
     }
 }
+
+// Focused step-C coverage for DELETE /storage/files: upload → delete by
+// query path removes every $files triple and the blob row, a repeat delete
+// is idempotent ({"data":{"id":null}}), the JSON {"path"} body resolves the
+// same way, and the auth contract holds (401 unauthenticated, 401 invalid
+// token, 404 unknown app, 400 missing path, 403 policy-denied guest).
+@tag("postgres")
+test "postgres storage delete removes file entity and blob with idempotent missing delete" {
+    provide { std.sys.Host } {
+        let storage = sft_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = sft_new_uuid()?
+        defer sft_cleanup_app(mut storage, app_id.clone())
+        let user_id = sft_new_uuid()?
+        let guest_id = sft_new_uuid()?
+        let aid = pg.decode_uuid(app_id.clone())?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let _ = sft_q_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'files-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 735)?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
+        let token = "46799aab-dddd-4eee-8fff-000000000001"
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+        assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
+        let guest_token = "46799aab-dddd-4eee-8fff-000000000002"
+        assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
+
+        // Upload the file to delete (no content-type/disposition headers, so
+        // the entity carries exactly the id/path/size/location-id/key-version
+        // triples).
+        let body = std.bytes.Bytes.new()
+        body.push_str("delete me")
+        let up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/gone.txt\r\ncontent-length: 9\r\n\r\n"
+        let up = storage_upload_response(mut storage, up_head, body.view_of())
+        assert up.status == 200
+        let parsed = std.json.Value.parse(up.body) catch { _ => std.json.Value.Null }
+        let data = json_get(parsed.clone(), "data") ?? std.json.Value.Null
+        let entity_id = json_str_field(data, "id") ?? ""
+        assert entity_id.len() == 36
+        let entity_uuid = pg.decode_uuid(entity_id.clone())?
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 736)? == "5"
+
+        // Delete by query path: 200 with the deleted entity id.
+        let del_target = "/storage/files?filename=test/gone.txt"
+        let del_head = "DELETE ${del_target} HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let empty_body = std.bytes.Bytes.new()
+        let del = storage_delete_response(mut storage, del_head, empty_body.view_of())
+        assert del.status == 200
+        assert del.body == "{\"data\":{\"id\":\"${entity_id}\"}}"
+
+        // Every $files triple of the entity is gone, the path no longer
+        // resolves, and the blob row was removed.
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 736)? == "0"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND attr_id='${SYSTEM_FILES_PATH_ATTR}'::uuid AND value #>> '{}'='test/gone.txt'", [pg.Param.uuid(aid)], 737)? == "0"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 738)? == "0"
+
+        // Deleting the same path again is idempotent: 200 with a null id.
+        let del_again = storage_delete_response(mut storage, del_head, empty_body.view_of())
+        assert del_again.status == 200
+        assert del_again.body == "{\"data\":{\"id\":null}}"
+
+        // A JSON {"path"} body resolves the file the same way.
+        let second_body = std.bytes.Bytes.new()
+        second_body.push_str("also gone")
+        let up2_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/also-gone.txt\r\ncontent-length: 9\r\n\r\n"
+        let up2 = storage_upload_response(mut storage, up2_head, second_body.view_of())
+        assert up2.status == 200
+        let json_body = std.bytes.Bytes.new()
+        json_body.push_str("{\"path\":\"test/also-gone.txt\"}")
+        let del_json_head = "DELETE /storage/files HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let del_json = storage_delete_response(mut storage, del_json_head, json_body.view_of())
+        assert del_json.status == 200
+        let parsed2 = std.json.Value.parse(del_json.body) catch { _ => std.json.Value.Null }
+        let data2 = json_get(parsed2, "data") ?? std.json.Value.Null
+        let deleted_id = json_str_field(data2, "id") ?? ""
+        assert deleted_id.len() == 36
+        assert sft_q_text(mut storage, "SELECT count(*) FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 738)? == "0"
+
+        // No authorization header: 401 with the bare upstream body.
+        let anon_head = "DELETE /storage/files?filename=test/gone.txt HTTP/1.1\r\napp-id: ${app_id}\r\n\r\n"
+        let del_anon = storage_delete_response(mut storage, anon_head, empty_body.view_of())
+        assert del_anon.status == 401
+        assert del_anon.body == "{\"error\":\"Unauthorized\"}"
+
+        // Invalid token: 401.
+        let bad_head = "DELETE /storage/files?filename=test/gone.txt HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer not-a-real-token\r\n\r\n"
+        let del_bad = storage_delete_response(mut storage, bad_head, empty_body.view_of())
+        assert del_bad.status == 401
+
+        // Unknown app: 404 App not found, checked before auth.
+        let unknown_app = sft_new_uuid()?
+        let unknown_head = "DELETE /storage/files?filename=test/gone.txt HTTP/1.1\r\napp-id: ${unknown_app}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let del_unknown = storage_delete_response(mut storage, unknown_head, empty_body.view_of())
+        assert del_unknown.status == 404
+        assert del_unknown.body == "{\"error\":{\"message\":\"App not found.\"}}"
+
+        // Missing path parameter (no query, no body): 400.
+        let no_path_head = "DELETE /storage/files HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let del_no_path = storage_delete_response(mut storage, no_path_head, empty_body.view_of())
+        assert del_no_path.status == 400
+
+        // Guest session: authenticated but denied by the storage policy (403).
+        let guest_head = "DELETE /storage/files?filename=test/gone.txt HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${guest_token}\r\n\r\n"
+        let del_guest = storage_delete_response(mut storage, guest_head, empty_body.view_of())
+        assert del_guest.status == 403
+    }
+}

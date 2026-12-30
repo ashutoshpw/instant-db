@@ -15,6 +15,11 @@ namespace instant_blood
 // <location-id>) — step B: serves the stored blob bytes with the stored
 // content type/disposition behind the same deny-by-default storage policy
 // (see file_download_core below).
+//
+// DELETE /storage/files — step C: idempotent delete of the $files entity for
+// a path (all of its triples in one transaction) plus a best-effort
+// blood_file_blobs row removal, behind the same deny-by-default storage
+// policy (see file_delete_core below).
 
 // Hard cap on upload bodies buffered in memory. Requests above this are
 // rejected with 413 before the body is read.
@@ -574,4 +579,147 @@ priv fn sf_row_opt_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fails 
         .Some(bytes) => Option.Some(try { std.bytes.to_str(bytes)? } catch { e => fail FileApiError.Storage { message: std.text.show(e) } }),
         .None => Option.None<str>,
     }
+}
+
+// Full delete request handling: parses the request, authenticates, deletes
+// the $files triples and the stored blob. Never fails — every failure
+// becomes an HTTP status with an upstream-compatible JSON body. A request
+// for a path with no file still answers 200 with id null (idempotent
+// delete).
+pub fn storage_delete_response(mut storage: Storage, head: str, body: [u8]) -> FileResponse needs { std.sys.Net, std.sys.Poll } {
+    let outcome: Result<Option<str>, FileApiError> = try {
+        .Ok(file_delete_core(mut storage, head, body)?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(id) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"data\":{\"id\":")
+            match id {
+                .Some(v) => json_escape_into(mut b, v),
+                .None => b.push_str("null"),
+            }
+            b.push_str("}}")
+            FileResponse { status: 200, body: b.to_str() ?? "{}" }
+        },
+        .Err(e) => file_error_response(e),
+    }
+}
+
+priv fn file_delete_core(mut storage: Storage, head: str, body: [u8]) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { FileApiError } {
+    let (method, target) = file_request_line(head)?
+    if method != "DELETE" {
+        fail FileApiError.BadRequest { message: "method not allowed" }
+    }
+    // 1. App id: same extraction as uploads (`app-id` header, then `app_id`
+    //    header/query; missing/blank/malformed is 400).
+    let app_id = file_request_app_id(head, target)?
+    let aid = std.Uuid.parse(app_id) catch { _ => fail FileApiError.BadRequest { message: "Malformed parameter: [:app-id]" } }
+    // 2. The app must exist (upstream wrap-app-id 404, checked before auth).
+    let app_rows = storage.conn.query("SELECT 1 FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 730, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let app_exists = false
+    for row in app_rows.rows {
+        let _ = row
+        app_exists = true
+    }
+    if !app_exists {
+        fail FileApiError.NotFound { message: "App not found." }
+    }
+    // 3. Bearer refresh token → app user (401 on missing/malformed/invalid).
+    let token = match file_bearer_token(head) {
+        .Some(t) => t,
+        .None => fail FileApiError.Unauthorized,
+    }
+    let user = match resolve_refresh_token(mut storage, app_id, token) {
+        .Some(u) => u,
+        .None => fail FileApiError.Unauthorized,
+    }
+    // 4. Path: `filename` or `path` query parameter, then JSON {"path"} body.
+    let path = file_delete_path(target, body)?
+    // 5. Policy: deny-by-default; guests and anonymous callers are denied
+    //    with the same 403 the download route uses.
+    if !storage_files_policy(app_id, "delete", Option.Some(user), path) {
+        fail FileApiError.Forbidden { message: "Unauthorized" }
+    }
+    let triple_deletion = if sf_has_column(mut storage, "triples", "deletion") { " AND deletion = false" } else { "" }
+    // 6. Resolve the $files entity for the path. No match is a successful
+    //    idempotent delete ({"data":{"id":null}}), not an error.
+    let entity_sql = "SELECT entity_id FROM triples WHERE app_id=$1::uuid AND attr_id='${SYSTEM_FILES_PATH_ATTR}'::uuid AND value #>> '{}'=$2${triple_deletion} LIMIT 1"
+    let entity_rows = storage.conn.query(entity_sql, [pg.Param.uuid(aid), pg.Param.text(path)], 731, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let entity_text = "".clone()
+    let entity_found = false
+    for row in entity_rows.rows {
+        entity_text = sf_row_text_or_storage(row, 0)?
+        entity_found = true
+    }
+    if !entity_found {
+        return Option.None<str>
+    }
+    let entity = pg.decode_uuid(entity_text) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    // Keep the location id so the blob row can be removed after the metadata
+    // transaction commits (a missing location-id triple only skips the blob
+    // cleanup).
+    let location_sql = "SELECT value #>> '{}' FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_LOCATION_ID_ATTR}'::uuid${triple_deletion} LIMIT 1"
+    let location_rows = storage.conn.query(location_sql, [pg.Param.uuid(aid), pg.Param.uuid(entity)], 732, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let location_id = Option.None<str>
+    for row in location_rows.rows {
+        location_id = sf_row_opt_text(row, 0)?
+    }
+    // 7. Hard-delete every triple of the entity in one transaction (no
+    //    deletion-flag filter: the entity goes away entirely).
+    let tx_deleted = try {
+        storage.conn.tx(|mut c: pg.Conn| -> i64 {
+            c.exec("DELETE FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity)], 733, .Auto)?
+        })?
+    } catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let _ = tx_deleted
+    // 8. Best-effort blob removal; a leftover row must not fail the request
+    //    (upstream deletes the S3 object after the DB transaction).
+    match location_id {
+        .Some(location_text) => {
+            let _ = storage.conn.exec("DELETE FROM blood_file_blobs WHERE app_id=$1::uuid AND location_id=$2", [pg.Param.uuid(aid), pg.Param.text(location_text)], 734, .Auto) catch { _ => 0 }
+        },
+        .None => {},
+    }
+    Option.Some(entity_text)
+}
+
+// Upstream delete-route path parameter: `filename` then `path` query
+// parameters, then a JSON {"path": ...} body. Blank and absent resolve to
+// the same 400 "Missing parameter: [:path]" shape file_request_path uses.
+priv fn file_delete_path(target: str, body: [u8]) -> str fails { FileApiError } {
+    match file_query_param(target, "filename") {
+        .Some(raw) => {
+            let trimmed = std.text.trim(raw)
+            if trimmed.len() == 0 {
+                fail FileApiError.BadRequest { message: "Malformed parameter: [:filename]" }
+            }
+            return trimmed
+        },
+        .None => {},
+    }
+    match file_query_param(target, "path") {
+        .Some(raw) => {
+            let trimmed = std.text.trim(raw)
+            if trimmed.len() == 0 {
+                fail FileApiError.BadRequest { message: "Malformed parameter: [:path]" }
+            }
+            return trimmed
+        },
+        .None => {},
+    }
+    if body.len() > 0 {
+        let text = std.bytes.to_str(body) catch { _ => "" }
+        let parsed = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+        match json_str_field(parsed, "path") {
+            .Some(raw) => {
+                let trimmed = std.text.trim(raw)
+                if trimmed.len() == 0 {
+                    fail FileApiError.BadRequest { message: "Malformed parameter: [:path]" }
+                }
+                return trimmed
+            },
+            .None => {},
+        }
+    }
+    fail FileApiError.BadRequest { message: "Missing parameter: [:path]" }
 }
