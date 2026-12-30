@@ -25,7 +25,7 @@ Verification: `BLOOD_CC=clang-18 ./scripts/test.sh` passes on the fresh migrated
 
 | # | Milestone | Spec | Owner | Status |
 |---|-----------|------|-------|--------|
-| 1 | Durable Postgres storage, backups and restore | `specs/storage.md` | storage subagent | complete; acceptance review and PR pending |
+| 1 | Durable Postgres storage, backups and restore | `specs/storage.md` | storage subagent | complete; merged in PR #2 (`57a490e4`) |
 | 2 | Remaining InstaQL and transactions (`$fields`, cursors, aggregates, ordering, cascade deletes, schema changes, indexing) | `specs/instaql-tx.md` | TBD | spec done, blocked on M1 |
 | 3 | Auth (magic codes, guests, OAuth, refresh tokens) | `specs/auth.md` | TBD | spec done, blocked on M1 |
 | 4 | CEL permission rules on every query/write | `specs/permissions.md` | TBD | spec done, blocked on M3 |
@@ -379,6 +379,24 @@ limit, and upload staging under `TMPDIR`.
   system catalog could set `is_required=true` (upstream migration 92 rejects
   this).
 
+## Merged work ledger (2026-12-30)
+
+All Phase 2 workstreams below are merged into `origin/main`; current `main` head is
+`788e7963`.
+
+| PR | Title | Branch | Merge SHA | Spec |
+|---|---|---|---|---|
+| #1 | Rewrite InstantDB core server in Blood | `cursor/blood-core-server-7908` | `e510b3e0` | `specs/storage.md` |
+| #2 | M1 durable Postgres storage, backups, restore, clone, memory harness | `feat/blood-server-rewrite` | `57a490e4` | `specs/storage.md` |
+| #3 | InstaQL query options and `last` fix | `feat/blood-query-options` | `fa6b88f4` | `specs/phase2-query-options.md` |
+| #4 | Ephemeral rooms, presence, and broadcasts | `feat/blood-rooms-presence` | `f6cf2374` | `specs/phase2-rooms-presence.md` |
+| #5 | Refresh-token auth on WebSocket init | `feat/blood-auth-refresh-init` | `788e7963` | `specs/phase2-auth-refresh-init.md` |
+| #6 | Transaction create/update mode validation | `feat/blood-tx-modes` | `85af2ec2` | `specs/transaction-modes.md` |
+| #7 | Queue lookup-ref transaction fixes | `docs/blood-lookup-ref-tx-queue` | `c3d6bbdf` | — |
+| #8 | Resolve lookup refs in transactions | `feat/blood-lookup-ref-tx` | `2fa81c23` | `specs/lookup-ref-tx.md` |
+| #9 | Recursive object merge in `deep-merge-triple` | `feat/blood-deep-merge` | `a9f0299f` | `specs/deep-merge.md` |
+| #10 | InstaQL query cursor pagination | `feat/blood-query-cursors` | `346125c6` | `specs/phase2-query-cursors.md` |
+
 ## Phase 2 selected pieces (2026-12-29)
 
 - [x] **P1 InstaQL query options** — fixed `limit`/`offset`/`order`/`fields` and `last` in
@@ -386,16 +404,19 @@ limit, and upload staging under `TMPDIR`.
   coverage in `blood-server/query_tests.blood` and `blood-server/protocol_tests.blood`
   plus unmodified `@instantdb/core` offset/pagination coverage in
   `blood-server/integration/live.mjs`; spec `blood-server/specs/phase2-query-options.md`.
-  Cursors (`after`/`before`) and aggregates remain unsupported; unknown-option and
-  nested-offset validation match upstream messages.
+  Merged in PR #3 (`fa6b88f4`). Cursor pagination followed in PR #10 (`346125c6`);
+  aggregates remain unsupported; unknown-option and nested-offset validation match
+  upstream messages.
 - [x] **P2 refresh-token auth on init** — add app-scoped hashed refresh-token lookup
   (`blood-server/auth.blood`), auth schema readiness (`storage_schema.blood`), and
   verified `init` auth payloads (`protocol.blood`, `auth_tests.blood`);
-  spec `blood-server/specs/phase2-auth-refresh-init.md`.
+  spec `blood-server/specs/phase2-auth-refresh-init.md`. Merged in PR #5
+  (`788e7963`).
 - [x] **P3 presence and rooms** — add ephemeral room/presence registry
   (`blood-server/rooms.blood`) and protocol/server fan-out plus disconnect cleanup
   (`protocol.blood`, `server.blood`, `protocol_tests.blood`);
-  spec `blood-server/specs/phase2-rooms-presence.md`.
+  spec `blood-server/specs/phase2-rooms-presence.md`. Merged in PR #4
+  (`f6cf2374`).
 
 ### Phase 2B — refresh-token auth on init (done)
 
@@ -471,9 +492,19 @@ limit, and upload staging under `TMPDIR`.
 
 ## Queued follow-up pieces
 
-- [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch
+- [x] **Transaction create/update modes** (done: PR #6 merged at `85af2ec2`; spec
+  `blood-server/specs/transaction-modes.md`) — validate create/update modes before
+  writes in `transact.blood`.
+- [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec
+  `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch
   `blood-server/transact.blood`. On `main`, a client lookup-ref create fails with
   `storage error: StorageError.Codec { message: invalid uuid length }`, and a
   lookup-ref update reports success but rewrites the entity's id value to the
   lookup array. Fix lookup-ref create/update resolution and persistence, and add
   unmodified `@instantdb/core` regression coverage.
+- [x] **Recursive deep merge** (done: PR #9 merged at `a9f0299f`; spec
+  `blood-server/specs/deep-merge.md`) — recursive object merge in
+  `deep-merge-triple`.
+- [x] **InstaQL query cursors** (done: PR #10 merged at `346125c6`; spec
+  `blood-server/specs/phase2-query-cursors.md`) — `before`/`after` cursors and
+  cursor-aware `pageInfo`.
