@@ -154,6 +154,14 @@ pub fn is_system_catalog_attr_id(id: str) -> bool {
     || id == SYSTEM_USER_REFRESH_TOKENS_ID_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_USER_ATTR
+    || id == SYSTEM_FILES_ID_ATTR
+    || id == SYSTEM_FILES_PATH_ATTR
+    || id == SYSTEM_FILES_SIZE_ATTR
+    || id == SYSTEM_FILES_CONTENT_TYPE_ATTR
+    || id == SYSTEM_FILES_CONTENT_DISPOSITION_ATTR
+    || id == SYSTEM_FILES_LOCATION_ID_ATTR
+    || id == SYSTEM_FILES_KEY_VERSION_ATTR
+    || id == SYSTEM_FILES_URL_ATTR
 }
 
 pub fn is_user_refresh_token_attr_id(id: str) -> bool {
