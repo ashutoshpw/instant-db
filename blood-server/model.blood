@@ -43,9 +43,19 @@ pub struct AppDb {
     pub tx_id: i64,
 }
 
+pub struct SyncSub {
+    pub app_id: str,
+    pub table: str,
+    pub query: std.json.Value,
+    pub token: str,
+    pub watermark: i64,
+    pub session_id: str,
+}
+
 pub struct Store {
     pub apps: Map<str, AppDb>,
     pub rooms: RoomRegistry,
+    pub sync_subs: Map<str, SyncSub>,
 }
 
 pub enum ModelError {
@@ -59,7 +69,7 @@ pub enum ModelError {
 }
 
 pub fn Store.new() -> Store {
-    Store { apps: Map.new(), rooms: RoomRegistry.new() }
+    Store { apps: Map.new(), rooms: RoomRegistry.new(), sync_subs: Map.new() }
 }
 
 pub fn AppDb.new(id: str) -> AppDb {

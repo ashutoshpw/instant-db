@@ -109,7 +109,7 @@ priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns:
     }
 }
 
-priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let idx = find_conn(conns, ev.token.raw)
     if idx >= conns.len() { return }
     if ev.readable || ev.hangup || ev.error {
@@ -129,7 +129,7 @@ priv fn find_conn(conns: Vec<Conn>, token: u64) -> u64 {
     conns.len()
 }
 
-priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let fd = std.os.from_raw(conns[idx].raw)
     let n = try {
         std.sys.Net.recv(fd, mut conns[idx].inbuf)?
@@ -209,7 +209,7 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64) needs { std.sys.Clock } fails {
     conns[idx].closed = true
 }
 
-priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     loop {
         let decoded = http.ws_decode_frame(conns[idx].inbuf.view_of(), 8 * 1024 * 1024)
         match decoded {
@@ -234,7 +234,7 @@ priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: 
     }
 }
 
-priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: http.WsFrame, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: http.WsFrame, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     if frame.opcode == http.WS_OPCODE_CLOSE {
         let encoded = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None<[u8; 4]>)
         conns[idx].outbuf.push_bytes(encoded.view_of())

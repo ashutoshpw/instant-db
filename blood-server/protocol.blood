@@ -34,7 +34,7 @@ pub fn Session.new(id: str) -> Session {
     }
 }
 
-pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms: i64) -> HandleResult {
+pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms: i64) -> HandleResult needs { std.sys.Random } {
     let parsed = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => {
             return HandleResult {
@@ -69,6 +69,9 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
     if op == "transact" {
         return handle_transact(mut store, session, parsed, event_id, now_ms)
     }
+    if op == "start-sync" {
+        return handle_start_sync(mut store, session, parsed, event_id)
+    }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
     }
@@ -81,7 +84,7 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
 
 // Storage-aware entry point used by the server. Existing in-memory tests keep
 // using `handle_message` above; passing `Option.None` here behaves the same.
-pub fn handle_message_with_storage(mut store: Store, mut session: Session, text: str, now_ms: i64, mut storage: Option<Storage>) -> HandleResult needs { std.sys.Net, std.sys.Poll } {
+pub fn handle_message_with_storage(mut store: Store, mut session: Session, text: str, now_ms: i64, mut storage: Option<Storage>) -> HandleResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let parsed = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => {
             return HandleResult {
@@ -159,6 +162,18 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
             }
         }
         return handle_transact_with_storage(mut store, session, parsed, event_id, now_ms, mut storage)
+    }
+    if op == "start-sync" {
+        try {
+            ensure_app_loaded(mut storage, mut store, session.app_id.clone())?
+        } catch {
+            e => return HandleResult {
+                replies: [error_json(event_id, "start-sync", storage_error_message(e))],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+        return handle_start_sync(mut store, session, parsed, event_id)
     }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
@@ -668,4 +683,278 @@ pub fn error_json(event_id: str, op: str, message: str) -> str {
     json_escape_into(mut out, op)
     out.push_str("}}")
     out.to_str() ?? "{}"
+}
+
+// ---- sync tables (phase 3): start-sync snapshot path ----
+
+// Number of entities streamed per sync-load-batch message.
+const SYNC_BATCH_ENTITIES: u64 = 100
+
+priv fn sync_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+// start-sync accepts exactly one top-level namespace key.
+priv fn sync_extract_table(q: std.json.Value) -> Result<str, str> {
+    match q {
+        .Object { keys, .. } => {
+            if keys.len() != 1 {
+                return .Err("`start-sync` requires exactly one top-level namespace in the query.")
+            }
+            .Ok(keys[0].clone())
+        }
+        _ => .Err("`start-sync` requires an Instaql query object."),
+    }
+}
+
+priv fn sync_restriction_message(key: str) -> str {
+    if key == "where" {
+        return "`start-sync` does not support `where` restrictions."
+    }
+    if key == "link" {
+        return "`start-sync` does not support `link` restrictions."
+    }
+    "`start-sync` only supports the `$: {\"order\"}` option; got `${key}`."
+}
+
+// The `$` option may only carry `order` with `asc`/`desc` directions.
+priv fn sync_check_order(order_v: std.json.Value) -> Result<bool, str> {
+    match order_v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let bad = match values[i].as_str() {
+                    .Some(s) => s != "asc" && s != "desc",
+                    .None => true,
+                }
+                if bad {
+                    return .Err("We only support \"asc\" or \"desc\" in the `order` clause. Got ${values[i].encode()}.")
+                }
+                i += 1
+            }
+            .Ok(true)
+        }
+        _ => .Err("The `order` property should be an object."),
+    }
+}
+
+// A sync namespace body may only be `{}` or `{"$": {"order": {...}}}`.
+priv fn sync_check_body(table: str, body: std.json.Value) -> Result<bool, str> {
+    match body {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                if key != "$" {
+                    return .Err(sync_restriction_message(key))
+                }
+                // Inside `$`, only the `order` option is allowed.
+                match values[i].clone() {
+                    .Object { keys: dkeys, values: dvalues } => {
+                        let j: u64 = 0
+                        while j < dkeys.len() {
+                            let dkey = dkeys[j].clone()
+                            if dkey != "order" {
+                                return .Err("`start-sync` only supports the `$: {\"order\"}` option; got `${dkey}`.")
+                            }
+                            match sync_check_order(dvalues[j].clone()) {
+                                .Ok(v) => {
+                                    let _ = v
+                                }
+                                .Err(message) => {
+                                    return .Err(message)
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                    _ => {
+                        return .Err("`start-sync` only supports the `$: {\"order\"}` option.")
+                    }
+                }
+                i += 1
+            }
+            let _ = table
+            .Ok(true)
+        }
+        _ => .Err("The `${table}` namespace body should be an object."),
+    }
+}
+
+// start-sync: mint a subscription, stream the whole-table snapshot as
+// sync-load-batch messages, then close with sync-init-finish. The snapshot is
+// read through the existing storage-backed query path: the dispatcher has
+// already run ensure_app_loaded, so `store.apps` holds the app's persisted
+// triples and eval_query evaluates the verbatim instaql query (honoring
+// `$.order`) with no implicit truncation.
+pub fn handle_start_sync(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult needs { std.sys.Random } {
+    if !session.admin {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "`start-sync` requires an admin token.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let q = json_get(msg, "q") ?? std.json.Value.Null
+    if q.is_null() || !q.is_object() {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "`start-sync` requires an Instaql query object.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let table = match sync_extract_table(q.clone()) {
+        .Ok(t) => t,
+        .Err(message) => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", message)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let body = json_get(q.clone(), table.clone()) ?? std.json.Value.Null
+    match sync_check_body(table.clone(), body) {
+        .Ok(v) => {
+            let _ = v
+        }
+        .Err(message) => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", message)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let db = match store.apps.lookup(session.app_id.clone()) {
+        .Some(v) => v.clone(),
+        .None => AppDb.new(session.app_id.clone()),
+    }
+    let triples: Vec<Triple> = try {
+        eval_query(db.clone(), q.clone())?
+    } catch {
+        e => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", query_error_message(e))],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let sub_id = try {
+        sync_new_uuid()?
+    } catch {
+        std.os.Errno { .. } => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", "failed to allocate a subscription id.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let token = try {
+        sync_new_uuid()?
+    } catch {
+        std.os.Errno { .. } => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", "failed to allocate a sync token.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    // Group snapshot triples per entity, preserving the engine's ordering.
+    let ents: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for t in triples {
+        if !seen.contains(t.e.clone()) {
+            seen.insert(t.e.clone(), true)
+            ents.push(t.e.clone())
+        }
+    }
+    let groups: Map<str, Vec<Triple>> = Map.new()
+    for t in triples {
+        let rows: Vec<Triple> = match groups.lookup(t.e.clone()) {
+            .Some(v) => v.clone(),
+            .None => [],
+        }
+        rows.push(t.clone())
+        groups.insert(t.e.clone(), rows)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"start-sync-ok\",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_str(",\"subscription-id\":")
+    json_escape_into(mut out, sub_id.clone())
+    out.push_str(",\"q\":")
+    out.push_str(q.encode())
+    out.push_str(",\"token\":")
+    json_escape_into(mut out, token.clone())
+    out.push_byte(0x7d)
+    let replies: Vec<str> = [out.to_str() ?? "{}"]
+    let bi: u64 = 0
+    while bi < ents.len() {
+        let end = bi + SYNC_BATCH_ENTITIES
+        if end > ents.len() {
+            end = ents.len()
+        }
+        let bout = std.bytes.Bytes.new()
+        bout.push_str("{\"op\":\"sync-load-batch\",\"subscription-id\":")
+        json_escape_into(mut bout, sub_id.clone())
+        bout.push_str(",\"join-rows\":[")
+        let ri: u64 = bi
+        let row_first = true
+        while ri < end {
+            let rows: Vec<Triple> = match groups.lookup(ents[ri].clone()) {
+                .Some(v) => v.clone(),
+                .None => [],
+            }
+            if !row_first {
+                bout.push_byte(0x2c)
+            }
+            row_first = false
+            bout.push_byte(0x5b)
+            let triple_first = true
+            for t in rows {
+                if !triple_first {
+                    bout.push_byte(0x2c)
+                }
+                triple_first = false
+                bout.push_byte(0x5b)
+                json_escape_into(mut bout, t.e.clone())
+                bout.push_byte(0x2c)
+                json_escape_into(mut bout, t.a.clone())
+                bout.push_byte(0x2c)
+                bout.push_str(t.v.encode())
+                bout.push_byte(0x2c)
+                bout.push_str(i64_text(t.t))
+                bout.push_byte(0x5d)
+            }
+            bout.push_byte(0x5d)
+            ri += 1
+        }
+        bout.push_str("]}")
+        replies.push(bout.to_str() ?? "{}")
+        bi = end
+    }
+    let fin = std.bytes.Bytes.new()
+    fin.push_str("{\"op\":\"sync-init-finish\",\"subscription-id\":")
+    json_escape_into(mut fin, sub_id.clone())
+    fin.push_str(",\"tx-id\":")
+    fin.push_str(i64_text(db.tx_id))
+    fin.push_byte(0x7d)
+    replies.push(fin.to_str() ?? "{}")
+    store.sync_subs.insert(sub_id.clone(), SyncSub {
+        app_id: session.app_id.clone(),
+        table: table.clone(),
+        query: q.clone(),
+        token: token.clone(),
+        watermark: db.tx_id,
+        session_id: session.id.clone(),
+    })
+    HandleResult {
+        replies,
+        refresh_app: Option.None<str>,
+        peer_messages: [],
+    }
 }

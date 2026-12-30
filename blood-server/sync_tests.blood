@@ -1,0 +1,213 @@
+namespace instant_blood
+
+// Task A (snapshot path) tests: start-sync mints a subscription, streams the
+// whole-table snapshot as sync-load-batch frames, and closes with
+// sync-init-finish carrying the app's current tx id.
+
+fn sync_test_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn sync_test_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn sync_test_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: sync_test_database_url() })?
+}
+
+fn sync_test_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn sync_test_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "test storage slot is empty" },
+    }
+}
+
+fn sync_test_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn sync_test_commit(mut slot: Option<Storage>, app_id: str, plan: TransactionPlan) -> CommitResult needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = sync_test_take(mut slot)?
+    let res: Result<CommitResult, StorageError> = try {
+        .Ok(Storage.commit_plan(mut s, app_id, plan)?)
+    } catch { e => .Err(e) }
+    sync_test_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn sync_test_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let s = sync_test_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(s.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 511, .Auto) catch { e => fail StorageError.Database { message: std.text.show(e) } })
+    } catch { e => .Err(e) }
+    sync_test_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+@tag("postgres")
+test "postgres start-sync streams an ordered snapshot and finishes with the app tx id" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(sync_test_open_storage()?)
+        defer sync_test_close_opt(move opt)
+        let aid = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid)?
+
+        let attr_title = sync_test_new_uuid()?
+        let attr_status = sync_test_new_uuid()?
+        let attr_task_name = sync_test_new_uuid()?
+        let ident_title = sync_test_new_uuid()?
+        let ident_status = sync_test_new_uuid()?
+        let ident_task_name = sync_test_new_uuid()?
+        let g1 = sync_test_new_uuid()?
+        let g2 = sync_test_new_uuid()?
+        let g3 = sync_test_new_uuid()?
+        let t1 = sync_test_new_uuid()?
+        let t2 = sync_test_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let status_attr = Attr {
+            id: attr_status.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_status.clone(), etype: "goals".clone(), label: "status".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let task_name_attr = Attr {
+            id: attr_task_name.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_task_name.clone(), etype: "tasks".clone(), label: "name".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone(), status_attr.clone(), task_name_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: g1.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"alpha\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g1.clone(), a: attr_status.clone(), v: std.json.Value.parse("\"open\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g2.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"beta\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g2.clone(), a: attr_status.clone(), v: std.json.Value.parse("\"done\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g3.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"gamma\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g3.clone(), a: attr_status.clone(), v: std.json.Value.parse("\"open\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: t1.clone(), a: attr_task_name.clone(), v: std.json.Value.parse("\"task one\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: t2.clone(), a: attr_task_name.clone(), v: std.json.Value.parse("\"task two\"") ?? std.json.Value.Null, t: 1 },
+            ],
+            triples_delete: [],
+        }
+        let committed = sync_test_commit(mut opt, aid.clone(), plan)?
+
+        // Production handle_init always clears admin, so craft an inited admin
+        // session directly: start-sync requires an admin session.
+        let session = Session.new("sync-sess-a")
+        session.app_id = aid.clone()
+        session.inited = true
+        session.admin = true
+
+        let store = Store.new()
+        let msg = "{\"op\":\"start-sync\",\"client-event-id\":\"se-1\",\"q\":{\"goals\":{\"$\":{\"order\":{\"title\":\"asc\"}}}}}"
+        let result = handle_message_with_storage(mut store, mut session, msg, 1, mut opt)
+
+        // ok frame, one batch frame, finish frame.
+        assert result.replies.len() == 3
+        let ok = result.replies[0]
+        assert ok.contains("\"start-sync-ok\"")
+        assert ok.contains("\"client-event-id\":\"se-1\"")
+        assert ok.contains("\"q\":{\"goals\":{\"$\":{\"order\":{\"title\":\"asc\"}}}}")
+        let ok_parsed = std.json.Value.parse(ok) ?? std.json.Value.Null
+        let sub_id = json_str_field(ok_parsed.clone(), "subscription-id") ?? ""
+        let token = json_str_field(ok_parsed.clone(), "token") ?? ""
+        assert sub_id.len() == 36
+        assert token.len() == 36
+
+        let batch = result.replies[1]
+        assert batch.contains("\"sync-load-batch\"")
+        assert batch.contains("\"subscription-id\":\"${sub_id}\"")
+        let batch_parsed = std.json.Value.parse(batch) ?? std.json.Value.Null
+        let rows = json_get(batch_parsed.clone(), "join-rows") ?? std.json.Value.Null
+        assert rows.is_array()
+        assert rows.len() == 3
+        let want_e = [g1.clone(), g2.clone(), g3.clone()]
+        let i: u64 = 0
+        while i < rows.len() {
+            let row = rows.at(i) catch { NotFound {} => std.json.Value.Null }
+            assert row.is_array()
+            assert row.len() == 2
+            let tr0 = row.at(0) catch { NotFound {} => std.json.Value.Null }
+            let ent = (tr0.at(0) catch { NotFound {} => std.json.Value.Null }).as_str() ?? ""
+            assert ent == want_e[i]
+            let j: u64 = 0
+            while j < row.len() {
+                let tr = row.at(j) catch { NotFound {} => std.json.Value.Null }
+                assert tr.len() == 4
+                let a_id = (tr.at(1) catch { NotFound {} => std.json.Value.Null }).as_str() ?? ""
+                assert a_id == attr_title || a_id == attr_status
+                let n_v = tr.at(3) catch { NotFound {} => std.json.Value.Null }
+                let n = n_v.as_i64() ?? -1
+                // `n` is the triple's tx stamp, preserved from the seeded plan.
+                assert n == 1
+                j += 1
+            }
+            i += 1
+        }
+        assert !batch.contains(attr_task_name.clone())
+        assert !batch.contains(t1.clone())
+
+        let fin = result.replies[2]
+        assert fin.contains("\"sync-init-finish\"")
+        assert fin.contains("\"subscription-id\":\"${sub_id}\"")
+        let fin_parsed = std.json.Value.parse(fin) ?? std.json.Value.Null
+        let fin_tx = match json_get(fin_parsed.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert fin_tx == committed.tx_id
+
+        match store.sync_subs.lookup(sub_id.clone()) {
+            .Some(sub) => {
+                assert sub.app_id == aid
+                assert sub.table == "goals"
+                assert sub.token == token
+                assert sub.watermark == committed.tx_id
+                assert sub.session_id == "sync-sess-a"
+            }
+            .None => fail StorageError.Codec { message: "start-sync did not register the subscription" },
+        }
+    }
+}
