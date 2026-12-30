@@ -170,6 +170,12 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) n
             return
         }
     }
+    // Admin JSON routes below slice the buffered request as text. Upload
+    // bodies stay binary, so a failed decode yields an empty string and the
+    // body-wait blocks simply keep polling (admin-branch semantics).
+    let text = std.bytes.to_str(bytes) catch {
+        _ => ""
+    }
     let req_line_end = head.find("\r\n") ?? head.len()
     let req_line = head[0..req_line_end].clone()
     let parts = req_line.split(" ")
