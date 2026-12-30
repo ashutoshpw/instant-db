@@ -43,6 +43,21 @@ pub struct AppDb {
     pub tx_id: i64,
 }
 
+// One triple-level change inside a committed transaction: `added` true for
+// plan upserts, false for plan deletes. The triple's `t` is stamped with the
+// committing app tx id at the sync boundary (see sync_table_changes).
+pub struct SyncTripleChange {
+    pub added: bool,
+    pub triple: Triple,
+}
+
+// One committed transaction's changes for a subscribed table, retained on the
+// subscription so `resync-table` can replay everything after a client watermark.
+pub struct SyncTxUpdate {
+    pub tx_id: i64,
+    pub changes: Vec<SyncTripleChange>,
+}
+
 pub struct SyncSub {
     pub app_id: str,
     pub table: str,
@@ -50,6 +65,7 @@ pub struct SyncSub {
     pub token: str,
     pub watermark: i64,
     pub session_id: str,
+    pub tx_log: Vec<SyncTxUpdate>,
 }
 
 pub struct Store {

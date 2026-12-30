@@ -79,6 +79,9 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
     if op == "start-sync" {
         return handle_start_sync(mut store, session, parsed, event_id)
     }
+    if op == "resync-table" {
+        return handle_resync_table(mut store, session, parsed, event_id)
+    }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
     }
@@ -186,6 +189,18 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
             }
         }
         return handle_start_sync(mut store, session, parsed, event_id)
+    }
+    if op == "resync-table" {
+        try {
+            ensure_app_loaded(mut storage, mut store, session.app_id.clone())?
+        } catch {
+            e => return HandleResult {
+                replies: [error_json(event_id, "resync-table", storage_error_message(e))],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+        return handle_resync_table(mut store, session, parsed, event_id)
     }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
@@ -302,6 +317,9 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
         }
     }
     let tx_id: i64 = 0
+    // sync-update-triples pushes for committed transactions; filled only on
+    // the storage-backed path, strictly after Storage.commit_plan succeeds.
+    let sync_pushes: Vec<PeerMessage> = []
     match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => { tx_id = next.tx_id }
         .Some(s) => {
@@ -321,6 +339,42 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
             }
             next.tx_id = committed.tx_id
             tx_id = committed.tx_id
+            // Map the committed transaction's triple diffs to every table
+            // subscription on this app and push only after the durable
+            // commit succeeded — the same no-broadcast-before-commit
+            // invariant as the storage milestone. Pushes go to the
+            // subscribing session only, never across apps.
+            let attrs_after = next.attrs.clone()
+            let sub_ids = store.sync_subs.keys()
+            for sid in sub_ids {
+                match store.sync_subs.lookup(sid.clone()) {
+                    .Some(sub) => {
+                        if sub.app_id == session.app_id {
+                            let changes = sync_table_changes(attrs_after.clone(), sub.table.clone(), plan.clone(), tx_id)
+                            if changes.len() > 0 {
+                                let update = SyncTxUpdate { tx_id, changes }
+                                let log = sub.tx_log
+                                log.push(update.clone())
+                                store.sync_subs.insert(sid.clone(), SyncSub {
+                                    app_id: sub.app_id,
+                                    table: sub.table,
+                                    query: sub.query,
+                                    token: sub.token,
+                                    watermark: sub.watermark,
+                                    session_id: sub.session_id.clone(),
+                                    tx_log: log,
+                                })
+                                sync_pushes.push(PeerMessage {
+                                    app_id: session.app_id.clone(),
+                                    session_id: sub.session_id.clone(),
+                                    text: sync_updates_json(sid.clone(), [update]),
+                                })
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
         }
     }
     store.apps.insert(session.app_id.clone(), next)
@@ -333,7 +387,7 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
     HandleResult {
         replies: [out.to_str() ?? "{}"],
         refresh_app: .Some(session.app_id.clone()),
-        peer_messages: [],
+        peer_messages: sync_pushes,
     }
 }
 
@@ -1021,10 +1075,140 @@ pub fn handle_start_sync(mut store: Store, session: Session, msg: std.json.Value
         token: token.clone(),
         watermark: db.tx_id,
         session_id: session.id.clone(),
+        tx_log: [],
     })
     HandleResult {
         replies,
         refresh_app: Option.None<str>,
         peer_messages: [],
+    }
+}
+
+// True when `attr_id` belongs to the subscribed namespace: the attr's forward
+// identity etype must equal the table name.
+priv fn sync_attr_in_table(attrs: Map<str, Attr>, attr_id: str, table: str) -> bool {
+    match attrs.lookup(attr_id.clone()) {
+        .Some(attr) => attr.forward.etype == table,
+        .None => false,
+    }
+}
+
+// Triple-level changes one committed transaction contributes to a subscribed
+// table: plan upserts become `added`, plan deletes become `removed`, filtered
+// by the namespace's forward-identity etype. Triples are stamped with the
+// committing app tx id so the wire 4th component (`n`) is the tx id the
+// client uses for ordering and conflict resolution.
+priv fn sync_table_changes(attrs: Map<str, Attr>, table: str, plan: TransactionPlan, tx_id: i64) -> Vec<SyncTripleChange> {
+    let changes: Vec<SyncTripleChange> = []
+    for t in plan.triples_upsert {
+        if sync_attr_in_table(attrs.clone(), t.a.clone(), table.clone()) {
+            changes.push(SyncTripleChange { added: true, triple: Triple { e: t.e.clone(), a: t.a.clone(), v: t.v.clone(), t: tx_id } })
+        }
+    }
+    for k in plan.triples_delete {
+        if sync_attr_in_table(attrs.clone(), k.a.clone(), table.clone()) {
+            changes.push(SyncTripleChange { added: false, triple: Triple { e: k.e.clone(), a: k.a.clone(), v: k.v.clone(), t: tx_id } })
+        }
+    }
+    changes
+}
+
+// Encode a sync-update-triples message: one tx entry per replayed transaction.
+priv fn sync_updates_json(sub_id: str, txes: Vec<SyncTxUpdate>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"sync-update-triples\",\"subscription-id\":")
+    json_escape_into(mut out, sub_id.clone())
+    out.push_str(",\"txes\":[")
+    let first_tx = true
+    for tx in txes {
+        if !first_tx {
+            out.push_byte(0x2c)
+        }
+        first_tx = false
+        out.push_str("{\"tx-id\":")
+        out.push_str(i64_text(tx.tx_id))
+        out.push_str(",\"changes\":[")
+        let first_ch = true
+        for ch in tx.changes {
+            if !first_ch {
+                out.push_byte(0x2c)
+            }
+            first_ch = false
+            if ch.added {
+                out.push_str("{\"action\":\"added\",\"triple\":[")
+            } else {
+                out.push_str("{\"action\":\"removed\",\"triple\":[")
+            }
+            json_escape_into(mut out, ch.triple.e.clone())
+            out.push_byte(0x2c)
+            json_escape_into(mut out, ch.triple.a.clone())
+            out.push_byte(0x2c)
+            out.push_str(ch.triple.v.encode())
+            out.push_byte(0x2c)
+            out.push_str(i64_text(ch.triple.t))
+            out.push_str("]}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+// resync-table: client reconnect/reattach. Validate the (subscription-id,
+// token) pair minted at start-sync-ok — the token is opaque and bound to the
+// subscription and app, usable only on a session inited for the same app —
+// replay committed txes after the client's tx-id watermark from the
+// subscription's replay log, then advance the watermark to the app's current
+// tx id. The replay is delivered as a sync-update-triples message on the
+// calling session.
+pub fn handle_resync_table(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let sub_id = json_str_field(msg.clone(), "subscription-id") ?? ""
+    let token = json_str_field(msg.clone(), "token") ?? ""
+    let client_tx: i64 = match json_get(msg.clone(), "tx-id") {
+        .Some(v) => v.as_i64() ?? -1,
+        .None => -1,
+    }
+    match store.sync_subs.lookup(sub_id.clone()) {
+        .Some(sub) => {
+            if sub.token != token || sub.app_id != session.app_id || token.len() == 0 {
+                return HandleResult {
+                    replies: [error_json(event_id, "resync-table", "`resync-table` requires a valid subscription id and token for this app.")],
+                    refresh_app: Option.None<str>,
+                    peer_messages: [],
+                }
+            }
+            let replay: Vec<SyncTxUpdate> = []
+            for tx in sub.tx_log {
+                if tx.tx_id > client_tx {
+                    replay.push(tx.clone())
+                }
+            }
+            let watermark: i64 = match store.apps.lookup(session.app_id.clone()) {
+                .Some(db) => db.tx_id,
+                .None => sub.watermark,
+            }
+            let new_watermark: i64 = if watermark > sub.watermark { watermark } else { sub.watermark }
+            store.sync_subs.insert(sub_id.clone(), SyncSub {
+                app_id: sub.app_id,
+                table: sub.table,
+                query: sub.query,
+                token: sub.token,
+                watermark: new_watermark,
+                session_id: sub.session_id,
+                tx_log: sub.tx_log,
+            })
+            HandleResult {
+                replies: [sync_updates_json(sub_id.clone(), replay)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+        .None => {
+            HandleResult {
+                replies: [error_json(event_id, "resync-table", "`resync-table` requires a valid subscription id and token for this app.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
     }
 }
