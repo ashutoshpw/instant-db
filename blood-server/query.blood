@@ -38,6 +38,7 @@ priv struct QueryOptions {
     before_inclusive: bool,
     after_inclusive: bool,
     has_page_options: bool,
+    aggregate: bool,
 }
 
 priv struct SortVal {
@@ -59,30 +60,45 @@ pub struct QueryPageInfo {
     pub has_previous_page: bool,
 }
 
+pub struct QueryAggregate {
+    pub key: str,
+    pub count: u64,
+}
+
 pub struct QueryOutput {
     pub triples: Vec<Triple>,
     pub page_info: Vec<QueryPageInfo>,
+    pub aggregates: Vec<QueryAggregate>,
 }
 
 pub fn eval_query_with_page_info(db: AppDb, q: std.json.Value) -> QueryOutput fails { QueryError } {
+    eval_query_with_page_info_with_admin(db, q, false)?
+}
+
+pub fn eval_query_with_page_info_with_admin(db: AppDb, q: std.json.Value, admin: bool) -> QueryOutput fails { QueryError } {
     if !q.is_object() {
         fail .BadQuery { message: "query must be an object" }
     }
     let triples: Vec<Triple> = []
     let page_info: Vec<QueryPageInfo> = []
+    let aggregates: Vec<QueryAggregate> = []
     match q {
         .Object { keys, values } => {
             let i: u64 = 0
             while i < keys.len() {
                 let etype = keys[i].clone()
                 let form = values[i].clone()
-                collect_form(db, etype.clone(), form, Option.None<Vec<str>>, 0, etype, mut triples, mut page_info)?
+                collect_form(db, etype.clone(), form, Option.None<Vec<str>>, 0, etype, admin, mut triples, mut page_info, mut aggregates)?
                 i += 1
             }
         }
         _ => fail .BadQuery { message: "query must be an object" }
     }
-    QueryOutput { triples: hide_internal_triples(dedup_triples(triples)), page_info }
+    QueryOutput {
+        triples: hide_internal_triples(dedup_triples(triples)),
+        page_info,
+        aggregates,
+    }
 }
 
 priv fn hide_internal_triples(triples: Vec<Triple>) -> Vec<Triple> {
@@ -112,6 +128,7 @@ priv fn empty_options() -> QueryOptions {
         before_inclusive: false,
         after_inclusive: false,
         has_page_options: false,
+        aggregate: false,
     }
 }
 
@@ -244,6 +261,21 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
         .None => {}
     }
 
+    let aggregate_enabled = false
+    match option_value(opts_v.clone(), "aggregate") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s == "count" {
+                    aggregate_enabled = true
+                } else {
+                    fail .BadQuery { message: "The aggregate field only accepts \"count\", got ${v.encode()}." }
+                }
+            }
+            .None => fail .BadQuery { message: "The aggregate field only accepts \"count\", got ${v.encode()}." }
+        }
+        .None => {}
+    }
+
     check_unknown_options(opts_v)?
 
     if level > 0 && (offset_val.is_some() || before_val.is_some() || after_val.is_some()) {
@@ -369,6 +401,7 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
         before_inclusive,
         after_inclusive,
         has_page_options,
+        aggregate: aggregate_enabled,
     }
 }
 
@@ -735,7 +768,7 @@ priv fn apply_page(move ids: Vec<str>, opts: QueryOptions) -> Vec<str> {
     }
 }
 
-priv fn collect_form(db: AppDb, etype: str, form: std.json.Value, restrict: Option<Vec<str>>, level: u64, root_key: str, mut out: Vec<Triple>, mut page_info: Vec<QueryPageInfo>) fails { QueryError } {
+priv fn collect_form(db: AppDb, etype: str, form: std.json.Value, restrict: Option<Vec<str>>, level: u64, root_key: str, admin: bool, mut out: Vec<Triple>, mut page_info: Vec<QueryPageInfo>, mut aggregates: Vec<QueryAggregate>) fails { QueryError } {
     let ids = match restrict {
         .Some(list) => list
         .None => db.entities_of(etype.clone())
@@ -749,12 +782,24 @@ priv fn collect_form(db: AppDb, etype: str, form: std.json.Value, restrict: Opti
     }
     let bounded = if level == 0 { apply_cursors(db, ordered.clone(), opts.clone()) } else { ordered.clone() }
     let paged = if level == 0 { apply_page(bounded, opts.clone()) } else { ordered.clone() }
+    if opts.aggregate {
+        if !admin {
+            fail .BadQuery { message: "Aggregates are currently only available for admin queries." }
+        }
+        if form_child_keys(form.clone()).len() > 0 {
+            fail .BadQuery { message: "You can not combine aggregates with child queries at this time." }
+        }
+        if level == 0 && root_key != "" {
+            aggregates.push(QueryAggregate { key: root_key.clone(), count: paged.len() })
+        }
+        return
+    }
     if level == 0 && root_key != "" && opts.has_page_options {
         page_info.push(root_page_info(db, root_key, ordered, paged.clone(), opts))
     }
     for eid in paged {
         push_entity_triples(db, etype.clone(), eid.clone(), form.clone(), opts.clone(), mut out)
-        collect_children(db, etype, eid, form, level, mut out)?
+        collect_children(db, etype, eid, form, level, admin, mut out)?
     }
 }
 
@@ -838,7 +883,7 @@ priv fn root_page_info(db: AppDb, key: str, ordered: Vec<str>, paged: Vec<str>, 
     }
 }
 
-priv fn collect_children(db: AppDb, etype: str, eid: str, form: std.json.Value, level: u64, mut out: Vec<Triple>) fails { QueryError } {
+priv fn collect_children(db: AppDb, etype: str, eid: str, form: std.json.Value, level: u64, admin: bool, mut out: Vec<Triple>) fails { QueryError } {
     if !form.is_object() { return }
     match form {
         .Object { keys, values } => {
@@ -850,7 +895,8 @@ priv fn collect_children(db: AppDb, etype: str, eid: str, form: std.json.Value, 
                     let linked = linked_ids(db, etype, eid, label)
                     let next_etype = link_etype(db, etype, label) ?? label.clone()
                     let child_page_info: Vec<QueryPageInfo> = []
-                    collect_form(db, next_etype, child_form, .Some(linked), level + 1, "", mut out, mut child_page_info)?
+                    let child_aggregates: Vec<QueryAggregate> = []
+                    collect_form(db, next_etype, child_form, .Some(linked), level + 1, "", admin, mut out, mut child_page_info, mut child_aggregates)?
                 }
                 i += 1
             }

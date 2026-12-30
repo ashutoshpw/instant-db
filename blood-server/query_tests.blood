@@ -298,6 +298,23 @@ fn query_fails_with(db: AppDb, q: std.json.Value, expected: str) -> bool {
     }
 }
 
+fn query_fails_with_admin(db: AppDb, q: std.json.Value, expected: str, admin: bool) -> bool {
+    try {
+        let _ = eval_query_with_page_info_with_admin(db, q, admin)?
+        false
+    } catch {
+        QueryError.BadQuery { message } => message == expected
+    }
+}
+
+fn aggregate_count(items: Vec<QueryAggregate>, key: str) -> u64 {
+    let count: u64 = 0
+    for item in items {
+        if item.key == key { count = item.count }
+    }
+    count
+}
+
 test "order asc desc and entity id tie break" {
     let db = seed_query_options()
     assert query_goal_ids(db, r#"{"goals":{"$":{"order":{"title":"asc"}}}}"#)? == "g2,g5,g4,g3,g1"
@@ -558,6 +575,116 @@ test "page info reports cursors and page flags for root pagination" {
     assert last_pi.end_cursor == r#"["g3","gid","g3",50]"#
     assert !last_pi.has_next_page
     assert last_pi.has_previous_page
+}
+
+test "aggregate count returns admin counts and honors filters pagination and empty sets" {
+    let db = seed_query_options()
+
+    let all = eval_query_with_page_info_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":"count"}}}"#),
+        true,
+    )?
+    assert all.triples.len() == 0
+    assert all.page_info.len() == 0
+    assert all.aggregates.len() == 1
+    assert all.aggregates[0].key == "goals"
+    assert all.aggregates[0].count == 5
+
+    let filtered = eval_query_with_page_info_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":"count","where":{"done":true}}}}"#),
+        true,
+    )?
+    assert filtered.triples.len() == 0
+    assert filtered.page_info.len() == 0
+    assert aggregate_count(filtered.aggregates.clone(), "goals") == 2
+
+    let paged = eval_query_with_page_info_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":"count","order":{"title":"asc"},"limit":2,"offset":1}}}"#),
+        true,
+    )?
+    assert paged.triples.len() == 0
+    assert paged.page_info.len() == 0
+    assert aggregate_count(paged.aggregates.clone(), "goals") == 2
+
+    let empty = eval_query_with_page_info_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":"count","where":{"title":"missing"}}}}"#),
+        true,
+    )?
+    assert empty.triples.len() == 0
+    assert empty.page_info.len() == 0
+    assert aggregate_count(empty.aggregates.clone(), "goals") == 0
+
+    let missing_type = eval_query_with_page_info_with_admin(
+        db.clone(),
+        parse_json(r#"{"ghosts":{"$":{"aggregate":"count"}}}"#),
+        true,
+    )?
+    assert missing_type.triples.len() == 0
+    assert missing_type.page_info.len() == 0
+    assert aggregate_count(missing_type.aggregates.clone(), "ghosts") == 0
+
+    let multiple = eval_query_with_page_info_with_admin(
+        db,
+        parse_json(r#"{"goals":{"$":{"aggregate":"count"}},"users":{"$":{"aggregate":"count"}}}"#),
+        true,
+    )?
+    assert multiple.triples.len() == 0
+    assert multiple.page_info.len() == 0
+    assert multiple.aggregates.len() == 2
+    assert aggregate_count(multiple.aggregates.clone(), "goals") == 5
+    assert aggregate_count(multiple.aggregates, "users") == 2
+}
+
+test "aggregate validation rejects invalid values non-admin and child queries" {
+    let db = seed_query_options()
+
+    assert query_fails_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":"count"}}}"#),
+        "Aggregates are currently only available for admin queries.",
+        false,
+    )
+    assert query_fails_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":"sum"}}}"#),
+        r#"The aggregate field only accepts "count", got "sum"."#,
+        true,
+    )
+    assert query_fails_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":1}}}"#),
+        r#"The aggregate field only accepts "count", got 1."#,
+        true,
+    )
+    let null_aggregate = eval_query_with_page_info_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":null}}}"#),
+        true,
+    )?
+    assert null_aggregate.aggregates.len() == 0
+    assert null_aggregate.triples.len() > 0
+    assert query_fails_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":false}}}"#),
+        r#"The aggregate field only accepts "count", got false."#,
+        true,
+    )
+    assert query_fails_with_admin(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"aggregate":"count"},"owner":{}}}"#),
+        "You can not combine aggregates with child queries at this time.",
+        true,
+    )
+    assert query_fails_with_admin(
+        db,
+        parse_json(r#"{"goals":{"$":{"aggregate":"count"},"owner":{}}}"#),
+        "Aggregates are currently only available for admin queries.",
+        false,
+    )
 }
 
 fn hidden_test_attr(id: str, etype: str, label: str, ident_id: str, value_type: ValueType) -> Attr {
