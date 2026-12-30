@@ -412,7 +412,7 @@ test "postgres admin perm checks plan without committing and reject admin impers
 }
 
 @tag("postgres")
-test "postgres admin schema renders catalog and as-user resolves email token guest" {
+test "postgres admin schema renders catalog and as-email/as-token/as-guest headers resolve" {
     provide { std.sys.Host } {
         let opt = Option.Some(adm_open_storage()?)
         defer adm_close_opt(move opt)
@@ -497,11 +497,20 @@ test "postgres admin schema renders catalog and as-user resolves email token gue
         assert r.body.contains(g2.clone())
 
         // Precedence: as-token wins over as-email when both are set (an
-        // email-first resolution would fail on the unknown email).
+        // email-first resolution would fail on the unknown email). The
+        // admin token is required here because as-email is present.
         let both = AdminImpersonation { email: Option.Some("nobody@example.com".clone()), token: Option.Some(refresh.clone()), guest: Option.None<str> }
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, both, "{\"query\":{\"goal\":{}}}")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), both, "{\"query\":{\"goal\":{}}}")
         assert r.status == 200
         assert r.body.contains(g1.clone())
+
+        // as-email combined with as-guest and NO authorization header
+        // still requires the admin token: the exact invalid body, not
+        // the email user.
+        let both_guest = AdminImpersonation { email: Option.Some(email.clone()), token: Option.None<str>, guest: Option.Some("true".clone()) }
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, both_guest, "{\"query\":{\"goal\":{}}}")
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
 
         // No headers: the admin principal. Without a token that is the
         // exact invalid body; with one, plain query and transact work.

@@ -35,3 +35,8 @@ Implement the upstream-compatible app-admin HTTP surface used by the dashboard a
   (`as-token`/`as-email`/`as-guest`) live in `admin.blood`, not
   `auth.blood` as the plan sketch above suggests; `auth.blood` keeps
   refresh-token resolution only.
+- The admin Bearer token is required whenever an `as-email` header is
+  present, even combined with `as-token`/`as-guest`; only token-less
+  `as-token`/`as-guest` impersonation (without `as-email`) skips it.
+- `perms-transact` dry-runs against an in-memory app when the app is
+  missing, so it never commits anything.

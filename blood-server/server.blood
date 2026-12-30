@@ -523,9 +523,9 @@ priv fn bearer_token(head: str) -> Option<str> {
 }
 
 // Impersonation headers set by @instantdb/admin's withImpersonation:
-// "as-email", "as-token" and "as-guest". "as-guest" uses the same
-// semantics as Boolean.parseBoolean: only the exact value "true"
-// selects the anonymous guest principal.
+// "as-email", "as-token" and "as-guest". "as-guest" matches the exact
+// lowercase string "true" (fail-closed; the official client always
+// sends exactly "true").
 priv fn admin_impersonation_from_head(head: str) -> AdminImpersonation {
     let guest = match header_value(head, "as-guest") {
         .Some(v) => {

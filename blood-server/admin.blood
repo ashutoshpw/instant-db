@@ -428,8 +428,13 @@ pub fn admin_impersonation_none() -> AdminImpersonation {
 }
 
 // Whether the request must carry (and verify) an admin Bearer token:
-// everything except as-token and as-guest impersonation does.
+// as-email impersonation always requires one; only as-token or
+// as-guest impersonation without an as-email header is token-less.
 priv fn admin_requires_token(imp: AdminImpersonation) -> bool {
+    match imp.email {
+        .Some(_) => return true
+        .None => {}
+    }
     match imp.token {
         .Some(_) => return false
         .None => {}
