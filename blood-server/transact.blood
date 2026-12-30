@@ -6,6 +6,8 @@ pub fn apply_tx_steps(mut db: AppDb, steps: std.json.Value, now_ms: i64) -> i64 
     if !steps.is_array() {
         fail .BadStep { message: "tx-steps must be an array" }
     }
+    validate_tx_modes(db, steps)?
+    validate_lookup_refs(db, steps)?
     let i: u64 = 0
     while i < steps.len() {
         let step = steps.at(i) catch {
@@ -16,6 +18,313 @@ pub fn apply_tx_steps(mut db: AppDb, steps: std.json.Value, now_ms: i64) -> i64 
     }
     db.tx_id += 1
     db.tx_id
+}
+
+priv fn triple_step_op(step: std.json.Value) -> Option<str> {
+    if !step.is_array() || step.len() == 0 {
+        return Option.None<str>
+    }
+    let op_v = step.at(0) catch {
+        NotFound {} => std.json.Value.Null
+    }
+    let op = match op_v.as_str() {
+        .Some(s) => s.clone()
+        .None => return Option.None<str>
+    }
+    if op == "add-triple" || op == "deep-merge-triple" {
+        Option.Some(op)
+    } else {
+        Option.None<str>
+    }
+}
+
+priv fn parse_step_mode(step: std.json.Value) -> str fails { ModelError } {
+    if step.len() < 4 {
+        fail .BadStep { message: "add-triple requires lookup, attr, value" }
+    }
+    let opts = if step.len() >= 5 {
+        step.at(4) catch {
+            NotFound {} => std.json.Value.Null
+        }
+    } else {
+        std.json.Value.Null
+    }
+    if opts.is_null() {
+        return "upsert"
+    }
+    if !opts.is_object() {
+        fail .BadStep { message: "tx step opts must be an object or null" }
+    }
+    let mode_v = match json_get(opts, "mode") {
+        .Some(v) => v
+        .None => return "upsert"
+    }
+    if mode_v.is_null() {
+        return "upsert"
+    }
+    let mode = match mode_v.as_str() {
+        .Some(s) => s.clone()
+        .None => fail .BadStep { message: "tx step mode must be a string" }
+    }
+    if mode != "create" && mode != "update" && mode != "upsert" {
+        fail .BadStep { message: "unsupported tx step mode: ${mode}" }
+    }
+    mode
+}
+
+priv fn triple_step_aid(step: std.json.Value) -> str fails { ModelError } {
+    let aid_v = step.at(2) catch {
+        NotFound {} => fail .BadStep { message: "attr id missing" }
+    }
+    aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
+}
+
+priv fn triple_step_lookup(step: std.json.Value) -> std.json.Value fails { ModelError } {
+    step.at(1) catch {
+        NotFound {} => fail .BadStep { message: "lookup missing" }
+    }
+}
+
+priv fn lookup_target_exists(db: AppDb, steps: std.json.Value, lookup: std.json.Value, aid: str) -> bool fails { ModelError } {
+    if lookup.is_str() {
+        let eid = lookup.as_str() ?? fail .BadLookup { message: "lookup string is empty" }
+        return entity_exists_for_attr(db, steps, eid, aid)?
+    }
+    if lookup.is_array() && lookup.len() == 2 {
+        let aid_v = lookup.at(0) catch {
+            NotFound {} => fail .BadLookup { message: "lookup attr id missing" }
+        }
+        let lookup_aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
+        let attr = lookup_attr_for_id(db, steps, lookup_aid.clone())?
+        validate_lookup_value(attr.clone(), lookup.clone())?
+        let val = lookup.at(1) catch {
+            NotFound {} => fail .BadLookup { message: "lookup value missing" }
+        }
+        let owners = db.entities_with_value(attr.id, val)
+        return owners.len() > 0
+    }
+    fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
+}
+
+priv fn validation_attr_for_id(db: AppDb, steps: std.json.Value, aid: str) -> Option<Attr> fails { ModelError } {
+    // Resolve attributes optimistically from the same transaction, mirroring
+    // upstream optimistic-attrs for add-attr/delete-attr steps.
+    let i: u64 = steps.len()
+    while i > 0 {
+        i -= 1
+        let step = steps.at(i) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        if step.is_array() && step.len() >= 2 {
+            let op_v = step.at(0) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            let op = match op_v.as_str() {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+            if op == "add-attr" {
+                let attr_v = step.at(1) catch {
+                    NotFound {} => std.json.Value.Null
+                }
+                let attr_id = json_str_field(attr_v.clone(), "id") ?? ""
+                if attr_id == aid {
+                    return Option.Some(parse_attr(attr_v)?)
+                }
+            }
+            if op == "delete-attr" {
+                let aid_v = step.at(1) catch {
+                    NotFound {} => std.json.Value.Null
+                }
+                let deleted_id = aid_v.as_str() ?? ""
+                if deleted_id == aid {
+                    return Option.None<Attr>
+                }
+            }
+        }
+    }
+    db.attrs.lookup(aid.clone())
+}
+
+priv fn entity_exists_for_attr(db: AppDb, steps: std.json.Value, eid: str, aid: str) -> bool fails { ModelError } {
+    match validation_attr_for_id(db, steps, aid)? {
+        .Some(attr) => {
+            let etype = attr.forward.etype.clone()
+            for t in db.triples {
+                if t.e == eid {
+                    // Existing triples belong to pre-transaction attributes, not
+                    // optimistic same-transaction add/delete-attr changes.
+                    match db.attrs.lookup(t.a.clone()) {
+                        .Some(t_attr) => {
+                            if t_attr.forward.etype == etype {
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            false
+        }
+        .None => fail .UnknownAttr { id: aid.clone() }
+    }
+}
+
+priv fn lookup_attr_for_id(db: AppDb, steps: std.json.Value, aid: str) -> Attr fails { ModelError } {
+    match validation_attr_for_id(db, steps, aid.clone())? {
+        .Some(attr) => {
+            validate_lookup_attr(attr.clone())?
+            attr
+        }
+        .None => fail .BadLookup { message: "${aid} is not a valid lookup attribute." }
+    }
+}
+
+priv fn validate_entity_lookup(db: AppDb, steps: std.json.Value, lookup: std.json.Value) fails { ModelError } {
+    if lookup.is_str() {
+        return
+    }
+    if lookup.is_array() && lookup.len() == 2 {
+        let aid_v = lookup.at(0) catch {
+            NotFound {} => fail .BadLookup { message: "lookup attr id missing" }
+        }
+        let aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
+        let attr = lookup_attr_for_id(db, steps, aid)?
+        validate_lookup_value(attr, lookup)?
+        return
+    }
+    fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
+}
+
+priv fn validate_value_lookup(db: AppDb, steps: std.json.Value, value: std.json.Value) fails { ModelError } {
+    if !value.is_array() || value.len() != 2 {
+        return
+    }
+    let aid_v = value.at(0) catch {
+        NotFound {} => return
+    }
+    let aid = match aid_v.as_str() {
+        .Some(s) => s.clone()
+        .None => return
+    }
+    match validation_attr_for_id(db, steps, aid)? {
+        .Some(attr) => {
+            validate_lookup_attr(attr.clone())?
+            validate_lookup_value(attr, value)?
+        }
+        .None => {}
+    }
+}
+
+priv fn validate_lookup_refs(db: AppDb, steps: std.json.Value) fails { ModelError } {
+    let i: u64 = 0
+    while i < steps.len() {
+        let step = steps.at(i) catch {
+            NotFound {} => fail .BadStep { message: "tx step missing" }
+        }
+        if step.is_array() && step.len() > 0 {
+            let op_v = step.at(0) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            let op = match op_v.as_str() {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+            if op == "add-triple" || op == "deep-merge-triple" || op == "retract-triple" {
+                if step.len() >= 2 {
+                    let lookup = step.at(1) catch {
+                        NotFound {} => std.json.Value.Null
+                    }
+                    validate_entity_lookup(db, steps, lookup)?
+                }
+                if step.len() >= 4 {
+                    let value = step.at(3) catch {
+                        NotFound {} => std.json.Value.Null
+                    }
+                    validate_value_lookup(db, steps, value)?
+                }
+            } else if op == "delete-entity" {
+                if step.len() >= 2 {
+                    let lookup = step.at(1) catch {
+                        NotFound {} => std.json.Value.Null
+                    }
+                    validate_entity_lookup(db, steps, lookup)?
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn lookup_message_key(lookup: std.json.Value) -> str {
+    if lookup.is_str() {
+        lookup.as_str() ?? ""
+    } else {
+        lookup.encode()
+    }
+}
+
+priv fn validate_tx_modes(db: AppDb, steps: std.json.Value) fails { ModelError } {
+    // Reject invalid modes before checking existence or writing anything.
+    let i: u64 = 0
+    while i < steps.len() {
+        let step = steps.at(i) catch {
+            NotFound {} => fail .BadStep { message: "tx step missing" }
+        }
+        match triple_step_op(step.clone()) {
+            .Some(_) => {
+                let _mode = parse_step_mode(step)?
+            }
+            .None => {}
+        }
+        i += 1
+    }
+
+    // Validate create steps against pre-transaction state.
+    let c: u64 = 0
+    while c < steps.len() {
+        let step = steps.at(c) catch {
+            NotFound {} => fail .BadStep { message: "tx step missing" }
+        }
+        match triple_step_op(step.clone()) {
+            .Some(_) => {
+                let mode = parse_step_mode(step.clone())?
+                if mode == "create" {
+                    let lookup = triple_step_lookup(step.clone())?
+                    let aid = triple_step_aid(step)?
+                    if lookup_target_exists(db, steps, lookup.clone(), aid)? {
+                        let key = lookup_message_key(lookup)
+                        fail .BadStep { message: "Creating entities that exist: ${key}" }
+                    }
+                }
+            }
+            .None => {}
+        }
+        c += 1
+    }
+
+    // Validate update steps against pre-transaction state.
+    let u: u64 = 0
+    while u < steps.len() {
+        let step = steps.at(u) catch {
+            NotFound {} => fail .BadStep { message: "tx step missing" }
+        }
+        match triple_step_op(step.clone()) {
+            .Some(_) => {
+                let mode = parse_step_mode(step.clone())?
+                if mode == "update" {
+                    let lookup = triple_step_lookup(step.clone())?
+                    let aid = triple_step_aid(step)?
+                    if !lookup_target_exists(db, steps, lookup.clone(), aid)? {
+                        let key = lookup_message_key(lookup)
+                        fail .BadStep { message: "Updating entities that don't exist: ${key}" }
+                    }
+                }
+            }
+            .None => {}
+        }
+        u += 1
+    }
 }
 
 pub fn apply_tx_step(mut db: AppDb, step: std.json.Value, now_ms: i64) fails { ModelError } {
@@ -80,51 +389,104 @@ priv fn apply_add_triple(mut db: AppDb, step: std.json.Value, now_ms: i64, merge
         NotFound {} => fail .BadStep { message: "value missing" }
     }
     let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
-    let opts = if step.len() >= 5 {
-        step.at(4) catch {
-            NotFound {} => std.json.Value.Null
-        }
-    } else {
-        std.json.Value.Null
-    }
-    let mode = json_str_field(opts, "mode") ?? "upsert"
     let eid = resolve_or_create_lookup(mut db, lookup.clone(), aid.clone(), now_ms)?
-    let exists = db.entity_exists(eid.clone())
-    if mode == "create" && exists && !lookup_is_new_id(lookup.clone(), eid.clone()) {
-        // create still writes the first triples of a new entity; reject only when
-        // the entity already had data before this step's id triple.
-    }
-    if mode == "update" && !exists {
-        fail .MissingEntity { id: eid }
-    }
+    let resolved_value = resolve_triple_value(db, value)?
     if merge {
-        let merged = merge_value(db, eid.clone(), aid.clone(), value)
+        let merged = merge_value(db, eid.clone(), aid.clone(), resolved_value)
         db.add_triple(eid, aid, merged, now_ms)?
     } else {
-        db.add_triple(eid, aid, value, now_ms)?
+        db.add_triple(eid, aid, resolved_value, now_ms)?
     }
 }
 
-priv fn lookup_is_new_id(lookup: std.json.Value, eid: str) -> bool {
-    lookup.is_str() && (lookup.as_str() ?? "") == eid
+priv fn fnv1a(seed: u64, s: str) -> u64 {
+    let h = seed
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = h.wrapping_mul(1099511628211)
+    }
+    h
+}
+
+priv fn new_lookup_uuid(lookup: std.json.Value) -> str {
+    let payload = lookup.encode()
+    let raw_hi = fnv1a(14695981039346656037, payload.clone())
+    let raw_lo = fnv1a(1099511628211, payload)
+    let hi = (raw_hi & 0xffffffffffff0fff) | 0x4000
+    let lo = (raw_lo & 0x3fffffffffffffff) | 0x8000000000000000
+    let u = std.Uuid { hi: hi, lo: lo }
+    u.text()
+}
+
+priv fn lookup_attr_id(lookup: std.json.Value) -> Option<str> {
+    if lookup.is_array() && lookup.len() == 2 {
+        let aid_v = lookup.at(0) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        match aid_v.as_str() {
+            .Some(s) => Option.Some(s.clone())
+            .None => Option.None<str>
+        }
+    } else {
+        Option.None<str>
+    }
+}
+
+priv fn resolve_triple_value(db: AppDb, value: std.json.Value) -> std.json.Value fails { ModelError } {
+    if value.is_array() && value.len() == 2 {
+        let aid_v = value.at(0) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        match aid_v.as_str() {
+            .Some(lookup_aid) => {
+                match db.attrs.lookup(lookup_aid.clone()) {
+                    .Some(_) => return json_str_value(resolve_lookup(db, value.clone())?)
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    value.clone()
 }
 
 priv fn resolve_or_create_lookup(mut db: AppDb, lookup: std.json.Value, aid: str, now_ms: i64) -> str fails { ModelError } {
     if lookup.is_str() {
         return lookup.as_str() ?? fail .BadLookup { message: "empty entity id" }
     }
+    let lookup_aid = lookup_attr_id(lookup.clone()) ?? fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
+    let _lookup_attr = db.lookup_attr(lookup_aid.clone())?
     try {
         resolve_lookup(db, lookup.clone())?
     } catch {
         ModelError.BadLookup { .. } => {
-            // Create a new entity for an unmatched lookup ref.
+            // Create a new entity for an unmatched lookup ref. A lookup on a
+            // non-id attribute gets a fresh UUID; the lookup attr/value is persisted.
+            let lookup_val = lookup.at(1) catch {
+                NotFound {} => fail .BadLookup { message: "lookup value missing" }
+            }
+            let id_attr_opt = db.id_attr_for_attr(aid.clone())
+            let is_id_attr = false
+            match id_attr_opt.clone() {
+                .Some(id_attr) => {
+                    if id_attr.id == lookup_aid { is_id_attr = true }
+                }
+                .None => {}
+            }
             let eid = lookup_value_as_id(lookup.clone())
-            match db.id_attr_for_attr(aid.clone()) {
+            if !is_id_attr {
+                eid = new_lookup_uuid(lookup.clone())
+            }
+            match id_attr_opt {
                 .Some(id_attr) => {
                     let id_val = json_str_value(eid.clone())
                     db.add_triple(eid.clone(), id_attr.id, id_val, now_ms)?
                 }
                 .None => {}
+            }
+            if !is_id_attr {
+                db.add_triple(eid.clone(), lookup_aid, lookup_val, now_ms)?
             }
             eid
         }

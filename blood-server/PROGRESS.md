@@ -371,9 +371,9 @@ limit, and upload staging under `TMPDIR`.
   `server/resources/migrations/*.up.sql` from scratch is blocked on PG12: the
   role lacks `CREATE EXTENSION pgcrypto`, and migration 64 needs PG16
   `pg_input_is_valid`.
-- InstaQL core bugs for M2: `last` returns first N entities (`query.blood:136-148`);
-  create mode overwrites existing entities (`transact.blood:93-96`); deep-merge
-  is shallow (`transact.blood:178-179`).
+- InstaQL core bugs for M2: create mode overwrites existing entities
+  (`transact.blood:93-96`); deep-merge is shallow (`transact.blood:178-179`).
+  (`last` returning first N was fixed with Phase 2A query options.)
 - Deferred cleanup for M2: `storage.blood:260` passes `attr.required`
   unconditionally into the attrs upsert, so a reserved `$` attr outside the
   system catalog could set `is_required=true` (upstream migration 92 rejects
@@ -381,9 +381,13 @@ limit, and upload staging under `TMPDIR`.
 
 ## Phase 2 selected pieces (2026-12-29)
 
-- [ ] **P1 InstaQL query options** — fix `limit`/`offset`/`order`/`fields` and `last` in
-  `blood-server/query.blood` and add coverage in `blood-server/query_tests.blood`;
-  spec `blood-server/specs/phase2-query-options.md`.
+- [x] **P1 InstaQL query options** — fixed `limit`/`offset`/`order`/`fields` and `last` in
+  `blood-server/query.blood`, emitted upstream-compatible `page-info`, and added
+  coverage in `blood-server/query_tests.blood` and `blood-server/protocol_tests.blood`
+  plus unmodified `@instantdb/core` offset/pagination coverage in
+  `blood-server/integration/live.mjs`; spec `blood-server/specs/phase2-query-options.md`.
+  Cursors (`after`/`before`) and aggregates remain unsupported; unknown-option and
+  nested-offset validation match upstream messages.
 - [x] **P2 refresh-token auth on init** — add app-scoped hashed refresh-token lookup
   (`blood-server/auth.blood`), auth schema readiness (`storage_schema.blood`), and
   verified `init` auth payloads (`protocol.blood`, `auth_tests.blood`);
@@ -447,4 +451,14 @@ limit, and upload staging under `TMPDIR`.
 - Verification: `BLOOD_NO_VERDICT_CACHE=1 BLOOD_CC=clang-18 blood test
   auth_tests.blood protocol_tests.blood` and `BLOOD_NO_VERDICT_CACHE=1
   BLOOD_CC=clang-18 ./scripts/test.sh` pass against fresh and
-  upstream-migrated test databases using environment overrides.
+  upstream-migrated test databases using environment overrides. Main's baseline
+  is 54/54 tests plus live and restart integration against a fresh database.
+
+## Queued follow-up pieces
+
+- [ ] **Lookup-ref transactions** — queued after PR #6 merges because both touch
+  `blood-server/transact.blood`. On `main`, a client lookup-ref create fails with
+  `storage error: StorageError.Codec { message: invalid uuid length }`, and a
+  lookup-ref update reports success but rewrites the entity's id value to the
+  lookup array. Fix lookup-ref create/update resolution and persistence, and add
+  unmodified `@instantdb/core` regression coverage.

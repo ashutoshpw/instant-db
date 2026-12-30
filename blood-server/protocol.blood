@@ -345,7 +345,7 @@ priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value
         .Some(app) => app
         .None => AppDb.new(session.app_id.clone())
     }
-    let triples = eval_query(db.clone(), q.clone()) catch {
+    let output = eval_query_with_page_info(db.clone(), q.clone()) catch {
         QueryError.BadQuery { message } => {
             return HandleResult {
                 replies: [error_json(event_id, "add-query", message)],
@@ -355,7 +355,7 @@ priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value
         }
     }
     session.queries.push(q.clone())
-    let result = query_result_json(triples)
+    let result = query_result_json(output)
     let out = std.bytes.Bytes.new()
     out.push_str("{\"op\":\"add-query-ok\",\"q\":")
     out.push_str(q.encode())
@@ -438,13 +438,13 @@ pub fn refresh_messages(store: Store, session: Session) -> Vec<str> {
     while i < session.queries.len() {
         if i > 0 { out.push_byte(0x2c) }
         let q = session.queries[i].clone()
-        let triples = eval_query(db, q.clone()) catch {
-            QueryError.BadQuery { .. } => []
+        let output = eval_query_with_page_info(db.clone(), q.clone()) catch {
+            QueryError.BadQuery { .. } => QueryOutput { triples: [], page_info: [] }
         }
         out.push_str("{\"instaql-query\":")
         out.push_str(q.encode())
         out.push_str(",\"instaql-result\":")
-        out.push_str(query_result_json(triples))
+        out.push_str(query_result_json(output))
         out.push_byte(0x7d)
         i += 1
     }

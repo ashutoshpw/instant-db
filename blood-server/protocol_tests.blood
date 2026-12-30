@@ -533,6 +533,41 @@ test "postgres init keeps auth isolated per session and rejects repeat init" {
     }
 }
 
+test "query replies carry page-info inside data only when paginating" {
+    let store = Store.new()
+    let session = Session.new("sess-1")
+    handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+    handle_message(
+        mut store,
+        mut session,
+        r#"{"op":"transact","client-event-id":"e2","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","one"]]}"#,
+        10,
+    )
+    handle_message(
+        mut store,
+        mut session,
+        r#"{"op":"transact","client-event-id":"e3","tx-steps":[["add-triple","g2","gid","g2"],["add-triple","g2","gtitle","two"]]}"#,
+        20,
+    )
+    handle_message(
+        mut store,
+        mut session,
+        r#"{"op":"transact","client-event-id":"e4","tx-steps":[["add-triple","g3","gid","g3"],["add-triple","g3","gtitle","three"]]}"#,
+        30,
+    )
+
+    let plain = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e5","q":{"goals":{}}}"#, 31)
+    assert plain.replies[0].contains(r#"{"data":{"datalog-result":{"join-rows":[[["#)
+    assert !plain.replies[0].contains("page-info")
+
+    let paged = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e6","q":{"goals":{"$":{"limit":1,"offset":1}}}}"#, 32)
+    assert paged.replies[0].contains(r#"{"data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}},"child-nodes":[]}]"#)
+
+    let refresh = refresh_messages(store, session)
+    assert refresh.len() == 1
+    assert refresh[0].contains(r#""data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}}"#)
+}
+
 fn init_msg(app_id: str, event_id: str) -> str {
     "{\"op\":\"init\",\"app-id\":\"${app_id}\",\"client-event-id\":\"${event_id}\"}"
 }

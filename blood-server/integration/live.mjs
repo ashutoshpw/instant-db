@@ -3,7 +3,7 @@
 // exists, so this Node runner provides browser globals without changing the client.
 
 import 'fake-indexeddb/auto';
-import { init, id } from '@instantdb/core';
+import { init, id, lookup } from '@instantdb/core';
 
 globalThis.window = globalThis;
 try {
@@ -59,6 +59,180 @@ function subscribeGoals(db) {
   };
 }
 
+function assertTitles(result, expected, label) {
+  const actual = (result.data.books || []).map((book) => book.title);
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(
+      `${label}: expected titles ${JSON.stringify(expected)}, got ${JSON.stringify(actual)} (pageInfo=${JSON.stringify(result.pageInfo)})`,
+    );
+  }
+}
+
+function assertPageInfo(result, expected, label) {
+  const pageInfo = result.pageInfo?.books;
+  if (!pageInfo) {
+    throw new Error(`${label}: missing pageInfo.books: ${JSON.stringify(result.pageInfo)}`);
+  }
+  if (pageInfo.hasNextPage !== expected.hasNextPage) {
+    throw new Error(
+      `${label}: expected hasNextPage=${expected.hasNextPage}, got ${JSON.stringify(pageInfo)}`,
+    );
+  }
+  if (pageInfo.hasPreviousPage !== expected.hasPreviousPage) {
+    throw new Error(
+      `${label}: expected hasPreviousPage=${expected.hasPreviousPage}, got ${JSON.stringify(pageInfo)}`,
+    );
+  }
+  if (expected.startValue === null) {
+    if (pageInfo.startCursor !== null) {
+      throw new Error(`${label}: expected null startCursor, got ${JSON.stringify(pageInfo)}`);
+    }
+  } else {
+    if (
+      !Array.isArray(pageInfo.startCursor) ||
+      pageInfo.startCursor.length !== 4 ||
+      pageInfo.startCursor[2] !== expected.startValue
+    ) {
+      throw new Error(
+        `${label}: expected 4-element startCursor for ${expected.startValue}, got ${JSON.stringify(pageInfo)}`,
+      );
+    }
+  }
+  if (expected.endValue === null) {
+    if (pageInfo.endCursor !== null) {
+      throw new Error(`${label}: expected null endCursor, got ${JSON.stringify(pageInfo)}`);
+    }
+  } else {
+    if (
+      !Array.isArray(pageInfo.endCursor) ||
+      pageInfo.endCursor.length !== 4 ||
+      pageInfo.endCursor[2] !== expected.endValue
+    ) {
+      throw new Error(
+        `${label}: expected 4-element endCursor for ${expected.endValue}, got ${JSON.stringify(pageInfo)}`,
+      );
+    }
+  }
+}
+
+async function testOffsetPagination(db) {
+  const books = [
+    { id: id(), title: 'Alpha' },
+    { id: id(), title: 'Bravo' },
+    { id: id(), title: 'Charlie' },
+    { id: id(), title: 'Delta' },
+    { id: id(), title: 'Echo' },
+  ];
+  await db.transact(books.map((book) => db.tx.books[book.id].update({ title: book.title })));
+
+  // The unmodified client returns no rows for an offset query unless the
+  // server includes page-info, so these offset assertions require page-info.
+  const firstPage = await db.queryOnce({
+    books: { $: { order: { title: 'asc' }, limit: 2 } },
+  });
+  assertTitles(firstPage, ['Alpha', 'Bravo'], 'first page');
+  assertPageInfo(
+    firstPage,
+    { hasNextPage: true, hasPreviousPage: false, startValue: 'Alpha', endValue: 'Bravo' },
+    'first page',
+  );
+
+  const secondPage = await db.queryOnce({
+    books: { $: { order: { title: 'asc' }, limit: 2, offset: 2 } },
+  });
+  assertTitles(secondPage, ['Charlie', 'Delta'], 'offset page');
+  assertPageInfo(
+    secondPage,
+    { hasNextPage: true, hasPreviousPage: true, startValue: 'Charlie', endValue: 'Delta' },
+    'offset page',
+  );
+
+  const descending = await db.queryOnce({
+    books: { $: { order: { title: 'desc' }, limit: 2, offset: 1 } },
+  });
+  assertTitles(descending, ['Delta', 'Charlie'], 'descending offset page');
+  assertPageInfo(
+    descending,
+    { hasNextPage: true, hasPreviousPage: true, startValue: 'Delta', endValue: 'Charlie' },
+    'descending offset page',
+  );
+
+  // All books are created in one transaction, so serverCreatedAt ties are
+  // ordered by entity id. This exercises the id-attribute cursor branch.
+  const byIdAsc = [...books].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const createdAtPage = await db.queryOnce({
+    books: { $: { order: { serverCreatedAt: 'asc' }, limit: 2, offset: 1 } },
+  });
+  const createdAtExpected = byIdAsc.slice(1, 3);
+  assertTitles(
+    createdAtPage,
+    createdAtExpected.map((book) => book.title),
+    'serverCreatedAt offset page',
+  );
+  assertPageInfo(
+    createdAtPage,
+    {
+      hasNextPage: true,
+      hasPreviousPage: true,
+      startValue: createdAtExpected[0].id,
+      endValue: createdAtExpected[1].id,
+    },
+    'serverCreatedAt offset page',
+  );
+
+  const tail = await db.queryOnce({
+    books: { $: { order: { title: 'asc' }, offset: 3 } },
+  });
+  assertTitles(tail, ['Delta', 'Echo'], 'offset without limit');
+  assertPageInfo(
+    tail,
+    { hasNextPage: false, hasPreviousPage: true, startValue: 'Delta', endValue: 'Echo' },
+    'offset without limit',
+  );
+
+  const pastEnd = await db.queryOnce({
+    books: { $: { order: { title: 'asc' }, limit: 2, offset: 99 } },
+  });
+  assertTitles(pastEnd, [], 'offset past end');
+  assertPageInfo(
+    pastEnd,
+    { hasNextPage: false, hasPreviousPage: true, startValue: null, endValue: null },
+    'offset past end',
+  );
+}
+
+async function testLookupTransactions(writer) {
+  await writer.transact(
+    writer.tx.goals[lookup('slug', 'brand-new')].create({
+      title: 'Lookup Create',
+    }),
+  );
+  await writer.transact(
+    writer.tx.goals[lookup('slug', 'missing-slug')].update({
+      title: 'Lookup Upsert',
+    }),
+  );
+
+  const queried = await writer.queryOnce({ goals: {} });
+  const goals = queried.data.goals || [];
+
+  const created = goals.find((goal) => goal.slug === 'brand-new');
+  if (!created || created.title !== 'Lookup Create') {
+    throw new Error(`lookup create did not persist: ${JSON.stringify(goals)}`);
+  }
+  if (typeof created.id !== 'string' || created.id.length !== 36 || created.id === 'brand-new') {
+    throw new Error(`lookup create did not assign a UUID id: ${JSON.stringify(created)}`);
+  }
+
+  const upserted = goals.find((goal) => goal.slug === 'missing-slug');
+  if (!upserted || upserted.title !== 'Lookup Upsert') {
+    throw new Error(`lookup upsert did not persist: ${JSON.stringify(goals)}`);
+  }
+  if (typeof upserted.id !== 'string' || upserted.id.length !== 36 || upserted.id === 'missing-slug') {
+    throw new Error(`lookup upsert did not assign a UUID id: ${JSON.stringify(upserted)}`);
+  }
+}
+
 async function main() {
   const health = await fetch(`${apiURI}/health`);
   if (!health.ok) {
@@ -99,10 +273,13 @@ async function main() {
     return goals.some((g) => g.id === goalId && g.title === 'from writer');
   }, 8000, 'live update on the reader');
 
+  await testOffsetPagination(writer);
+  await testLookupTransactions(writer);
+
   readerSub.unsub();
   reader.shutdown();
   writer.shutdown();
-  console.log('integration ok: connect, write, query, live update');
+  console.log('integration ok: connect, write, query, live update, offset pagination, lookups');
   process.exit(0);
 }
 
