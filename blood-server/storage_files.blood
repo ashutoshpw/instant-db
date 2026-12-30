@@ -10,6 +10,11 @@ namespace instant_blood
 // @instantdb/core clients PUT ${apiURI}/storage/upload with an app-id header,
 // `authorization: Bearer <refresh-token>`, a `path` (or `filename`) header and
 // the raw body as the request body.
+//
+// GET /storage/<app-id>/<location-id> (and alias /storage/files/<app-id>/
+// <location-id>) — step B: serves the stored blob bytes with the stored
+// content type/disposition behind the same deny-by-default storage policy
+// (see file_download_core below).
 
 // Hard cap on upload bodies buffered in memory. Requests above this are
 // rejected with 413 before the body is read.
@@ -19,6 +24,9 @@ pub const FILE_STORAGE_MAX_BODY: u64 = 16 * 1024 * 1024
 pub enum FileApiError {
     BadRequest { message: str },
     Unauthorized,
+    // Authenticated but denied by the storage policy (upstream denies with
+    // the same body shape as auth failures, but status 403).
+    Forbidden { message: str },
     NotFound { message: str },
     LengthRequired { message: str },
     PayloadTooLarge { message: str },
@@ -33,9 +41,19 @@ pub struct FileResponse { pub status: u64, pub body: str }
 
 pub struct UploadOutcome { pub id: str, pub location_id: str, pub size: u64 }
 
+// Download outcome: the raw blob bytes plus the headers they are served with.
+// Error outcomes reuse the FileApiError JSON bodies, carried as bytes so the
+// route stays binary-safe end to end.
+pub struct FileDownloadResponse {
+    pub status: u64,
+    pub content_type: str,
+    pub content_disposition: Option<str>,
+    pub body: Vec<u8>,
+}
+
 // The StoragePolicy seam. Blood ships no rules/CEL engine yet, so the default
-// policy allows every authenticated app user (admin-only in upstream terms)
-// and denies anonymous callers — mirroring upstream
+// policy is admin-only (phase3 spec): authenticated non-guest sessions act as
+// admins and guests/anonymous callers are denied — mirroring upstream
 // assert-storage-permission!, which denies when no program exists. Kept as a
 // plain top-level function taking (app id, action, user, path) so a rules
 // engine can replace it without touching the routes.
@@ -44,7 +62,7 @@ pub fn storage_files_policy(app_id: str, action: str, user: Option<User>, path: 
     let _ = action
     let _ = path
     match user {
-        .Some(_) => true,
+        .Some(u) => !u.is_guest,
         .None => false,
     }
 }
@@ -106,6 +124,7 @@ pub fn file_error_response(e: FileApiError) -> FileResponse {
     match e {
         .BadRequest { message } => FileResponse { status: 400, body: file_error_body(message) },
         .Unauthorized => FileResponse { status: 401, body: "{\"error\":\"Unauthorized\"}" },
+        .Forbidden { message } => FileResponse { status: 403, body: file_error_body(message) },
         .NotFound { message } => FileResponse { status: 404, body: file_error_body(message) },
         .LengthRequired { message } => FileResponse { status: 411, body: file_error_body(message) },
         .PayloadTooLarge { message } => FileResponse { status: 413, body: file_error_body(message) },
@@ -113,6 +132,139 @@ pub fn file_error_response(e: FileApiError) -> FileResponse {
         .MetadataFailed { message, id, location_id, size } => {
             FileResponse { status: 500, body: "{\"error\":{\"message\":${json_str(message)},\"id\":${json_str(id)},\"location-id\":${json_str(location_id)},\"size\":${size}}}" }
         },
+    }
+}
+
+// True when the path addresses the blob route: /storage/<app-id>/<location-id>
+// or the alias /storage/files/<app-id>/<location-id>. Used by the HTTP
+// dispatch in server.blood. Ids are taken verbatim (no percent-decoding —
+// both ids are plain UUID strings).
+pub fn is_storage_download_path(path: str) -> bool {
+    let segs = path.split("/")
+    if segs.len() == 4 {
+        let s1 = segs[1].clone()
+        let s2 = segs[2].clone()
+        let s3 = segs[3].clone()
+        return s1 == "storage" && s2.len() > 0 && s3.len() > 0
+    }
+    if segs.len() == 5 {
+        let s1 = segs[1].clone()
+        let s2 = segs[2].clone()
+        let s3 = segs[3].clone()
+        let s4 = segs[4].clone()
+        return s1 == "storage" && s2 == "files" && s3.len() > 0 && s4.len() > 0
+    }
+    false
+}
+
+// App id and location id for a download target; the query string is dropped.
+priv fn file_download_ids(target: str) -> (str, str) fails { FileApiError } {
+    let qpos: Option<u64> = try { Option.Some(target.find("?")?) } catch { std.NotFound {} => Option.None<u64> }
+    let path = match qpos {
+        .Some(i) => target[0..i].clone(),
+        .None => target.clone(),
+    }
+    if !is_storage_download_path(path) {
+        fail FileApiError.NotFound { message: "File not found." }
+    }
+    let segs = path.split("/")
+    if segs.len() == 5 {
+        (segs[3].clone(), segs[4].clone())
+    } else {
+        (segs[2].clone(), segs[3].clone())
+    }
+}
+
+// Full download request handling: resolves the $files entity by location-id,
+// enforces the same deny-by-default storage policy as uploads (action
+// "view"), and serves the stored blob bytes with their stored content
+// type/disposition. Never fails — every failure becomes an HTTP status with
+// an upstream-compatible JSON body.
+pub fn storage_download_response(mut storage: Storage, head: str, target: str) -> FileDownloadResponse needs { std.sys.Net, std.sys.Poll } {
+    let outcome: Result<FileDownloadResponse, FileApiError> = try {
+        .Ok(file_download_core(mut storage, head, target)?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(response) => response,
+        .Err(e) => {
+            let fr = file_error_response(e)
+            FileDownloadResponse { status: fr.status, content_type: "application/json", content_disposition: Option.None<str>, body: std.bytes.of_str(fr.body) }
+        },
+    }
+}
+
+priv fn file_download_core(mut storage: Storage, head: str, target: str) -> FileDownloadResponse needs { std.sys.Net, std.sys.Poll } fails { FileApiError } {
+    let (app_id, location_id) = file_download_ids(target)?
+    // 1. The app must exist (upstream wrap-app-id 404, checked before auth).
+    //    A malformed app id simply matches no app.
+    let aid = std.Uuid.parse(app_id) catch { _ => fail FileApiError.NotFound { message: "App not found." } }
+    let app_text = aid.text()
+    let app_rows = storage.conn.query("SELECT 1 FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 722, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let app_exists = false
+    for row in app_rows.rows {
+        let _ = row
+        app_exists = true
+    }
+    if !app_exists {
+        fail FileApiError.NotFound { message: "App not found." }
+    }
+    // 2. Bearer refresh token → app user (401 on missing/malformed/invalid).
+    let token = match file_bearer_token(head) {
+        .Some(t) => t,
+        .None => fail FileApiError.Unauthorized,
+    }
+    let user = match resolve_refresh_token(mut storage, app_text, token) {
+        .Some(u) => u,
+        .None => fail FileApiError.Unauthorized,
+    }
+    // 3. Policy: deny-by-default; guests and anonymous callers are denied.
+    if !storage_files_policy(app_text, "view", Option.Some(user), location_id) {
+        fail FileApiError.Forbidden { message: "Unauthorized" }
+    }
+    // 4. Resolve the $files entity by location-id and read its stored
+    //    content-type/content-disposition. Absent metadata falls back to
+    //    octet-stream and omits the disposition header.
+    let triple_deletion = if sf_has_column(mut storage, "triples", "deletion") { " AND deletion = false" } else { "" }
+    let entity_sql = "SELECT entity_id FROM triples WHERE app_id=$1::uuid AND attr_id='${SYSTEM_FILES_LOCATION_ID_ATTR}'::uuid AND value #>> '{}'=$2${triple_deletion} LIMIT 1"
+    let entity_rows = storage.conn.query(entity_sql, [pg.Param.uuid(aid), pg.Param.text(location_id)], 723, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let entity_text = "".clone()
+    let entity_found = false
+    for row in entity_rows.rows {
+        entity_text = sf_row_text_or_storage(row, 0)?
+        entity_found = true
+    }
+    if !entity_found {
+        fail FileApiError.NotFound { message: "File not found." }
+    }
+    let entity = pg.decode_uuid(entity_text) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let meta_sql = "SELECT max(CASE WHEN attr_id='${SYSTEM_FILES_CONTENT_TYPE_ATTR}'::uuid THEN value #>> '{}' END), max(CASE WHEN attr_id='${SYSTEM_FILES_CONTENT_DISPOSITION_ATTR}'::uuid THEN value #>> '{}' END) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id IN ('${SYSTEM_FILES_CONTENT_TYPE_ATTR}'::uuid,'${SYSTEM_FILES_CONTENT_DISPOSITION_ATTR}'::uuid)${triple_deletion}"
+    let meta_rows = storage.conn.query(meta_sql, [pg.Param.uuid(aid), pg.Param.uuid(entity)], 724, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let content_type = Option.None<str>
+    let content_disposition = Option.None<str>
+    for row in meta_rows.rows {
+        content_type = sf_row_opt_text(row, 0)?
+        content_disposition = sf_row_opt_text(row, 1)?
+    }
+    // 5. Read the stored blob bytes (404 when the object is missing).
+    let blob_rows = storage.conn.query("SELECT '\\x' || encode(content,'hex') FROM blood_file_blobs WHERE app_id=$1::uuid AND location_id=$2", [pg.Param.uuid(aid), pg.Param.text(location_id)], 725, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let hex = "".clone()
+    let blob_found = false
+    for row in blob_rows.rows {
+        hex = sf_row_text_or_storage(row, 0)?
+        blob_found = true
+    }
+    if !blob_found {
+        fail FileApiError.NotFound { message: "File not found." }
+    }
+    let content = pg.decode_bytea_hex(hex) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    FileDownloadResponse {
+        status: 200,
+        content_type: match content_type {
+            .Some(v) => v,
+            .None => "application/octet-stream",
+        },
+        content_disposition,
+        body: content,
     }
 }
 
@@ -404,5 +556,22 @@ priv fn sf_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { pg.Error }
     match row[i] {
         .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail pg.Error.Protocol(std.text.show(e)) },
         .None => fail pg.Error.Protocol("unexpected NULL in row"),
+    }
+}
+
+// Download variants of sf_row_text mapping failures into FileApiError so the
+// download core can use `?` directly. The _opt form keeps NULL as None (the
+// stored content-type/disposition may be absent).
+priv fn sf_row_text_or_storage(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { FileApiError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail FileApiError.Storage { message: std.text.show(e) } },
+        .None => fail FileApiError.Storage { message: "unexpected NULL in row" },
+    }
+}
+
+priv fn sf_row_opt_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fails { FileApiError } {
+    match row[i] {
+        .Some(bytes) => Option.Some(try { std.bytes.to_str(bytes)? } catch { e => fail FileApiError.Storage { message: std.text.show(e) } }),
+        .None => Option.None<str>,
     }
 }

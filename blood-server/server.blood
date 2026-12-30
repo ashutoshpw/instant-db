@@ -216,6 +216,10 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) n
         handle_storage_upload(mut conns, idx, head, split, mut storage)
         return
     }
+    if method == "GET" && is_storage_download_path(path) {
+        handle_storage_download(mut conns, idx, head, target, mut storage)
+        return
+    }
     queue_http(mut conns, idx, 404, "not found")
     conns[idx].closed = true
 }
@@ -279,6 +283,30 @@ priv fn handle_storage_upload(mut conns: Vec<Conn>, idx: u64, head: str, split: 
     drop_prefix(mut conns[idx].inbuf, body_start + content_length)
 }
 
+// GET /storage/<app-id>/<location-id> (alias /storage/files/...): the head
+// alone carries the whole request, so there is no body framing to wait for.
+priv fn handle_storage_download(mut conns: Vec<Conn>, idx: u64, head: str, target: str, mut storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    // Downloads persist outside the process, so in-memory mode has no storage.
+    let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => {
+            queue_http_json(mut conns, idx, 503, "{\"error\":{\"message\":\"File storage is not enabled.\"}}")
+            conns[idx].closed = true
+            return
+        }
+        .Some(s) => s,
+    }
+    let response = storage_download_response(mut s, head, target)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    discard_storage_option(move old_storage)
+    let status = response.status
+    let content_type = response.content_type
+    let content_disposition = response.content_disposition
+    let body = response.body
+    queue_http_bytes(mut conns, idx, status, content_type, content_disposition, body.view_of())
+    conns[idx].closed = true
+    conns[idx].inbuf.clear()
+}
+
 priv fn queue_http_json(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
     let reason = http_reason(status)
     let out = std.bytes.Bytes.new()
@@ -289,8 +317,25 @@ priv fn queue_http_json(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) 
     conns[idx].outbuf.push_bytes(out.view_of())
 }
 
+// Binary-safe response queue for blob downloads: arbitrary bytes as the body
+// with the stored Content-Type and an optional Content-Disposition header.
+priv fn queue_http_bytes(mut conns: Vec<Conn>, idx: u64, status: u64, content_type: str, content_disposition: Option<str>, body: [u8]) {
+    let reason = http_reason(status)
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: ${content_type}\r\n")
+    match content_disposition {
+        .Some(cd) => out.push_str("Content-Disposition: ${cd}\r\n"),
+        .None => {},
+    }
+    out.push_str("Content-Length: ")
+    out.push_str(u64_text(body.len()))
+    out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    out.push_bytes(body)
+    conns[idx].outbuf.push_bytes(out.view_of())
+}
+
 priv fn http_reason(status: u64) -> str {
-    if status == 200 { "OK" } else if status == 400 { "Bad Request" } else if status == 401 { "Unauthorized" } else if status == 404 { "Not Found" } else if status == 411 { "Length Required" } else if status == 413 { "Payload Too Large" } else if status == 500 { "Internal Server Error" } else if status == 503 { "Service Unavailable" } else { "Error" }
+    if status == 200 { "OK" } else if status == 400 { "Bad Request" } else if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else if status == 411 { "Length Required" } else if status == 413 { "Payload Too Large" } else if status == 500 { "Internal Server Error" } else if status == 503 { "Service Unavailable" } else { "Error" }
 }
 
 priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {

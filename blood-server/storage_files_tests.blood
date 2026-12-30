@@ -135,3 +135,90 @@ test "postgres storage upload persists blob bytes and files metadata with upstre
         assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_FILES_CONTENT_TYPE_ATTR}'::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity_q)], 721)? == "0"
     }
 }
+
+// Focused step-B coverage for GET /storage/<app-id>/<location-id> (and the
+// /storage/files/... alias): upload→download byte equality with the stored
+// content-type/content-disposition headers, plus the auth contract (401
+// unauthenticated, 403 policy-denied guest, 404 unknown app / missing file).
+@tag("postgres")
+test "postgres storage download serves blob bytes with upstream error contract" {
+    provide { std.sys.Host } {
+        let storage = sft_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = sft_new_uuid()?
+        defer sft_cleanup_app(mut storage, app_id.clone())
+        let user_id = sft_new_uuid()?
+        let guest_id = sft_new_uuid()?
+        let aid = pg.decode_uuid(app_id.clone())?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let _ = sft_q_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'files-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 726)?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
+        let token = "46799aab-5555-4666-8777-888888888888"
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+        assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
+        let guest_token = "46799aab-9999-4aaa-bbbb-cccccccccccc"
+        assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
+
+        // Upload a non-UTF8 body with stored headers to prove the route is
+        // binary-safe end to end.
+        let body = std.bytes.Bytes.new()
+        body.push_bytes([0x00u8, 0xffu8, 0x0au8, 0x68u8, 0x69u8])
+        let body_bytes = body.view_of()
+        let head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/bin.dat\r\ncontent-type: application/x-blood\r\ncontent-disposition: attachment\r\ncontent-length: 5\r\n\r\n"
+        let up = storage_upload_response(mut storage, head, body_bytes)
+        assert up.status == 200
+        let parsed = std.json.Value.parse(up.body) catch { _ => std.json.Value.Null }
+        let data = json_get(parsed.clone(), "data") ?? std.json.Value.Null
+        let location_id = json_str_field(data, "location-id") ?? ""
+        assert location_id.len() == 36
+
+        // Blob route serves the exact bytes with the stored headers
+        // (Content-Length comes from the byte length at queue time).
+        let target = "/storage/${app_id}/${location_id}"
+        let dl_head = "GET ${target} HTTP/1.1\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let dl = storage_download_response(mut storage, dl_head, target)
+        assert dl.status == 200
+        assert dl.content_type == "application/x-blood"
+        let got_cd = "".clone()
+        match dl.content_disposition {
+            .Some(v) => got_cd = v,
+            .None => {},
+        }
+        assert got_cd == "attachment"
+        assert pg.encode_bytea_hex(dl.body.view_of()) == "\\x00ff0a6869"
+        assert dl.body.view_of().len() == 5
+
+        // The /storage/files/... alias resolves the same file.
+        let dl_alias = storage_download_response(mut storage, dl_head, "/storage/files/${app_id}/${location_id}")
+        assert dl_alias.status == 200
+        assert pg.encode_bytea_hex(dl_alias.body.view_of()) == "\\x00ff0a6869"
+
+        // Missing file (unknown location id): 404 JSON error.
+        let missing_loc = sft_new_uuid()?
+        let dl_missing = storage_download_response(mut storage, dl_head, "/storage/${app_id}/${missing_loc}")
+        assert dl_missing.status == 404
+        assert (std.bytes.to_str(dl_missing.body.view_of()) catch { _ => "" }) == "{\"error\":{\"message\":\"File not found.\"}}"
+
+        // Unknown app: 404 App not found, checked before auth.
+        let unknown_app = sft_new_uuid()?
+        let dl_unknown = storage_download_response(mut storage, dl_head, "/storage/${unknown_app}/${location_id}")
+        assert dl_unknown.status == 404
+        assert (std.bytes.to_str(dl_unknown.body.view_of()) catch { _ => "" }) == "{\"error\":{\"message\":\"App not found.\"}}"
+
+        // No authorization header: 401 with the bare upstream body.
+        let anon_head = "GET /storage/${app_id}/${location_id} HTTP/1.1\r\n\r\n"
+        let dl_anon = storage_download_response(mut storage, anon_head, "/storage/${app_id}/${location_id}")
+        assert dl_anon.status == 401
+        assert (std.bytes.to_str(dl_anon.body.view_of()) catch { _ => "" }) == "{\"error\":\"Unauthorized\"}"
+
+        // Invalid token: 401.
+        let bad_head = "GET /storage/${app_id}/${location_id} HTTP/1.1\r\nauthorization: Bearer not-a-real-token\r\n\r\n"
+        let dl_bad = storage_download_response(mut storage, bad_head, "/storage/${app_id}/${location_id}")
+        assert dl_bad.status == 401
+
+        // Guest session: authenticated but denied by the storage policy (403).
+        let guest_head = "GET /storage/${app_id}/${location_id} HTTP/1.1\r\nauthorization: Bearer ${guest_token}\r\n\r\n"
+        let dl_guest = storage_download_response(mut storage, guest_head, "/storage/${app_id}/${location_id}")
+        assert dl_guest.status == 403
+    }
+}
