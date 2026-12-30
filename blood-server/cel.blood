@@ -456,6 +456,24 @@ pub fn cel_parse(src: str) -> Cel fails { CelError } {
     expr
 }
 
+// Like cel_parse, but checks identifiers against a caller-supplied set of
+// cel.bind-introduced names (rules code wraps stored expressions in
+// cel.bind, so the compiled expression may reference bound variables that
+// are invisible to cel_parse's empty bind set). The names are treated as
+// one flat outer scope; nested cel.bind inside the source still extends it
+// lexically through the normal check path.
+pub fn cel_compile_with_binds(src: str, binds: Vec<str>) -> Cel fails { CelError } {
+    let tokens = cel_lex(src)?
+    let out = p_ternary(tokens, 0)?
+    match p_kind(tokens, out.pos) {
+        .Eof => {},
+        _ => fail .Parse { message: "unexpected input after expression" },
+    }
+    let expr = out.expr
+    cel_check(expr, binds)?
+    expr
+}
+
 priv fn p_kind(tokens: Vec<Token>, pos: u64) -> TokKind {
     tokens[pos].kind.clone()
 }

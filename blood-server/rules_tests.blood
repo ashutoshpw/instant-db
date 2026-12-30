@@ -190,3 +190,241 @@ test "postgres admin rules enforces auth renders absent null and unknown app 404
         assert r.body == "{\"error\":{\"message\":\"App not found.\"}}"
     }
 }
+
+// Renders any StorageError variant as its message.
+fn rls_err_text(e: StorageError) -> str {
+    match e {
+        .Config { message } => message.clone(),
+        .Database { message } => message.clone(),
+        .Constraint { message } => message.clone(),
+        .Codec { message } => message.clone(),
+    }
+}
+
+// Renders the resolved tri-state outcome as its program code ("<none>" when
+// the chain produced no program).
+fn rls_outcome_code(o: RuleOutcome) -> str {
+    match o {
+        .Program { code, expr: _ } => code.clone(),
+        .SystemFallback { code, expr: _ } => code.clone(),
+        .None => "<none>",
+    }
+}
+
+fn rls_val_text(v: CelVal) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Int { value } => std.text.show(value),
+        .Double { value } => std.text.show(value),
+        .Str { value } => value.clone(),
+        _ => "?",
+    }
+}
+
+// Evaluates a resolved program against auth/data bindings, rendering the
+// tri-state as an evaluated value ("none" when the chain had no program).
+fn rls_outcome_text(o: RuleOutcome, auth_id: str, data_id: str, lpu: CelVal) -> str fails { CelError } {
+    let data = cel_val_map([
+        cel_val_entry("id", cel_val_str(data_id)),
+        cel_val_entry("owner", cel_val_str(data_id)),
+        cel_val_entry("linkedPrimaryUser", lpu),
+    ])
+    let auth = cel_val_map([cel_val_entry("id", cel_val_str(auth_id))])
+    let bindings: Vec<CelBinding> = [cel_binding("auth", auth), cel_binding("data", data)]
+    match o {
+        .Program { expr, code: _ } => rls_val_text(cel_eval_expr(expr, bindings)?),
+        .SystemFallback { expr, code: _ } => rls_val_text(cel_eval_expr(expr, bindings)?),
+        .None => "none",
+    }
+}
+
+fn rls_parse(code_text: str) -> std.json.Value fails { StorageError } {
+    std.json.Value.parse(code_text) catch { e => fail .Codec { message: std.text.show(e) } }
+}
+
+fn rls_resolve_code(code_text: str, etype: str, action: str, label: str) -> str fails { StorageError } {
+    rls_outcome_code(rules_resolve_program(rls_parse(code_text)?, etype.clone(), action.clone(), label.clone())?)
+}
+
+fn rls_resolve_eval(code_text: str, etype: str, action: str, label: str, auth_id: str, data_id: str, lpu: CelVal) -> str fails { StorageError, CelError } {
+    rls_outcome_text(rules_resolve_program(rls_parse(code_text)?, etype.clone(), action.clone(), label.clone())?, auth_id.clone(), data_id.clone(), lpu)?
+}
+
+// Returns the put-time validation error message, or "" when the code is
+// valid.
+fn rls_validate_err(code_text: str) -> str {
+    let code = std.json.Value.parse(code_text) catch { e => return std.text.show(e) }
+    let res: Result<bool, StorageError> = try {
+        .Ok({
+            rules_validate_code(code)?
+            true
+        })
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => "",
+        .Err(e) => rls_err_text(e),
+    }
+}
+
+fn rls_rules_put_slot(mut slot: Option<Storage>, app_id: str, code: std.json.Value) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = rls_take(mut slot)?
+    let res: Result<RulesRow, StorageError> = try {
+        .Ok(rules_put(mut s, app_id.clone(), code)?)
+    } catch { e => .Err(e) }
+    rls_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+// Like rls_rules_put_slot but renders the error as its message instead of
+// failing (empty string when the put succeeded).
+fn rls_put_err_text(mut slot: Option<Storage>, app_id: str, code_text: str) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let code = rls_parse(code_text)?
+    let s = rls_take(mut slot)?
+    let res: Result<bool, StorageError> = try {
+        rules_put(mut s, app_id.clone(), code)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    rls_restore(mut slot, move s)
+    match res {
+        .Ok(_) => "",
+        .Err(e) => rls_err_text(e),
+    }
+}
+
+fn rls_rules_get_code(mut slot: Option<Storage>, app_id: str) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = rls_take(mut slot)?
+    let res: Result<Option<RulesRow>, StorageError> = try {
+        .Ok(rules_get(mut s, app_id.clone())?)
+    } catch { e => .Err(e) }
+    rls_restore(mut slot, move s)
+    match res {
+        .Ok(row) => {
+            match row {
+                .Some(r) => r.code.encode(),
+                .None => fail .Codec { message: "rules row was absent" },
+            }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+fn rls_has_sub(hay: str, needle: str) -> bool {
+    let h = hay.len()
+    let n = needle.len()
+    if n > h {
+        return false
+    }
+    let i: u64 = 0
+    while i + n <= h {
+        let matched = true
+        let j: u64 = 0
+        while j < n {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+            }
+            j += 1
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@tag("postgres")
+test "postgres rules resolution chain binds boolean stringify and put validation" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(rls_open_storage()?)
+        defer rls_close_opt(move opt)
+        let app_id = rls_new_uuid()?
+        defer rls_cleanup_opt(mut opt, app_id.clone())?
+        rls_create_app_slot(mut opt, app_id.clone())?
+
+        let token = rls_new_uuid()?
+        let n = rls_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [rls_uuid_param(token.clone())?, rls_uuid_param(app_id.clone())?], 747)?
+        assert n == 1
+
+        // ---- resolution chain order (steps 1-4, exact priority) ----
+        let chain = "{\"posts\":{\"allow\":{\"view\":\"data.owner == auth.id\",\"update\":false,\"$$default\":\"data.owner == auth.id\",\"link\":{\"author\":\"true\",\"$$default\":\"false\"}}},\"$$default\":{\"allow\":{\"view\":\"true\",\"update\":\"true\"}}}"
+        // Step 1 beats the etype's "$default" and the global "$default".
+        assert rls_resolve_code(chain, "posts", "view", "")? == "data.owner == auth.id"
+        assert rls_resolve_eval(chain, "posts", "view", "", "u1", "u1", cel_val_null())? == "true"
+        assert rls_resolve_eval(chain, "posts", "view", "", "u1", "u2", cel_val_null())? == "false"
+        // JSON false stringifies to "false" at compile time only.
+        assert rls_resolve_code(chain, "posts", "update", "")? == "false"
+        // Step 2: the etype's allow "$default" catch-all.
+        assert rls_resolve_code(chain, "posts", "create", "")? == "data.owner == auth.id"
+        assert rls_resolve_eval(chain, "posts", "create", "", "u1", "u2", cel_val_null())? == "false"
+        // link/unlink: per-label first, then the label map's "$default".
+        assert rls_resolve_code(chain, "posts", "link", "author")? == "true"
+        assert rls_resolve_code(chain, "posts", "link", "reader")? == "false"
+        let link_only = "{\"posts\":{\"allow\":{\"link\":{\"author\":\"true\"}}},\"$$default\":{\"allow\":{\"link\":\"true\"}}}"
+        // Step 3 is skipped for link/unlink: the per-label lookup never
+        // falls through to "$$default.allow.<action>", so an unmatched label
+        // has no program even though the global block defines one.
+        assert rls_resolve_code(link_only, "posts", "link", "reader")? == "<none>"
+        assert rls_resolve_code(link_only, "posts", "unlink", "reader")? == "<none>"
+        // Step 4 still applies for link/unlink: the global allow "$default".
+        let step4 = "{\"posts\":{\"allow\":{\"link\":{\"author\":\"true\"}}},\"$$default\":{\"allow\":{\"$$default\":\"true\"}}}"
+        assert rls_resolve_code(step4, "posts", "link", "reader")? == "true"
+        // Step 3: the global "$default" etype block applies to plain actions.
+        let global_only = "{\"comments\":{\"allow\":{}},\"$$default\":{\"allow\":{\"view\":\"true\",\"update\":\"true\"}}}"
+        assert rls_resolve_code(global_only, "comments", "view", "")? == "true"
+        assert rls_resolve_code(global_only, "comments", "update", "")? == "true"
+        // Step 5: system fallbacks (empty code) and tri-state None.
+        assert rls_resolve_code("{}", "$$users", "create", "")? == "true"
+        assert rls_resolve_code("{}", "$$users", "view", "")? == "auth.id == data.id || (data.linkedPrimaryUser != null && auth.id == data.linkedPrimaryUser)"
+        assert rls_resolve_eval("{}", "$$users", "view", "", "u1", "u1", cel_val_null())? == "true"
+        assert rls_resolve_eval("{}", "$$users", "view", "", "u1", "u2", cel_val_null())? == "false"
+        assert rls_resolve_eval("{}", "$$users", "view", "", "u1", "u2", cel_val_str("u1"))? == "true"
+        assert rls_resolve_code("{}", "$$files", "view", "")? == "false"
+        assert rls_resolve_code("{}", "$$files", "link", "reader")? == "false"
+        assert rls_resolve_code("{}", "posts", "view", "")? == "<none>"
+        assert rls_resolve_eval("{}", "posts", "view", "", "u1", "u1", cel_val_null())? == "none"
+
+        // ---- binds: array form, object form, overlay, wrapping ----
+        // Array form with a transitive dependency (uname -> uid -> auth.id)
+        // and an unused bind; only referenced binds are wrapped.
+        let arr_binds = "{\"posts\":{\"bind\":[\"uid\",\"auth.id\",\"uname\",\"uid\",\"unused\",\"\\\"never\\\"\"],\"allow\":{\"view\":\"uname == data.owner\"}}}"
+        assert rls_resolve_eval(arr_binds, "posts", "view", "", "u1", "u1", cel_val_null())? == "true"
+        assert rls_resolve_eval(arr_binds, "posts", "view", "", "u1", "u2", cel_val_null())? == "false"
+        // Object form.
+        let obj_binds = "{\"posts\":{\"bind\":{\"uid\":\"auth.id\"},\"allow\":{\"view\":\"uid == data.owner\"}}}"
+        assert rls_resolve_eval(obj_binds, "posts", "view", "", "u1", "u1", cel_val_null())? == "true"
+        assert rls_resolve_eval(obj_binds, "posts", "view", "", "u1", "u2", cel_val_null())? == "false"
+        // The etype block's binds overlay "$$default.bind" (later wins).
+        let overlay = "{\"$$default\":{\"bind\":{\"uid\":\"\\\"x\\\"\"}},\"posts\":{\"bind\":{\"uid\":\"auth.id\"},\"allow\":{\"view\":\"uid == data.owner\"}}}"
+        assert rls_resolve_eval(overlay, "posts", "view", "", "u1", "u1", cel_val_null())? == "true"
+
+        // ---- put-time validation error contracts ----
+        assert rls_validate_err("{\"posts\":{\"bind\":[\"onlyname\"],\"allow\":{\"view\":\"true\"}}}") == "bind should have an even number of elements"
+        assert rls_validate_err("{\"posts\":{\"bind\":{\"a\":\"b\",\"b\":\"a\"},\"allow\":{\"view\":\"a == data.owner\"}}}") == "invalid rules code at `posts.bind`: bind cycle detected: a -> b -> a"
+        assert rls_validate_err("{\"posts\":{\"fields\":{\"id\":\"true\"}}}") == "You cannot set field rules for `id`. Use posts -> allow -> view instead"
+        assert rls_validate_err("{\"$$rateLimits\":{\"per\":\"1\"}}") == "$$rateLimits is not supported in permission rules: remove the $$rateLimits key from the rules code"
+        let bad_cel_prefix = "invalid rules code at `posts.allow.view`: "
+        assert rls_has_sub(rls_validate_err("{\"posts\":{\"allow\":{\"view\":\"auth.id ===\"}}}"), bad_cel_prefix)
+        // The same contracts surface through rules_put's validation hook.
+        assert rls_put_err_text(mut opt, app_id.clone(), "{\"posts\":{\"bind\":[\"onlyname\"],\"allow\":{\"view\":\"true\"}}}")? == "bind should have an even number of elements"
+        assert rls_put_err_text(mut opt, app_id.clone(), "{\"posts\":{\"bind\":{\"a\":\"b\",\"b\":\"a\"},\"allow\":{\"view\":\"a == data.owner\"}}}")? == "invalid rules code at `posts.bind`: bind cycle detected: a -> b -> a"
+        assert rls_put_err_text(mut opt, app_id.clone(), "{\"posts\":{\"fields\":{\"id\":\"true\"}}}")? == "You cannot set field rules for `id`. Use posts -> allow -> view instead"
+        assert rls_put_err_text(mut opt, app_id.clone(), "{\"$$rateLimits\":{\"per\":\"1\"}}")? == "$$rateLimits is not supported in permission rules: remove the $$rateLimits key from the rules code"
+        assert rls_has_sub(rls_put_err_text(mut opt, app_id.clone(), "{\"posts\":{\"allow\":{\"view\":\"auth.id ===\"}}}")?, bad_cel_prefix)
+
+        // The admin route validates before putting and answers 400 with the
+        // validation message.
+        let r = admin_handle_rules_put(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), "{\"rules\":{\"code\":{\"posts\":{\"allow\":{\"view\":\"auth.id ===\"}}}}}")
+        assert r.status == 400
+        assert rls_has_sub(r.body, "{\"type\":\"param-missing\",\"message\":\"invalid rules code at `posts.allow.view`: ")
+
+        // ---- exact-storage round trip: JSON booleans stay booleans ----
+        let bool_code = "{\"$$users\":{\"allow\":{\"create\":true}}}"
+        let row = rls_rules_put_slot(mut opt, app_id.clone(), rls_parse(bool_code)?)?
+        assert row.version == 0
+        assert rls_rules_get_code(mut opt, app_id.clone())? == bool_code
+    }
+}

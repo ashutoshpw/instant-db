@@ -32,6 +32,11 @@ priv fn rules_row_from(row: Vec<Option<Vec<u8>>>) -> RulesRow fails { StorageErr
 // identical code leaves the row (and its version) untouched, and the
 // process-local cache is refreshed with the result.
 pub fn rules_put(mut storage: Storage, app_id: str, code: std.json.Value) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    // Put-time validation (CEL task D): the code document must be
+    // well-formed and every stored expression must compile with its binds
+    // applied. Invalid code is never written; the Codec error carries the
+    // offending path and compile error (the admin route maps it to a 400).
+    rules_validate_code(code.clone())?
     let app_uuid = pg.decode_uuid(app_id) catch { e => fail .Codec { message: std.text.show(e) } }
     // RETURNING is empty when the ON CONFLICT WHERE clause skipped the
     // update (stored code is already identical); the existing row is then
@@ -84,4 +89,534 @@ pub fn rules_get(mut storage: Storage, app_id: str) -> Option<RulesRow> needs { 
     let out = rules_row_from(rows.rows[0])?
     storage.rules_cache.insert(app_id.clone(), out.clone())
     Option.Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// CEL permissions task D: resolution chain, binds, boolean stringify and
+// put-time validation (spec phase3-cel-permissions).
+//
+// rules_resolve_program implements upstream rule-model/get-program!'s exact
+// path order for etype E / action A (view/create/update/delete/link/unlink,
+// with the ref's forward label for link/unlink). The outcome is tri-state:
+// a compiled program, a system-etype fallback program, or no program at
+// all — no program means allowed (tasks E-G enforce checks; nothing here
+// wires resolution into the protocol/storage/admin query paths).
+//
+// Stored expressions are compiled with the etype's binds applied: only
+// binds referenced (directly or transitively) by the final expression are
+// wrapped, outermost-first by dependency, as cel.bind(name, expr, body).
+// JSON booleans are stringified to "true"/"false" at compile time only;
+// storage keeps exactly what the caller sent (upstream patch-code).
+// ---------------------------------------------------------------------------
+
+// Resolution outcome: a program from the stored code, a system-etype
+// fallback program, or no program (no program => allowed downstream).
+pub enum RuleOutcome {
+    Program { code: str, expr: Cel },
+    SystemFallback { code: str, expr: Cel },
+    None,
+}
+
+priv struct RuleBind {
+    pub name: str,
+    pub expr: str,
+}
+
+priv fn cel_err_text(e: CelError) -> str {
+    match e {
+        .Lex { message } => message.clone(),
+        .Parse { message } => message.clone(),
+        .Unsupported { message } => message.clone(),
+        .Eval { message } => message.clone(),
+    }
+}
+
+priv fn rule_in_str_list(names: Vec<str>, i: u64, s: str) -> bool {
+    if i >= names.len() {
+        return false
+    }
+    if names[i] == s {
+        return true
+    }
+    rule_in_str_list(names, i + 1, s)
+}
+
+// The upstream system etype set, exactly.
+priv fn rule_is_system_etype(etype: str) -> bool {
+    let system: Vec<str> = ["$$users", "$$magicCodes", "$$userRefreshTokens", "$$oauthProviders", "$$oauthUserLinks", "$$oauthClients", "$$oauthCodes", "$$oauthRedirects", "$$files", "$$streams"]
+    rule_in_str_list(system, 0, etype)
+}
+
+// System-etype fallback programs (chain step 5). $users allows its own
+// creation and self-read/self-update; every other system etype/action
+// combination (including $files) is deny-by-default. Non-system etypes
+// have no fallback at all.
+priv fn rule_system_fallback_src(etype: str, action: str) -> Option<str> {
+    if etype == "$$users" {
+        if action == "create" {
+            return Option.Some("true")
+        }
+        if action == "view" || action == "update" {
+            return Option.Some("auth.id == data.id || (data.linkedPrimaryUser != null && auth.id == data.linkedPrimaryUser)")
+        }
+        return Option.Some("false")
+    }
+    if rule_is_system_etype(etype) {
+        return Option.Some("false")
+    }
+    Option.None<str>
+}
+
+// Allow/fields candidate values are CEL strings or JSON booleans; JSON
+// true/false stringify to "true"/"false" here (compile time only — storage
+// keeps exactly what the caller sent, upstream patch-code behavior).
+priv fn rule_expr_text(v: std.json.Value, path: str) -> str fails { StorageError } {
+    match v.as_str() {
+        .Some(s) => return s.clone(),
+        .None => {},
+    }
+    match v.as_bool() {
+        .Some(true) => return "true",
+        .Some(false) => return "false",
+        .None => {},
+    }
+    fail .Codec { message: "invalid rules code at `${path}`: allow values must be CEL expression strings or booleans" }
+}
+
+// Normalizes one bind source into name/expr pairs. Array form is flat k/v
+// pairs (odd length is the upstream error); object form is the map. Later
+// definitions win (see rule_bind_lookup), so appending in source order is
+// enough.
+priv fn rule_collect_binds(v: std.json.Value, path: str, mut out: Vec<RuleBind>) fails { StorageError } {
+    if v.is_array() {
+        let n = v.len()
+        if n - (n / 2) * 2 == 1 {
+            fail .Codec { message: "bind should have an even number of elements" }
+        }
+        let i: u64 = 0
+        while i < n {
+            let name_v = v.at(i) catch { _ => fail .Codec { message: "bind should have an even number of elements" } }
+            let name = match name_v.as_str() {
+                .Some(s) => s.clone(),
+                .None => fail .Codec { message: "invalid rules code at `${path}`: bind names must be strings" },
+            }
+            let expr_v = v.at(i + 1) catch { _ => fail .Codec { message: "bind should have an even number of elements" } }
+            let expr = match expr_v.as_str() {
+                .Some(s) => s.clone(),
+                .None => fail .Codec { message: "invalid rules code at `${path}`: bind expressions must be CEL strings" },
+            }
+            out.push(RuleBind { name: name, expr: expr })
+            i += 2
+        }
+        return ()
+    }
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let expr = match values[i].as_str() {
+                    .Some(s) => s.clone(),
+                    .None => fail .Codec { message: "invalid rules code at `${path}.${keys[i]}`: bind expressions must be CEL strings" },
+                }
+                out.push(RuleBind { name: keys[i].clone(), expr: expr })
+                i += 1
+            }
+        },
+        _ => fail .Codec { message: "invalid rules code at `${path}`: bind must be an array of name/expression pairs or an object" },
+    }
+}
+
+// Looks up a bind definition; scans back-to-front so later definitions win
+// (global binds load first, the etype block's binds overlay them).
+priv fn rule_bind_lookup(binds: Vec<RuleBind>, name: str) -> Option<str> {
+    let i = binds.len()
+    while i > 0 {
+        i -= 1
+        if binds[i].name == name {
+            return Option.Some(binds[i].expr.clone())
+        }
+    }
+    Option.None<str>
+}
+
+// Bind sources for etype E: code["$default"].bind then code[E].bind.
+priv fn rule_binds_for(code: std.json.Value, etype: str) -> Vec<RuleBind> fails { StorageError } {
+    let out: Vec<RuleBind> = []
+    match json_get(code.clone(), "$$default") {
+        .Some(d) => {
+            match json_get(d, "bind") {
+                .Some(b) => rule_collect_binds(b, "$$default.bind", mut out)?,
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match json_get(code.clone(), etype.clone()) {
+        .Some(eo) => {
+            match json_get(eo, "bind") {
+                .Some(b) => rule_collect_binds(b, "${etype}.bind", mut out)?,
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn rule_bind_names(binds: Vec<RuleBind>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < binds.len() {
+        out.push(binds[i].name.clone())
+        i += 1
+    }
+    out
+}
+
+// Collects identifiers of `names` referenced anywhere in the AST (the
+// referenced-bind closure starts from the final expression and expands
+// through bind initializers).
+priv fn rule_collect_refs(expr: Cel, names: Vec<str>, mut out: Vec<str>) {
+    match expr {
+        .Ident { name } => {
+            if rule_in_str_list(names, 0, name.clone()) {
+                out.push(name.clone())
+            }
+        },
+        .Member { obj, field: _ } => rule_collect_refs(obj, names, mut out),
+        .Index { obj, index } => {
+            rule_collect_refs(obj, names.clone(), mut out)
+            rule_collect_refs(index, names, mut out)
+        },
+        .ListLit { items } => rule_collect_refs_args(items, 0, names, mut out),
+        .MapLit { entries } => rule_collect_refs_entries(entries, 0, names, mut out),
+        .CallFn { name: _, args } => rule_collect_refs_args(args, 0, names, mut out),
+        .CallMethod { obj, name: _, args } => {
+            rule_collect_refs(obj, names.clone(), mut out)
+            rule_collect_refs_args(args, 0, names, mut out)
+        },
+        .Has { operand } => rule_collect_refs(operand, names, mut out),
+        .Unary { op: _, operand } => rule_collect_refs(operand, names, mut out),
+        .Binary { op: _, left, right } => {
+            rule_collect_refs(left, names.clone(), mut out)
+            rule_collect_refs(right, names, mut out)
+        },
+        .Ternary { cond, if_true, if_false } => {
+            rule_collect_refs(cond, names.clone(), mut out)
+            rule_collect_refs(if_true, names.clone(), mut out)
+            rule_collect_refs(if_false, names, mut out)
+        },
+        _ => {},
+    }
+}
+
+priv fn rule_collect_refs_args(args: Vec<Cel>, i: u64, names: Vec<str>, mut out: Vec<str>) {
+    if i >= args.len() {
+        return ()
+    }
+    rule_collect_refs(args[i].clone(), names.clone(), mut out)
+    rule_collect_refs_args(args, i + 1, names, mut out)
+}
+
+priv fn rule_collect_refs_entries(entries: Vec<CelMapEntry>, i: u64, names: Vec<str>, mut out: Vec<str>) {
+    if i >= entries.len() {
+        return ()
+    }
+    rule_collect_refs(entries[i].key.clone(), names.clone(), mut out)
+    rule_collect_refs(entries[i].value.clone(), names.clone(), mut out)
+    rule_collect_refs_entries(entries, i + 1, names, mut out)
+}
+
+priv fn rule_join_arrow(parts: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            out = "${out} -> ${parts[i]}"
+        } else {
+            out = "${parts[i]}"
+        }
+        i += 1
+    }
+    out
+}
+
+// DFS over the referenced-bind graph producing dependency order (a bind
+// used by another bind is ordered first, i.e. cel.bind outermost-first).
+// `trail` is the current path for cycle reporting; visiting a node already
+// on the path is a cycle. Compiles each referenced initializer on first
+// visit, so unreferenced binds are never compiled or applied.
+priv fn rule_bind_visit(
+    binds: Vec<RuleBind>,
+    names: Vec<str>,
+    etype: str,
+    mut refs: Map<str, Vec<str>>,
+    mut state: Map<str, u64>,
+    mut ordered: Vec<str>,
+    trail: Vec<str>,
+    node: str,
+) fails { StorageError } {
+    let st = match state.lookup(node.clone()) {
+        .Some(v) => v,
+        .None => 0,
+    }
+    if st == 1 {
+        fail .Codec { message: "invalid rules code at `${etype}.bind`: bind cycle detected: ${rule_join_arrow(trail)} -> ${node}" }
+    }
+    if st == 2 {
+        return ()
+    }
+    state.insert(node.clone(), 1)
+    let here: Vec<str> = []
+    let ti: u64 = 0
+    while ti < trail.len() {
+        here.push(trail[ti].clone())
+        ti += 1
+    }
+    here.push(node.clone())
+    let src = match rule_bind_lookup(binds.clone(), node.clone()) {
+        .Some(s) => s,
+        .None => fail .Codec { message: "invalid rules code at `${etype}.bind`: bind `${node}` is not defined" },
+    }
+    let init = try {
+        cel_compile_with_binds(src, names.clone())?
+    } catch { e => fail .Codec { message: "invalid rules code at `${etype}.bind.${node}`: ${cel_err_text(e)}" } }
+    let node_refs: Vec<str> = []
+    rule_collect_refs(init, names.clone(), mut node_refs)
+    refs.insert(node.clone(), node_refs.clone())
+    let ci: u64 = 0
+    while ci < node_refs.len() {
+        rule_bind_visit(binds.clone(), names.clone(), etype.clone(), mut refs, mut state, mut ordered, here.clone(), node_refs[ci].clone())?
+        ci += 1
+    }
+    state.insert(node.clone(), 2)
+    ordered.push(node.clone())
+}
+
+// Compiles one rule expression with the etype's binds applied: only binds
+// referenced (directly or transitively) by the expression are wrapped, in
+// dependency order, as cel.bind(name, expr, body) around the expression.
+priv fn rule_compile(code: std.json.Value, etype: str, src: str, path: str) -> Cel fails { StorageError } {
+    let binds = rule_binds_for(code, etype.clone())?
+    let names = rule_bind_names(binds.clone())
+    let body = try {
+        cel_compile_with_binds(src, names.clone())?
+    } catch { e => fail .Codec { message: "invalid rules code at `${path}`: ${cel_err_text(e)}" } }
+    let body_refs: Vec<str> = []
+    rule_collect_refs(body, names.clone(), mut body_refs)
+    let refs: Map<str, Vec<str>> = Map.new()
+    let state: Map<str, u64> = Map.new()
+    let ordered: Vec<str> = []
+    let i: u64 = 0
+    while i < body_refs.len() {
+        rule_bind_visit(binds.clone(), names.clone(), etype.clone(), mut refs, mut state, mut ordered, [], body_refs[i].clone())?
+        i += 1
+    }
+    rule_wrap_binds(binds.clone(), names.clone(), etype.clone(), ordered.clone(), 0, move body)?
+}
+
+// Assembles the wrapped expression. `ordered` lists referenced binds in
+// dependency order (dependencies first), and cel.bind initializers evaluate
+// in the enclosing scope, so dependencies must sit outermost: walking
+// `ordered` forward wraps each bind around the previous result, leaving
+// ordered[0] outermost where every initializer can see its dependencies.
+priv fn rule_wrap_binds(binds: Vec<RuleBind>, names: Vec<str>, etype: str, ordered: Vec<str>, i: u64, move body: Cel) -> Cel fails { StorageError } {
+    if i >= ordered.len() {
+        return body
+    }
+    let name = ordered[i].clone()
+    let src = match rule_bind_lookup(binds.clone(), name.clone()) {
+        .Some(s) => s,
+        .None => fail .Codec { message: "invalid rules code at `${etype}.bind`: bind `${name}` is not defined" },
+    }
+    let init = try {
+        cel_compile_with_binds(src, names.clone())?
+    } catch { e => fail .Codec { message: "invalid rules code at `${etype}.bind.${name}`: ${cel_err_text(e)}" } }
+    let inner = rule_wrap_binds(binds.clone(), names.clone(), etype.clone(), ordered.clone(), i + 1, move body)?
+    Cel.CallMethod { obj: Cel.Ident { name: "cel" }, name: "bind", args: [Cel.StrLit { value: name }, init, inner] }
+}
+
+// Reads a three-key path (e.g. code[E].allow[A]) without failing on
+// missing intermediates.
+priv fn rule_get_path(v: std.json.Value, key1: str, key2: str, key3: str) -> Option<std.json.Value> {
+    match json_get(v, key1) {
+        .Some(a) => {
+            match json_get(a, key2) {
+                .Some(b) => json_get(b, key3),
+                .None => Option.None<std.json.Value>,
+            }
+        },
+        .None => Option.None<std.json.Value>,
+    }
+}
+
+// Compiles one resolved candidate (scalar string/bool) into a program with
+// the etype's binds applied.
+priv fn rule_program(code: std.json.Value, etype: str, v: std.json.Value, path: str) -> RuleOutcome fails { StorageError } {
+    let src = rule_expr_text(v, path.clone())?
+    let expr = rule_compile(code, etype.clone(), src.clone(), path)?
+    RuleOutcome.Program { code: src, expr: expr }
+}
+
+// The resolution chain (upstream rule-model/get-program!, exact order):
+// 1. code[E].allow[A] — for link/unlink, per-label first then the label
+//    map's "$default" catch-all;
+// 2. code[E].allow["$default"];
+// 3. code["$default"].allow[A] (skipped for link/unlink: per-label lookup
+//    does not fall through to $default blocks);
+// 4. code["$default"].allow["$default"];
+// 5. system-etype fallbacks; non-system etypes get no program (=> allow).
+pub fn rules_resolve_program(code: std.json.Value, etype: str, action: str, ref_label: str) -> RuleOutcome fails { StorageError } {
+    let is_link = action == "link" || action == "unlink"
+    if is_link {
+        match rule_get_path(code.clone(), etype.clone(), "allow", action.clone()) {
+            .Some(m) => {
+                match json_get(m, ref_label.clone()) {
+                    .Some(v) => return rule_program(code.clone(), etype.clone(), v, "${etype}.allow.${action}.${ref_label}")?,
+                    .None => {},
+                }
+                match json_get(m, "$$default") {
+                    .Some(v) => {
+                        let lbl = "$$default"
+                        return rule_program(code.clone(), etype.clone(), v, "${etype}.allow.${action}.${lbl}")?
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    } else {
+        match rule_get_path(code.clone(), etype.clone(), "allow", action.clone()) {
+            .Some(v) => return rule_program(code.clone(), etype.clone(), v, "${etype}.allow.${action}")?,
+            .None => {},
+        }
+    }
+    match rule_get_path(code.clone(), etype.clone(), "allow", "$$default") {
+        .Some(v) => {
+            let dflt = "$$default"
+            return rule_program(code.clone(), etype.clone(), v, "${etype}.allow.${dflt}")?
+        },
+        .None => {},
+    }
+    if !is_link {
+        match rule_get_path(code.clone(), "$$default", "allow", action.clone()) {
+            .Some(v) => return rule_program(code.clone(), etype.clone(), v, "$$default.allow.${action}")?,
+            .None => {},
+        }
+    }
+    match rule_get_path(code.clone(), "$$default", "allow", "$$default") {
+        .Some(v) => {
+            let dflt = "$$default"
+            return rule_program(code.clone(), etype.clone(), v, "$$default.allow.${dflt}")?
+        },
+        .None => {},
+    }
+    match rule_system_fallback_src(etype.clone(), action.clone()) {
+        .Some(src) => {
+            let expr = try {
+                cel_parse(src.clone())?
+            } catch { e => fail .Codec { message: "invalid system fallback for ${etype}.${action}: ${cel_err_text(e)}" } }
+            RuleOutcome.SystemFallback { code: src, expr: expr }
+        },
+        .None => RuleOutcome.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Put-time validation (admin routes' 400 convention surfaces these through
+// rules_put's Codec errors).
+// ---------------------------------------------------------------------------
+
+// Validates the whole code document: etype blocks are objects, allow values
+// are CEL strings/booleans (link/unlink: label maps), fields values are CEL
+// strings never for `id`, $rateLimits is rejected, binds are well-formed,
+// and every stored expression compiles with its binds applied.
+pub fn rules_validate_code(code: std.json.Value) -> () fails { StorageError } {
+    match code {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == "$$rateLimits" {
+                    fail .Codec { message: "$$rateLimits is not supported in permission rules: remove the $$rateLimits key from the rules code" }
+                }
+                rules_validate_etype(values[i].clone(), code.clone(), keys[i].clone())?
+                i += 1
+            }
+        },
+        _ => fail .Codec { message: "rules code must be a JSON object" },
+    }
+}
+
+priv fn rules_validate_etype(obj: std.json.Value, code: std.json.Value, etype: str) fails { StorageError } {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == "bind" {
+                    let binds: Vec<RuleBind> = []
+                    rule_collect_binds(values[i].clone(), "${etype}.bind", mut binds)?
+                } else if keys[i] == "allow" {
+                    rules_validate_allow(values[i].clone(), code.clone(), etype.clone())?
+                } else if keys[i] == "fields" {
+                    rules_validate_fields(values[i].clone(), code.clone(), etype.clone())?
+                }
+                i += 1
+            }
+        },
+        _ => fail .Codec { message: "invalid rules code at `${etype}`: etype blocks must be JSON objects" },
+    }
+}
+
+priv fn rules_validate_allow(al: std.json.Value, code: std.json.Value, etype: str) fails { StorageError } {
+    match al {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let action = keys[i].clone()
+                let v = values[i].clone()
+                if action == "link" || action == "unlink" {
+                    match v {
+                        .Object { keys: labels, values: lvals } => {
+                            let j: u64 = 0
+                            while j < labels.len() {
+                                let lpath = "${etype}.allow.${action}.${labels[j]}"
+                                let src = rule_expr_text(lvals[j].clone(), lpath.clone())?
+                                let _ = rule_compile(code.clone(), etype.clone(), src, lpath)?
+                                j += 1
+                            }
+                        },
+                        _ => fail .Codec { message: "invalid rules code at `${etype}.allow.${action}`: ${action} rules must be a map of ref labels to CEL expressions" },
+                    }
+                } else {
+                    let apath = "${etype}.allow.${action}"
+                    let src = rule_expr_text(v, apath.clone())?
+                    let _ = rule_compile(code.clone(), etype.clone(), src, apath)?
+                }
+                i += 1
+            }
+        },
+        _ => fail .Codec { message: "invalid rules code at `${etype}.allow`: allow must be a JSON object" },
+    }
+}
+
+priv fn rules_validate_fields(fields: std.json.Value, code: std.json.Value, etype: str) fails { StorageError } {
+    match fields {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let label = keys[i].clone()
+                if label == "id" {
+                    fail .Codec { message: "You cannot set field rules for `id`. Use ${etype} -> allow -> view instead" }
+                }
+                let fpath = "${etype}.fields.${label}"
+                let src = match values[i].as_str() {
+                    .Some(s) => s.clone(),
+                    .None => fail .Codec { message: "invalid rules code at `${fpath}`: field rules must be CEL expression strings" },
+                }
+                let _ = rule_compile(code.clone(), etype.clone(), src, fpath)?
+                i += 1
+            }
+        },
+        _ => fail .Codec { message: "invalid rules code at `${etype}.fields`: fields must be a JSON object" },
+    }
 }

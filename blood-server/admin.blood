@@ -37,6 +37,17 @@ priv fn admin_param_response(message: str) -> AdminResponse {
     AdminResponse { status: 400, body: admin_error_json("param-missing", message) }
 }
 
+// Flattens a StorageError into its message (used to surface rules
+// validation failures through the param-error convention).
+priv fn admin_storage_error_message(e: StorageError) -> str {
+    match e {
+        .Config { message } => message.clone(),
+        .Database { message } => message.clone(),
+        .Constraint { message } => message.clone(),
+        .Codec { message } => message.clone(),
+    }
+}
+
 priv fn admin_discard_storage_option(move storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
     match storage {
         .None => {}
@@ -1156,9 +1167,11 @@ pub fn admin_handle_rules_get(mut storage: Option<Storage>, app_id: Option<str>,
     }
 }
 
-// Entry point for POST /admin/rules. Task D owns full rules validation;
-// until then the body only has to be {"rules":{"code":<object>}} with
-// code an actual JSON object (the rules document's top level).
+// Entry point for POST /admin/rules. The body must be
+// {"rules":{"code":<object>}} with code an actual JSON object; task D
+// validation runs inside rules_put and its Codec failures are surfaced
+// here as 400s naming the offending path (the param-error convention),
+// while other storage failures keep the invalid-token body.
 pub fn admin_handle_rules_put(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
     let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
     let parsed = std.json.Value.parse(body_text) catch {
@@ -1183,13 +1196,24 @@ pub fn admin_handle_rules_put(mut storage: Option<Storage>, app_id: Option<str>,
     match auth {
         .Denied { response } => response,
         .Granted { storage: s, app_id } => {
-            let outcome: Result<AdminResponse, StorageError> = try {
-                let row = rules_put(mut s, app_id.clone(), code_v)?
-                .Ok(AdminResponse { status: 200, body: admin_rules_row_json(app_id.clone(), row) })
+            // Task D: validation failures are 400s naming the offending
+            // path; other storage failures keep the invalid-token body.
+            let check: Result<bool, StorageError> = try {
+                rules_validate_code(code_v.clone())?
+                .Ok(true)
             } catch { e => .Err(e) }
-            let response = match outcome {
-                .Ok(r) => r,
-                .Err(_) => invalid,
+            let response = match check {
+                .Err(e) => admin_param_response(admin_storage_error_message(e)),
+                .Ok(_) => {
+                    let outcome: Result<AdminResponse, StorageError> = try {
+                        let row = rules_put(mut s, app_id.clone(), code_v)?
+                        .Ok(AdminResponse { status: 200, body: admin_rules_row_json(app_id.clone(), row) })
+                    } catch { e => .Err(e) }
+                    match outcome {
+                        .Ok(r) => r,
+                        .Err(_) => invalid,
+                    }
+                }
             }
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
