@@ -7,27 +7,27 @@ namespace instant_blood
 pub const SYSTEM_CREATOR: str = "e1111111-1111-1111-1111-111111111ca7"
 pub const SYSTEM_CATALOG_APP: str = "a1111111-1111-1111-1111-111111111ca7"
 
-// Deterministic IDs for the system-catalog auth attributes and their idents.
-// These are UUIDv5 values with the DNS namespace so fresh Blood databases use
-// stable rows shared by every Blood process.
+// Upstream Instant system-catalog auth attribute and ident IDs.
+// Fresh Blood databases use these exact IDs so their system catalog matches
+// databases migrated by upstream `server/resources/migrations`.
 pub const SYSTEM_USERS_ETYPE: str = "$$users"
 pub const SYSTEM_USER_REFRESH_TOKENS_ETYPE: str = "$$userRefreshTokens"
 
-pub const SYSTEM_USERS_ID_ATTR: str = "cbba2f4b-fd04-5e91-9cd0-6cad7a33645e"
-pub const SYSTEM_USERS_ID_IDENT: str = "66138c02-c509-59bd-8400-562e10549578"
-pub const SYSTEM_USERS_EMAIL_ATTR: str = "99f78929-caba-547d-bc68-09d2a9d52df1"
-pub const SYSTEM_USERS_EMAIL_IDENT: str = "fb3f024b-d339-5f8d-b649-fb0784d0a016"
-pub const SYSTEM_USERS_TYPE_ATTR: str = "73c44fe2-7098-50b0-9adf-5a6867f102f8"
-pub const SYSTEM_USERS_TYPE_IDENT: str = "4000bf8e-eae9-5b5e-a9b7-3d69fd428be4"
-pub const SYSTEM_USERS_IMAGE_URL_ATTR: str = "6ad66c68-782f-5516-82ee-d4957f282b3c"
-pub const SYSTEM_USERS_IMAGE_URL_IDENT: str = "14545bdd-acd5-5e66-8f94-6281a3e6f54c"
-pub const SYSTEM_USER_REFRESH_TOKENS_ID_ATTR: str = "b4278526-a09a-5562-9431-6d7adaf2346d"
-pub const SYSTEM_USER_REFRESH_TOKENS_ID_IDENT: str = "ef10a1b0-1d8b-54d4-991c-74152c7b95a1"
-pub const SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR: str = "8408d7c1-25ff-5dbf-923c-be956c9c8f12"
-pub const SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_IDENT: str = "4934075f-0529-55c9-abf6-3a4b486ff706"
-pub const SYSTEM_USER_REFRESH_TOKENS_USER_ATTR: str = "0349d2e3-1383-5ec8-bdc5-fbb45223a228"
-pub const SYSTEM_USER_REFRESH_TOKENS_USER_IDENT: str = "b1648d58-1cc3-59cf-9c73-a09bd070eb8a"
-pub const SYSTEM_USERS_REFRESH_TOKENS_IDENT: str = "d9deb0cd-00a8-535f-a070-ff4ee0d23275"
+pub const SYSTEM_USERS_ID_ATTR: str = "96653230-13ff-ffff-a4b4-81ffffffffff"
+pub const SYSTEM_USERS_ID_IDENT: str = "96653231-03ff-ffff-a4b4-81ffffffffff"
+pub const SYSTEM_USERS_EMAIL_ATTR: str = "96653230-13ff-ffff-a4b4-46010bffffff"
+pub const SYSTEM_USERS_EMAIL_IDENT: str = "96653231-03ff-ffff-a4b4-46010bffffff"
+pub const SYSTEM_USERS_TYPE_ATTR: str = "96653230-13ff-ffff-a4b5-3cbc9fffffff"
+pub const SYSTEM_USERS_TYPE_IDENT: str = "96653231-03ff-ffff-a4b5-3cbc9fffffff"
+pub const SYSTEM_USERS_IMAGE_URL_ATTR: str = "96653230-13ff-ffff-a4b4-8600c4a457ff"
+pub const SYSTEM_USERS_IMAGE_URL_IDENT: str = "96653231-03ff-ffff-a4b4-8600c4a457ff"
+pub const SYSTEM_USER_REFRESH_TOKENS_ID_ATTR: str = "96653230-13ff-ffff-a474-81ffffffffff"
+pub const SYSTEM_USER_REFRESH_TOKENS_ID_IDENT: str = "96653231-03ff-ffff-a474-81ffffffffff"
+pub const SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR: str = "96653230-13ff-ffff-a474-7048e41cdcaf"
+pub const SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_IDENT: str = "96653231-03ff-ffff-a474-7048e41cdcaf"
+pub const SYSTEM_USER_REFRESH_TOKENS_USER_ATTR: str = "96653230-13ff-ffff-a475-49123fffffff"
+pub const SYSTEM_USER_REFRESH_TOKENS_USER_IDENT: str = "96653231-03ff-ffff-a475-49123fffffff"
+pub const SYSTEM_USERS_REFRESH_TOKENS_IDENT: str = "96653231-03ff-ffff-a4b5-48ffffffffff"
 
 pub const BOOTSTRAP_SQL: str = r#"
 DO $blood_bootstrap$
@@ -47,7 +47,7 @@ BEGIN
     AND to_regclass('app_restore_jobs') IS NOT NULL
     AND to_regclass('transactions') IS NOT NULL
     AND EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typname='isn' AND n.nspname=ANY(current_schemas(false)))
-    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('id','app_id','value_type','cardinality','is_unique','is_indexed','forward_ident','reverse_ident','on_delete','on_delete_reverse','is_required','deletion_marked_at','etype','label','reverse_etype','reverse_label'))=16
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('id','app_id','value_type','cardinality','is_unique','is_indexed','forward_ident','reverse_ident','on_delete','on_delete_reverse','is_required','deletion_marked_at','etype','label','reverse_etype','reverse_label','checked_data_type'))=17
     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('etype','label') AND is_nullable='YES')
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('attrs') AND conname='attrs_etype_label_unique')
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('attrs') AND conname='attrs_reverse_etype_label_unique')
@@ -94,23 +94,23 @@ BEGIN
           AND c.relname IN ('blood_app_users','blood_app_refresh_tokens')
       )
       AND (SELECT count(*) FROM attrs WHERE app_id='a1111111-1111-1111-1111-111111111ca7' AND (
-        (id='cbba2f4b-fd04-5e91-9cd0-6cad7a33645e' AND etype='$users' AND label='id' AND value_type='string' AND cardinality='one' AND is_unique AND is_indexed AND forward_ident='66138c02-c509-59bd-8400-562e10549578' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='99f78929-caba-547d-bc68-09d2a9d52df1' AND etype='$users' AND label='email' AND value_type='string' AND cardinality='one' AND is_unique AND is_indexed AND forward_ident='fb3f024b-d339-5f8d-b649-fb0784d0a016' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='73c44fe2-7098-50b0-9adf-5a6867f102f8' AND etype='$users' AND label='type' AND value_type='string' AND cardinality='one' AND NOT is_unique AND NOT is_indexed AND forward_ident='4000bf8e-eae9-5b5e-a9b7-3d69fd428be4' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='6ad66c68-782f-5516-82ee-d4957f282b3c' AND etype='$users' AND label='imageURL' AND value_type='string' AND cardinality='one' AND NOT is_unique AND NOT is_indexed AND forward_ident='14545bdd-acd5-5e66-8f94-6281a3e6f54c' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='b4278526-a09a-5562-9431-6d7adaf2346d' AND etype='$userRefreshTokens' AND label='id' AND value_type='string' AND cardinality='one' AND is_unique AND is_indexed AND forward_ident='ef10a1b0-1d8b-54d4-991c-74152c7b95a1' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='8408d7c1-25ff-5dbf-923c-be956c9c8f12' AND etype='$userRefreshTokens' AND label='hashedToken' AND value_type='string' AND cardinality='one' AND is_unique AND is_indexed AND forward_ident='4934075f-0529-55c9-abf6-3a4b486ff706' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='0349d2e3-1383-5ec8-bdc5-fbb45223a228' AND etype='$userRefreshTokens' AND label='$user' AND value_type='ref' AND cardinality='one' AND NOT is_unique AND is_indexed AND forward_ident='b1648d58-1cc3-59cf-9c73-a09bd070eb8a' AND reverse_ident='d9deb0cd-00a8-535f-a070-ff4ee0d23275' AND reverse_etype='$users' AND reverse_label='$userRefreshTokens')
+        (id='96653230-13ff-ffff-a4b4-81ffffffffff' AND etype='$users' AND label='id' AND value_type='blob' AND cardinality='one' AND is_unique AND is_indexed AND checked_data_type IS NULL AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a4b4-81ffffffffff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a4b4-46010bffffff' AND etype='$users' AND label='email' AND value_type='blob' AND cardinality='one' AND is_unique AND is_indexed AND checked_data_type='string' AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a4b4-46010bffffff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a4b5-3cbc9fffffff' AND etype='$users' AND label='type' AND value_type='blob' AND cardinality='one' AND NOT is_unique AND NOT is_indexed AND checked_data_type='string' AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a4b5-3cbc9fffffff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a4b4-8600c4a457ff' AND etype='$users' AND label='imageURL' AND value_type='blob' AND cardinality='one' AND NOT is_unique AND NOT is_indexed AND checked_data_type='string' AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a4b4-8600c4a457ff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a474-81ffffffffff' AND etype='$userRefreshTokens' AND label='id' AND value_type='blob' AND cardinality='one' AND is_unique AND is_indexed AND checked_data_type IS NULL AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a474-81ffffffffff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a474-7048e41cdcaf' AND etype='$userRefreshTokens' AND label='hashedToken' AND value_type='blob' AND cardinality='one' AND is_unique AND is_indexed AND checked_data_type='string' AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a474-7048e41cdcaf' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a475-49123fffffff' AND etype='$userRefreshTokens' AND label='$user' AND value_type='ref' AND cardinality='one' AND NOT is_unique AND is_indexed AND checked_data_type IS NULL AND on_delete='cascade' AND forward_ident='96653231-03ff-ffff-a475-49123fffffff' AND reverse_ident='96653231-03ff-ffff-a4b5-48ffffffffff' AND reverse_etype='$users' AND reverse_label='$userRefreshTokens')
       ))=7
       AND (SELECT count(*) FROM idents WHERE app_id='a1111111-1111-1111-1111-111111111ca7' AND (
-        (id='66138c02-c509-59bd-8400-562e10549578' AND attr_id='cbba2f4b-fd04-5e91-9cd0-6cad7a33645e' AND etype='$users' AND label='id') OR
-        (id='fb3f024b-d339-5f8d-b649-fb0784d0a016' AND attr_id='99f78929-caba-547d-bc68-09d2a9d52df1' AND etype='$users' AND label='email') OR
-        (id='4000bf8e-eae9-5b5e-a9b7-3d69fd428be4' AND attr_id='73c44fe2-7098-50b0-9adf-5a6867f102f8' AND etype='$users' AND label='type') OR
-        (id='14545bdd-acd5-5e66-8f94-6281a3e6f54c' AND attr_id='6ad66c68-782f-5516-82ee-d4957f282b3c' AND etype='$users' AND label='imageURL') OR
-        (id='ef10a1b0-1d8b-54d4-991c-74152c7b95a1' AND attr_id='b4278526-a09a-5562-9431-6d7adaf2346d' AND etype='$userRefreshTokens' AND label='id') OR
-        (id='4934075f-0529-55c9-abf6-3a4b486ff706' AND attr_id='8408d7c1-25ff-5dbf-923c-be956c9c8f12' AND etype='$userRefreshTokens' AND label='hashedToken') OR
-        (id='b1648d58-1cc3-59cf-9c73-a09bd070eb8a' AND attr_id='0349d2e3-1383-5ec8-bdc5-fbb45223a228' AND etype='$userRefreshTokens' AND label='$user') OR
-        (id='d9deb0cd-00a8-535f-a070-ff4ee0d23275' AND attr_id='0349d2e3-1383-5ec8-bdc5-fbb45223a228' AND etype='$users' AND label='$userRefreshTokens')
+        (id='96653231-03ff-ffff-a4b4-81ffffffffff' AND attr_id='96653230-13ff-ffff-a4b4-81ffffffffff' AND etype='$users' AND label='id') OR
+        (id='96653231-03ff-ffff-a4b4-46010bffffff' AND attr_id='96653230-13ff-ffff-a4b4-46010bffffff' AND etype='$users' AND label='email') OR
+        (id='96653231-03ff-ffff-a4b5-3cbc9fffffff' AND attr_id='96653230-13ff-ffff-a4b5-3cbc9fffffff' AND etype='$users' AND label='type') OR
+        (id='96653231-03ff-ffff-a4b4-8600c4a457ff' AND attr_id='96653230-13ff-ffff-a4b4-8600c4a457ff' AND etype='$users' AND label='imageURL') OR
+        (id='96653231-03ff-ffff-a474-81ffffffffff' AND attr_id='96653230-13ff-ffff-a474-81ffffffffff' AND etype='$userRefreshTokens' AND label='id') OR
+        (id='96653231-03ff-ffff-a474-7048e41cdcaf' AND attr_id='96653230-13ff-ffff-a474-7048e41cdcaf' AND etype='$userRefreshTokens' AND label='hashedToken') OR
+        (id='96653231-03ff-ffff-a475-49123fffffff' AND attr_id='96653230-13ff-ffff-a475-49123fffffff' AND etype='$userRefreshTokens' AND label='$user') OR
+        (id='96653231-03ff-ffff-a4b5-48ffffffffff' AND attr_id='96653230-13ff-ffff-a475-49123fffffff' AND etype='$users' AND label='$userRefreshTokens')
       ))=8
     INTO catalog_ready;
   ELSE
@@ -132,7 +132,7 @@ BEGIN
     AND to_regclass('app_restore_jobs') IS NOT NULL
     AND to_regclass('transactions') IS NOT NULL
     AND EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typname='isn' AND n.nspname=ANY(current_schemas(false)))
-    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('id','app_id','value_type','cardinality','is_unique','is_indexed','forward_ident','reverse_ident','on_delete','on_delete_reverse','is_required','deletion_marked_at','etype','label','reverse_etype','reverse_label'))=16
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('id','app_id','value_type','cardinality','is_unique','is_indexed','forward_ident','reverse_ident','on_delete','on_delete_reverse','is_required','deletion_marked_at','etype','label','reverse_etype','reverse_label','checked_data_type'))=17
     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('etype','label') AND is_nullable='YES')
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('attrs') AND conname='attrs_etype_label_unique')
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('attrs') AND conname='attrs_reverse_etype_label_unique')
@@ -179,23 +179,23 @@ BEGIN
           AND c.relname IN ('blood_app_users','blood_app_refresh_tokens')
       )
       AND (SELECT count(*) FROM attrs WHERE app_id='a1111111-1111-1111-1111-111111111ca7' AND (
-        (id='cbba2f4b-fd04-5e91-9cd0-6cad7a33645e' AND etype='$users' AND label='id' AND value_type='string' AND cardinality='one' AND is_unique AND is_indexed AND forward_ident='66138c02-c509-59bd-8400-562e10549578' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='99f78929-caba-547d-bc68-09d2a9d52df1' AND etype='$users' AND label='email' AND value_type='string' AND cardinality='one' AND is_unique AND is_indexed AND forward_ident='fb3f024b-d339-5f8d-b649-fb0784d0a016' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='73c44fe2-7098-50b0-9adf-5a6867f102f8' AND etype='$users' AND label='type' AND value_type='string' AND cardinality='one' AND NOT is_unique AND NOT is_indexed AND forward_ident='4000bf8e-eae9-5b5e-a9b7-3d69fd428be4' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='6ad66c68-782f-5516-82ee-d4957f282b3c' AND etype='$users' AND label='imageURL' AND value_type='string' AND cardinality='one' AND NOT is_unique AND NOT is_indexed AND forward_ident='14545bdd-acd5-5e66-8f94-6281a3e6f54c' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='b4278526-a09a-5562-9431-6d7adaf2346d' AND etype='$userRefreshTokens' AND label='id' AND value_type='string' AND cardinality='one' AND is_unique AND is_indexed AND forward_ident='ef10a1b0-1d8b-54d4-991c-74152c7b95a1' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='8408d7c1-25ff-5dbf-923c-be956c9c8f12' AND etype='$userRefreshTokens' AND label='hashedToken' AND value_type='string' AND cardinality='one' AND is_unique AND is_indexed AND forward_ident='4934075f-0529-55c9-abf6-3a4b486ff706' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
-        (id='0349d2e3-1383-5ec8-bdc5-fbb45223a228' AND etype='$userRefreshTokens' AND label='$user' AND value_type='ref' AND cardinality='one' AND NOT is_unique AND is_indexed AND forward_ident='b1648d58-1cc3-59cf-9c73-a09bd070eb8a' AND reverse_ident='d9deb0cd-00a8-535f-a070-ff4ee0d23275' AND reverse_etype='$users' AND reverse_label='$userRefreshTokens')
+        (id='96653230-13ff-ffff-a4b4-81ffffffffff' AND etype='$users' AND label='id' AND value_type='blob' AND cardinality='one' AND is_unique AND is_indexed AND checked_data_type IS NULL AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a4b4-81ffffffffff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a4b4-46010bffffff' AND etype='$users' AND label='email' AND value_type='blob' AND cardinality='one' AND is_unique AND is_indexed AND checked_data_type='string' AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a4b4-46010bffffff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a4b5-3cbc9fffffff' AND etype='$users' AND label='type' AND value_type='blob' AND cardinality='one' AND NOT is_unique AND NOT is_indexed AND checked_data_type='string' AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a4b5-3cbc9fffffff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a4b4-8600c4a457ff' AND etype='$users' AND label='imageURL' AND value_type='blob' AND cardinality='one' AND NOT is_unique AND NOT is_indexed AND checked_data_type='string' AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a4b4-8600c4a457ff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a474-81ffffffffff' AND etype='$userRefreshTokens' AND label='id' AND value_type='blob' AND cardinality='one' AND is_unique AND is_indexed AND checked_data_type IS NULL AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a474-81ffffffffff' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a474-7048e41cdcaf' AND etype='$userRefreshTokens' AND label='hashedToken' AND value_type='blob' AND cardinality='one' AND is_unique AND is_indexed AND checked_data_type='string' AND on_delete IS NULL AND forward_ident='96653231-03ff-ffff-a474-7048e41cdcaf' AND reverse_ident IS NULL AND reverse_etype IS NULL AND reverse_label IS NULL) OR
+        (id='96653230-13ff-ffff-a475-49123fffffff' AND etype='$userRefreshTokens' AND label='$user' AND value_type='ref' AND cardinality='one' AND NOT is_unique AND is_indexed AND checked_data_type IS NULL AND on_delete='cascade' AND forward_ident='96653231-03ff-ffff-a475-49123fffffff' AND reverse_ident='96653231-03ff-ffff-a4b5-48ffffffffff' AND reverse_etype='$users' AND reverse_label='$userRefreshTokens')
       ))=7
       AND (SELECT count(*) FROM idents WHERE app_id='a1111111-1111-1111-1111-111111111ca7' AND (
-        (id='66138c02-c509-59bd-8400-562e10549578' AND attr_id='cbba2f4b-fd04-5e91-9cd0-6cad7a33645e' AND etype='$users' AND label='id') OR
-        (id='fb3f024b-d339-5f8d-b649-fb0784d0a016' AND attr_id='99f78929-caba-547d-bc68-09d2a9d52df1' AND etype='$users' AND label='email') OR
-        (id='4000bf8e-eae9-5b5e-a9b7-3d69fd428be4' AND attr_id='73c44fe2-7098-50b0-9adf-5a6867f102f8' AND etype='$users' AND label='type') OR
-        (id='14545bdd-acd5-5e66-8f94-6281a3e6f54c' AND attr_id='6ad66c68-782f-5516-82ee-d4957f282b3c' AND etype='$users' AND label='imageURL') OR
-        (id='ef10a1b0-1d8b-54d4-991c-74152c7b95a1' AND attr_id='b4278526-a09a-5562-9431-6d7adaf2346d' AND etype='$userRefreshTokens' AND label='id') OR
-        (id='4934075f-0529-55c9-abf6-3a4b486ff706' AND attr_id='8408d7c1-25ff-5dbf-923c-be956c9c8f12' AND etype='$userRefreshTokens' AND label='hashedToken') OR
-        (id='b1648d58-1cc3-59cf-9c73-a09bd070eb8a' AND attr_id='0349d2e3-1383-5ec8-bdc5-fbb45223a228' AND etype='$userRefreshTokens' AND label='$user') OR
-        (id='d9deb0cd-00a8-535f-a070-ff4ee0d23275' AND attr_id='0349d2e3-1383-5ec8-bdc5-fbb45223a228' AND etype='$users' AND label='$userRefreshTokens')
+        (id='96653231-03ff-ffff-a4b4-81ffffffffff' AND attr_id='96653230-13ff-ffff-a4b4-81ffffffffff' AND etype='$users' AND label='id') OR
+        (id='96653231-03ff-ffff-a4b4-46010bffffff' AND attr_id='96653230-13ff-ffff-a4b4-46010bffffff' AND etype='$users' AND label='email') OR
+        (id='96653231-03ff-ffff-a4b5-3cbc9fffffff' AND attr_id='96653230-13ff-ffff-a4b5-3cbc9fffffff' AND etype='$users' AND label='type') OR
+        (id='96653231-03ff-ffff-a4b4-8600c4a457ff' AND attr_id='96653230-13ff-ffff-a4b4-8600c4a457ff' AND etype='$users' AND label='imageURL') OR
+        (id='96653231-03ff-ffff-a474-81ffffffffff' AND attr_id='96653230-13ff-ffff-a474-81ffffffffff' AND etype='$userRefreshTokens' AND label='id') OR
+        (id='96653231-03ff-ffff-a474-7048e41cdcaf' AND attr_id='96653230-13ff-ffff-a474-7048e41cdcaf' AND etype='$userRefreshTokens' AND label='hashedToken') OR
+        (id='96653231-03ff-ffff-a475-49123fffffff' AND attr_id='96653230-13ff-ffff-a475-49123fffffff' AND etype='$userRefreshTokens' AND label='$user') OR
+        (id='96653231-03ff-ffff-a4b5-48ffffffffff' AND attr_id='96653230-13ff-ffff-a475-49123fffffff' AND etype='$users' AND label='$userRefreshTokens')
       ))=8
     INTO catalog_ready;
   ELSE
@@ -230,23 +230,23 @@ BEGIN
     END IF;
     INSERT INTO instant_users(id,email) VALUES('e1111111-1111-1111-1111-111111111ca7','system-catalog-user@instantdb.com') ON CONFLICT DO NOTHING;
     INSERT INTO apps(id,creator_id,title) VALUES('a1111111-1111-1111-1111-111111111ca7','e1111111-1111-1111-1111-111111111ca7','System catalog') ON CONFLICT DO NOTHING;
-    INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,etype,label,reverse_etype,reverse_label) VALUES
-      ('cbba2f4b-fd04-5e91-9cd0-6cad7a33645e','a1111111-1111-1111-1111-111111111ca7','string','one',true,true,'66138c02-c509-59bd-8400-562e10549578',NULL,'$users','id',NULL,NULL),
-      ('99f78929-caba-547d-bc68-09d2a9d52df1','a1111111-1111-1111-1111-111111111ca7','string','one',true,true,'fb3f024b-d339-5f8d-b649-fb0784d0a016',NULL,'$users','email',NULL,NULL),
-      ('73c44fe2-7098-50b0-9adf-5a6867f102f8','a1111111-1111-1111-1111-111111111ca7','string','one',false,false,'4000bf8e-eae9-5b5e-a9b7-3d69fd428be4',NULL,'$users','type',NULL,NULL),
-      ('6ad66c68-782f-5516-82ee-d4957f282b3c','a1111111-1111-1111-1111-111111111ca7','string','one',false,false,'14545bdd-acd5-5e66-8f94-6281a3e6f54c',NULL,'$users','imageURL',NULL,NULL),
-      ('b4278526-a09a-5562-9431-6d7adaf2346d','a1111111-1111-1111-1111-111111111ca7','string','one',true,true,'ef10a1b0-1d8b-54d4-991c-74152c7b95a1',NULL,'$userRefreshTokens','id',NULL,NULL),
-      ('8408d7c1-25ff-5dbf-923c-be956c9c8f12','a1111111-1111-1111-1111-111111111ca7','string','one',true,true,'4934075f-0529-55c9-abf6-3a4b486ff706',NULL,'$userRefreshTokens','hashedToken',NULL,NULL),
-      ('0349d2e3-1383-5ec8-bdc5-fbb45223a228','a1111111-1111-1111-1111-111111111ca7','ref','one',false,true,'b1648d58-1cc3-59cf-9c73-a09bd070eb8a','d9deb0cd-00a8-535f-a070-ff4ee0d23275','$userRefreshTokens','$user','$users','$userRefreshTokens');
+    INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,checked_data_type,on_delete,forward_ident,reverse_ident,etype,label,reverse_etype,reverse_label) VALUES
+      ('96653230-13ff-ffff-a4b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-a4b4-81ffffffffff',NULL,'$users','id',NULL,NULL),
+      ('96653230-13ff-ffff-a4b4-46010bffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,'string',NULL,'96653231-03ff-ffff-a4b4-46010bffffff',NULL,'$users','email',NULL,NULL),
+      ('96653230-13ff-ffff-a4b5-3cbc9fffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'string',NULL,'96653231-03ff-ffff-a4b5-3cbc9fffffff',NULL,'$users','type',NULL,NULL),
+      ('96653230-13ff-ffff-a4b4-8600c4a457ff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'string',NULL,'96653231-03ff-ffff-a4b4-8600c4a457ff',NULL,'$users','imageURL',NULL,NULL),
+      ('96653230-13ff-ffff-a474-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-a474-81ffffffffff',NULL,'$userRefreshTokens','id',NULL,NULL),
+      ('96653230-13ff-ffff-a474-7048e41cdcaf','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,'string',NULL,'96653231-03ff-ffff-a474-7048e41cdcaf',NULL,'$userRefreshTokens','hashedToken',NULL,NULL),
+      ('96653230-13ff-ffff-a475-49123fffffff','a1111111-1111-1111-1111-111111111ca7','ref','one',false,true,NULL,'cascade','96653231-03ff-ffff-a475-49123fffffff','96653231-03ff-ffff-a4b5-48ffffffffff','$userRefreshTokens','$user','$users','$userRefreshTokens');
     INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES
-      ('66138c02-c509-59bd-8400-562e10549578','a1111111-1111-1111-1111-111111111ca7','cbba2f4b-fd04-5e91-9cd0-6cad7a33645e','$users','id'),
-      ('fb3f024b-d339-5f8d-b649-fb0784d0a016','a1111111-1111-1111-1111-111111111ca7','99f78929-caba-547d-bc68-09d2a9d52df1','$users','email'),
-      ('4000bf8e-eae9-5b5e-a9b7-3d69fd428be4','a1111111-1111-1111-1111-111111111ca7','73c44fe2-7098-50b0-9adf-5a6867f102f8','$users','type'),
-      ('14545bdd-acd5-5e66-8f94-6281a3e6f54c','a1111111-1111-1111-1111-111111111ca7','6ad66c68-782f-5516-82ee-d4957f282b3c','$users','imageURL'),
-      ('ef10a1b0-1d8b-54d4-991c-74152c7b95a1','a1111111-1111-1111-1111-111111111ca7','b4278526-a09a-5562-9431-6d7adaf2346d','$userRefreshTokens','id'),
-      ('4934075f-0529-55c9-abf6-3a4b486ff706','a1111111-1111-1111-1111-111111111ca7','8408d7c1-25ff-5dbf-923c-be956c9c8f12','$userRefreshTokens','hashedToken'),
-      ('b1648d58-1cc3-59cf-9c73-a09bd070eb8a','a1111111-1111-1111-1111-111111111ca7','0349d2e3-1383-5ec8-bdc5-fbb45223a228','$userRefreshTokens','$user'),
-      ('d9deb0cd-00a8-535f-a070-ff4ee0d23275','a1111111-1111-1111-1111-111111111ca7','0349d2e3-1383-5ec8-bdc5-fbb45223a228','$users','$userRefreshTokens');
+      ('96653231-03ff-ffff-a4b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-81ffffffffff','$users','id'),
+      ('96653231-03ff-ffff-a4b4-46010bffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-46010bffffff','$users','email'),
+      ('96653231-03ff-ffff-a4b5-3cbc9fffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b5-3cbc9fffffff','$users','type'),
+      ('96653231-03ff-ffff-a4b4-8600c4a457ff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-8600c4a457ff','$users','imageURL'),
+      ('96653231-03ff-ffff-a474-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a474-81ffffffffff','$userRefreshTokens','id'),
+      ('96653231-03ff-ffff-a474-7048e41cdcaf','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a474-7048e41cdcaf','$userRefreshTokens','hashedToken'),
+      ('96653231-03ff-ffff-a475-49123fffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a475-49123fffffff','$userRefreshTokens','$user'),
+      ('96653231-03ff-ffff-a4b5-48ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a475-49123fffffff','$users','$userRefreshTokens');
     RETURN;
   END IF;
   SELECT count(*) INTO relation_count
@@ -268,6 +268,7 @@ CREATE TABLE attrs(
   cardinality text NOT NULL,
   is_unique boolean NOT NULL DEFAULT false,
   is_indexed boolean NOT NULL DEFAULT false,
+  checked_data_type text,
   forward_ident uuid NOT NULL,
   reverse_ident uuid,
   on_delete text,
@@ -421,23 +422,23 @@ FOR EACH ROW
 EXECUTE FUNCTION update_updated_at_column();
 CREATE TABLE transactions(id BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
 INSERT INTO apps(id,creator_id,title) VALUES('a1111111-1111-1111-1111-111111111ca7','e1111111-1111-1111-1111-111111111ca7','System catalog') ON CONFLICT DO NOTHING;
-INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,etype,label,reverse_etype,reverse_label) VALUES
-  ('cbba2f4b-fd04-5e91-9cd0-6cad7a33645e','a1111111-1111-1111-1111-111111111ca7','string','one',true,true,'66138c02-c509-59bd-8400-562e10549578',NULL,'$users','id',NULL,NULL),
-  ('99f78929-caba-547d-bc68-09d2a9d52df1','a1111111-1111-1111-1111-111111111ca7','string','one',true,true,'fb3f024b-d339-5f8d-b649-fb0784d0a016',NULL,'$users','email',NULL,NULL),
-  ('73c44fe2-7098-50b0-9adf-5a6867f102f8','a1111111-1111-1111-1111-111111111ca7','string','one',false,false,'4000bf8e-eae9-5b5e-a9b7-3d69fd428be4',NULL,'$users','type',NULL,NULL),
-  ('6ad66c68-782f-5516-82ee-d4957f282b3c','a1111111-1111-1111-1111-111111111ca7','string','one',false,false,'14545bdd-acd5-5e66-8f94-6281a3e6f54c',NULL,'$users','imageURL',NULL,NULL),
-  ('b4278526-a09a-5562-9431-6d7adaf2346d','a1111111-1111-1111-1111-111111111ca7','string','one',true,true,'ef10a1b0-1d8b-54d4-991c-74152c7b95a1',NULL,'$userRefreshTokens','id',NULL,NULL),
-  ('8408d7c1-25ff-5dbf-923c-be956c9c8f12','a1111111-1111-1111-1111-111111111ca7','string','one',true,true,'4934075f-0529-55c9-abf6-3a4b486ff706',NULL,'$userRefreshTokens','hashedToken',NULL,NULL),
-  ('0349d2e3-1383-5ec8-bdc5-fbb45223a228','a1111111-1111-1111-1111-111111111ca7','ref','one',false,true,'b1648d58-1cc3-59cf-9c73-a09bd070eb8a','d9deb0cd-00a8-535f-a070-ff4ee0d23275','$userRefreshTokens','$user','$users','$userRefreshTokens');
+INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,checked_data_type,on_delete,forward_ident,reverse_ident,etype,label,reverse_etype,reverse_label) VALUES
+  ('96653230-13ff-ffff-a4b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-a4b4-81ffffffffff',NULL,'$users','id',NULL,NULL),
+  ('96653230-13ff-ffff-a4b4-46010bffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,'string',NULL,'96653231-03ff-ffff-a4b4-46010bffffff',NULL,'$users','email',NULL,NULL),
+  ('96653230-13ff-ffff-a4b5-3cbc9fffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'string',NULL,'96653231-03ff-ffff-a4b5-3cbc9fffffff',NULL,'$users','type',NULL,NULL),
+  ('96653230-13ff-ffff-a4b4-8600c4a457ff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'string',NULL,'96653231-03ff-ffff-a4b4-8600c4a457ff',NULL,'$users','imageURL',NULL,NULL),
+  ('96653230-13ff-ffff-a474-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-a474-81ffffffffff',NULL,'$userRefreshTokens','id',NULL,NULL),
+  ('96653230-13ff-ffff-a474-7048e41cdcaf','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,'string',NULL,'96653231-03ff-ffff-a474-7048e41cdcaf',NULL,'$userRefreshTokens','hashedToken',NULL,NULL),
+  ('96653230-13ff-ffff-a475-49123fffffff','a1111111-1111-1111-1111-111111111ca7','ref','one',false,true,NULL,'cascade','96653231-03ff-ffff-a475-49123fffffff','96653231-03ff-ffff-a4b5-48ffffffffff','$userRefreshTokens','$user','$users','$userRefreshTokens');
 INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES
-  ('66138c02-c509-59bd-8400-562e10549578','a1111111-1111-1111-1111-111111111ca7','cbba2f4b-fd04-5e91-9cd0-6cad7a33645e','$users','id'),
-  ('fb3f024b-d339-5f8d-b649-fb0784d0a016','a1111111-1111-1111-1111-111111111ca7','99f78929-caba-547d-bc68-09d2a9d52df1','$users','email'),
-  ('4000bf8e-eae9-5b5e-a9b7-3d69fd428be4','a1111111-1111-1111-1111-111111111ca7','73c44fe2-7098-50b0-9adf-5a6867f102f8','$users','type'),
-  ('14545bdd-acd5-5e66-8f94-6281a3e6f54c','a1111111-1111-1111-1111-111111111ca7','6ad66c68-782f-5516-82ee-d4957f282b3c','$users','imageURL'),
-  ('ef10a1b0-1d8b-54d4-991c-74152c7b95a1','a1111111-1111-1111-1111-111111111ca7','b4278526-a09a-5562-9431-6d7adaf2346d','$userRefreshTokens','id'),
-  ('4934075f-0529-55c9-abf6-3a4b486ff706','a1111111-1111-1111-1111-111111111ca7','8408d7c1-25ff-5dbf-923c-be956c9c8f12','$userRefreshTokens','hashedToken'),
-  ('b1648d58-1cc3-59cf-9c73-a09bd070eb8a','a1111111-1111-1111-1111-111111111ca7','0349d2e3-1383-5ec8-bdc5-fbb45223a228','$userRefreshTokens','$user'),
-  ('d9deb0cd-00a8-535f-a070-ff4ee0d23275','a1111111-1111-1111-1111-111111111ca7','0349d2e3-1383-5ec8-bdc5-fbb45223a228','$users','$userRefreshTokens');
+  ('96653231-03ff-ffff-a4b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-81ffffffffff','$users','id'),
+  ('96653231-03ff-ffff-a4b4-46010bffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-46010bffffff','$users','email'),
+  ('96653231-03ff-ffff-a4b5-3cbc9fffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b5-3cbc9fffffff','$users','type'),
+  ('96653231-03ff-ffff-a4b4-8600c4a457ff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-8600c4a457ff','$users','imageURL'),
+  ('96653231-03ff-ffff-a474-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a474-81ffffffffff','$userRefreshTokens','id'),
+  ('96653231-03ff-ffff-a474-7048e41cdcaf','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a474-7048e41cdcaf','$userRefreshTokens','hashedToken'),
+  ('96653231-03ff-ffff-a475-49123fffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a475-49123fffffff','$userRefreshTokens','$user'),
+  ('96653231-03ff-ffff-a4b5-48ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a475-49123fffffff','$users','$userRefreshTokens');
 $blood_bootstrap_ddl$;
 END
 $blood_bootstrap$;
