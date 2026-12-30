@@ -51,7 +51,14 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
             .Some(value) => !value.is_null(),
             .None => false,
         }
-        return handle_init(mut store, mut session, parsed, event_id, Option.None<User>, token_present)
+        // The in-memory path has no storage to resolve an `__admin-token`
+        // against, so a token-bearing init fails closed with the upstream
+        // error, mirroring how an unresolvable refresh token is handled.
+        let admin: Result<bool, str> = match json_str_field(parsed.clone(), "__admin-token") {
+            .Some(_) => .Err(admin_token_invalid_message()),
+            .None => .Ok(false),
+        }
+        return handle_init(mut store, mut session, parsed, event_id, Option.None<User>, token_present, admin)
     }
     if !session.inited {
         return HandleResult {
@@ -127,7 +134,12 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
                 }
             }
         }
-        return handle_init(mut store, mut session, parsed, event_id, auth_user, token_present)
+        let admin: Result<bool, str> = if session.inited || app_id.len() == 0 {
+            .Ok(false)
+        } else {
+            resolve_init_admin(mut storage, app_id.clone(), parsed.clone())
+        }
+        return handle_init(mut store, mut session, parsed, event_id, auth_user, token_present, admin)
     }
     if !session.inited {
         return HandleResult {
@@ -207,6 +219,48 @@ priv fn resolve_init_user(mut storage: Option<Storage>, app_id: str, token: str)
     resolved
 }
 
+// Upstream's message for an `__admin-token` that does not resolve against
+// app_admin_tokens for the initing session's app (upstream handle-init!).
+priv fn admin_token_invalid_message() -> str {
+    "This admin token may be expired or invalid. Or you may have provided an incorrect app ID."
+}
+
+// Resolves the `__admin-token` field of an init message: absent -> .Ok(false)
+// (the session stays non-admin); present -> validate against app_admin_tokens
+// scoped by BOTH the token and the app id. A malformed token, an unknown
+// token (for this app), or a lookup failure fails closed with the upstream
+// error, failing the init.
+priv fn resolve_init_admin(mut storage: Option<Storage>, app_id: str, msg: std.json.Value) -> Result<bool, str> needs { std.sys.Net, std.sys.Poll } {
+    let token = match json_str_field(msg, "__admin-token") {
+        .Some(value) => value,
+        .None => return .Ok(false),
+    }
+    let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return .Err(admin_token_invalid_message()),
+        .Some(s) => s,
+    }
+    let res: Result<bool, str> = try {
+        let tok = pg.decode_uuid(token)?
+        let app = pg.decode_uuid(app_id.clone())?
+        let qres = s.conn.query(
+            "SELECT 1 FROM app_admin_tokens WHERE token=$1 AND app_id=$2 LIMIT 1",
+            [pg.Param.uuid(tok), pg.Param.uuid(app)],
+            603,
+            .Auto,
+        )?
+        if qres.rows.len() == 0 {
+            // A well-formed token that matches no row (for this app) is
+            // invalid, not merely non-admin: upstream fails the init.
+            .Err(admin_token_invalid_message())
+        } else {
+            .Ok(true)
+        }
+    } catch { _ => .Err(admin_token_invalid_message()) }
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    discard_storage_option(move old_storage)
+    res
+}
+
 priv fn ensure_app_loaded(mut storage: Option<Storage>, mut store: Store, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
     if store.apps.contains(app_id) { return }
     let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
@@ -283,7 +337,7 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
     }
 }
 
-priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value, event_id: str, auth_user: Option<User>, token_present: bool) -> HandleResult {
+priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value, event_id: str, auth_user: Option<User>, token_present: bool, admin: Result<bool, str>) -> HandleResult {
     if session.inited {
         return HandleResult {
             replies: [error_json(event_id, "init", "`init` has already run for this session.")],
@@ -306,6 +360,16 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
             peer_messages: [],
         }
     }
+    let admin_ok = match admin {
+        .Ok(value) => value
+        .Err(message) => {
+            return HandleResult {
+                replies: [error_json(event_id, "init", message)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
     let user_json = match auth_user.clone() {
         .Some(user) => user_to_json(user)
         .None => "null".clone()
@@ -314,7 +378,7 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
     session.app_id = app_id.clone()
     session.inited = true
     session.user = auth_user.clone()
-    session.admin = false
+    session.admin = admin_ok
     let attrs = match store.apps.lookup(app_id.clone()) {
         .Some(db) => attrs_json(db)
         .None => "[]"
@@ -328,7 +392,13 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
     json_escape_into(mut out, app_id)
     out.push_str("},\"user\":")
     out.push_str(user_json)
-    out.push_str(",\"admin?\":false},\"attrs\":")
+    out.push_str(",\"admin?\":")
+    if admin_ok {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str("},\"attrs\":")
     out.push_str(attrs)
     out.push_str(",\"app-status\":{\"status\":\"active\"}}")
     HandleResult {
@@ -790,7 +860,7 @@ priv fn sync_check_body(table: str, body: std.json.Value) -> Result<bool, str> {
 pub fn handle_start_sync(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult needs { std.sys.Random } {
     if !session.admin {
         return HandleResult {
-            replies: [error_json(event_id, "start-sync", "`start-sync` requires an admin token.")],
+            replies: [error_json(event_id, "start-sync", "start-sync is currently supported for admins only.")],
             refresh_app: Option.None<str>,
             peer_messages: [],
         }

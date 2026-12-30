@@ -63,6 +63,18 @@ fn sync_test_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys
     }
 }
 
+fn sync_test_exec(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = sync_test_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(s.conn.exec(sql, params, 511, .Auto) catch { e => fail StorageError.Database { message: std.text.show(e) } })
+    } catch { e => .Err(e) }
+    sync_test_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
 @tag("postgres")
 test "postgres start-sync streams an ordered snapshot and finishes with the app tx id" {
     provide { std.sys.Host } {
@@ -209,5 +221,107 @@ test "postgres start-sync streams an ordered snapshot and finishes with the app 
             }
             .None => fail StorageError.Codec { message: "start-sync did not register the subscription" },
         }
+    }
+}
+
+// Task A.5 (admin sessions on init) test: init resolves `__admin-token`
+// against app_admin_tokens scoped by both token and app id, init-ok echoes
+// the resolved admin state (reply string and session field), and start-sync
+// stays admin-only.
+@tag("postgres")
+test "postgres init resolves the admin token and start-sync is admin-only" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(sync_test_open_storage()?)
+        defer sync_test_close_opt(move opt)
+        let aid = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid)?
+
+        // Seed the app (commit_plan upserts the apps row) with a `title` attr
+        // on goals so the start-sync query below evaluates.
+        let attr_title = sync_test_new_uuid()?
+        let ident_title = sync_test_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [],
+            triples_delete: [],
+        }
+        let _ = sync_test_commit(mut opt, aid.clone(), plan)?
+
+        // Seed an admin token bound to this app.
+        let good_token = sync_test_new_uuid()?
+        let good_uuid = try { pg.decode_uuid(good_token.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let app_uuid = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let ins = sync_test_exec(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [pg.Param.uuid(good_uuid), pg.Param.uuid(app_uuid)])?
+        assert ins == 1
+
+        // (1) init with a valid __admin-token yields an admin session and the
+        // init-ok reply echoes admin? true; start-sync then succeeds. The
+        // table is empty, so the reply is ok + finish with no batch frames.
+        let store = Store.new()
+        let session = Session.new("sync-sess-a5-admin")
+        let init_admin_msg = "{\"op\":\"init\",\"client-event-id\":\"a5-init-1\",\"app-id\":\"${aid}\",\"__admin-token\":\"${good_token}\"}"
+        let r_admin = handle_message_with_storage(mut store, mut session, init_admin_msg, 1, mut opt)
+        assert r_admin.replies.len() == 1
+        assert r_admin.replies[0].contains("\"op\":\"init-ok\"")
+        assert r_admin.replies[0].contains("\"admin?\":true")
+        assert session.inited
+        assert session.admin
+
+        let sync_msg = "{\"op\":\"start-sync\",\"client-event-id\":\"a5-sync-1\",\"q\":{\"goals\":{\"$\":{\"order\":{\"title\":\"asc\"}}}}}"
+        let r_sync = handle_message_with_storage(mut store, mut session, sync_msg, 1, mut opt)
+        assert r_sync.replies.len() == 2
+        assert r_sync.replies[0].contains("\"op\":\"start-sync-ok\"")
+        assert r_sync.replies[1].contains("\"op\":\"sync-init-finish\"")
+
+        // (2) a well-formed but unknown token fails the init with the
+        // upstream message.
+        let bad_token = sync_test_new_uuid()?
+        let store_bad = Store.new()
+        let session_bad = Session.new("sync-sess-a5-bad")
+        let bad_msg = "{\"op\":\"init\",\"client-event-id\":\"a5-init-2\",\"app-id\":\"${aid}\",\"__admin-token\":\"${bad_token}\"}"
+        let r_bad = handle_message_with_storage(mut store_bad, mut session_bad, bad_msg, 1, mut opt)
+        assert r_bad.replies.len() == 1
+        assert r_bad.replies[0].contains("\"message\":\"This admin token may be expired or invalid. Or you may have provided an incorrect app ID.\"")
+        assert !session_bad.inited
+        assert !session_bad.admin
+
+        // (3) a malformed (non-UUID) token fails the init with the same
+        // upstream message.
+        let store_mal = Store.new()
+        let session_mal = Session.new("sync-sess-a5-malformed")
+        let mal_msg = "{\"op\":\"init\",\"client-event-id\":\"a5-init-3\",\"app-id\":\"${aid}\",\"__admin-token\":\"not-a-uuid\"}"
+        let r_mal = handle_message_with_storage(mut store_mal, mut session_mal, mal_msg, 1, mut opt)
+        assert r_mal.replies.len() == 1
+        assert r_mal.replies[0].contains("\"message\":\"This admin token may be expired or invalid. Or you may have provided an incorrect app ID.\"")
+        assert !session_mal.inited
+        assert !session_mal.admin
+
+        // (4) init without a token stays non-admin and start-sync is
+        // rejected with the upstream message.
+        let store_plain = Store.new()
+        let session_plain = Session.new("sync-sess-a5-plain")
+        let plain_msg = "{\"op\":\"init\",\"client-event-id\":\"a5-init-4\",\"app-id\":\"${aid}\"}"
+        let r_plain = handle_message_with_storage(mut store_plain, mut session_plain, plain_msg, 1, mut opt)
+        assert r_plain.replies.len() == 1
+        assert r_plain.replies[0].contains("\"op\":\"init-ok\"")
+        assert r_plain.replies[0].contains("\"admin?\":false")
+        assert session_plain.inited
+        assert !session_plain.admin
+        let r_denied = handle_message_with_storage(mut store_plain, mut session_plain, sync_msg, 1, mut opt)
+        assert r_denied.replies.len() == 1
+        assert r_denied.replies[0].contains("\"message\":\"start-sync is currently supported for admins only.\"")
     }
 }
