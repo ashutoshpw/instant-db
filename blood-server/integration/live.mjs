@@ -3,7 +3,7 @@
 // exists, so this Node runner provides browser globals without changing the client.
 
 import 'fake-indexeddb/auto';
-import { init, id } from '@instantdb/core';
+import { init, id, lookup } from '@instantdb/core';
 
 globalThis.window = globalThis;
 try {
@@ -201,6 +201,38 @@ async function testOffsetPagination(db) {
   );
 }
 
+async function testLookupTransactions(writer) {
+  await writer.transact(
+    writer.tx.goals[lookup('slug', 'brand-new')].create({
+      title: 'Lookup Create',
+    }),
+  );
+  await writer.transact(
+    writer.tx.goals[lookup('slug', 'missing-slug')].update({
+      title: 'Lookup Upsert',
+    }),
+  );
+
+  const queried = await writer.queryOnce({ goals: {} });
+  const goals = queried.data.goals || [];
+
+  const created = goals.find((goal) => goal.slug === 'brand-new');
+  if (!created || created.title !== 'Lookup Create') {
+    throw new Error(`lookup create did not persist: ${JSON.stringify(goals)}`);
+  }
+  if (typeof created.id !== 'string' || created.id.length !== 36 || created.id === 'brand-new') {
+    throw new Error(`lookup create did not assign a UUID id: ${JSON.stringify(created)}`);
+  }
+
+  const upserted = goals.find((goal) => goal.slug === 'missing-slug');
+  if (!upserted || upserted.title !== 'Lookup Upsert') {
+    throw new Error(`lookup upsert did not persist: ${JSON.stringify(goals)}`);
+  }
+  if (typeof upserted.id !== 'string' || upserted.id.length !== 36 || upserted.id === 'missing-slug') {
+    throw new Error(`lookup upsert did not assign a UUID id: ${JSON.stringify(upserted)}`);
+  }
+}
+
 async function main() {
   const health = await fetch(`${apiURI}/health`);
   if (!health.ok) {
@@ -242,11 +274,12 @@ async function main() {
   }, 8000, 'live update on the reader');
 
   await testOffsetPagination(writer);
+  await testLookupTransactions(writer);
 
   readerSub.unsub();
   reader.shutdown();
   writer.shutdown();
-  console.log('integration ok: connect, write, query, live update, offset pagination');
+  console.log('integration ok: connect, write, query, live update, offset pagination, lookups');
   process.exit(0);
 }
 
