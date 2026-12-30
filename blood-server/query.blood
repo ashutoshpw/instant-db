@@ -24,7 +24,7 @@ priv struct Cursor {
     eid: str,
     attr_id: str,
     value: std.json.Value,
-    created_at: i64,
+    created_at: Option<i64>,
 }
 
 priv struct QueryOptions {
@@ -138,15 +138,15 @@ priv fn parse_cursor(v: std.json.Value) -> Cursor fails { QueryError } {
     let val_item = v.at(2) catch {
         NotFound {} => fail .BadQuery { message: "Expected a join row for the cursor, got ${encoded}." }
     }
-    // 3-tuple cursors omit the created-at timestamp; upstream treats the
-    // missing timestamp as 0 when the query orders by serverCreatedAt.
-    let created_at: i64 = 0
+    // 3-tuple cursors omit the created-at timestamp. They are only valid for
+    // custom order attributes and are rejected below for serverCreatedAt order.
+    let created_at: Option<i64> = Option.None<i64>
     if n == 4 {
         let t_item = v.at(3) catch {
             NotFound {} => fail .BadQuery { message: "Expected a join row for the cursor, got ${encoded}." }
         }
         match t_item.as_i64() {
-            .Some(t) => created_at = t
+            .Some(t) => created_at = Option.Some(t)
             .None => fail .BadQuery { message: "Expected a join row with an integer created_at in the last position, got ${t_item.encode()}." }
         }
     }
@@ -274,6 +274,9 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
                     let detail = wrong_attribute_message(db.clone(), primary.clone(), c.attr_id.clone())
                     fail .BadQuery { message: "Invalid before cursor. ${detail}" }
                 }
+                if primary.is_created_at && c.created_at.is_none() {
+                    fail .BadQuery { message: "Expected a join row with 4 items for the cursor when ordering by `serverCreatedAt`." }
+                }
             }
             .None => {}
         }
@@ -282,6 +285,9 @@ priv fn parse_options(db: AppDb, etype: str, form: std.json.Value, level: u64) -
                 if c.attr_id != primary.attr_id {
                     let detail = wrong_attribute_message(db.clone(), primary.clone(), c.attr_id.clone())
                     fail .BadQuery { message: "Invalid after cursor. ${detail}" }
+                }
+                if primary.is_created_at && c.created_at.is_none() {
+                    fail .BadQuery { message: "Expected a join row with 4 items for the cursor when ordering by `serverCreatedAt`." }
                 }
             }
             .None => {}
@@ -615,13 +621,19 @@ priv fn slice_page(move ids: Vec<str>, offset: u64, limit: Option<u64>) -> Vec<s
 
 priv fn cursor_compare(db: AppDb, eid: str, cursor: Cursor, spec: OrderSpec) -> std.Ordering {
     let primary_cmp: std.Ordering = if spec.is_created_at {
-        let t = triple_time(db.clone(), eid.clone(), spec.attr_id.clone())
-        if t < cursor.created_at {
-            std.Ordering.Less
-        } else if t > cursor.created_at {
-            std.Ordering.Greater
-        } else {
-            std.Ordering.Equal
+        match cursor.created_at {
+            .Some(cursor_time) => {
+                let t = triple_time(db.clone(), eid.clone(), spec.attr_id.clone())
+                if t < cursor_time {
+                    std.Ordering.Less
+                } else if t > cursor_time {
+                    std.Ordering.Greater
+                } else {
+                    std.Ordering.Equal
+                }
+            }
+            // parse_options rejects cursors without a timestamp for serverCreatedAt order.
+            .None => std.Ordering.Equal
         }
     } else {
         cmp_order_values(order_value(db, eid, spec), cursor.value)

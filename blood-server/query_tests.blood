@@ -620,7 +620,16 @@ test "cursor options validate shapes types and inclusive booleans" {
     assert ids_in_order(nulls.triples, "gid") == "g1,g2,g3,g4,g5"
     assert nulls.page_info.len() == 0
 
-    assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1"]}}}"#)? == "g2,g4,g1,g5,g3"
+    assert query_fails_with(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"after":["g1","gid","g1"]}}}"#),
+        "Expected a join row with 4 items for the cursor when ordering by `serverCreatedAt`.",
+    )
+    assert query_fails_with(
+        db.clone(),
+        parse_json(r#"{"goals":{"$":{"before":["g1","gid","g1"]}}}"#),
+        "Expected a join row with 4 items for the cursor when ordering by `serverCreatedAt`.",
+    )
     assert query_goal_ids(db, r#"{"goals":{"$":{"after":["g1","gid","g1",30]}}}"#)? == "g5,g3"
 }
 
@@ -720,15 +729,28 @@ test "serverCreatedAt ties and 3-tuple cursors use timestamp and entity id" {
     assert query_ids(db, r#"{"things":{"$":{"order":{"serverCreatedAt":"desc"},"before":["t2","tid","t2",10]}}}"#, "tid")? == "t3"
     assert query_ids(db, r#"{"things":{"$":{"order":{"serverCreatedAt":"desc"},"after":["t2","tid","t2",10]}}}"#, "tid")? == "t1"
 
-    // A 3-tuple serverCreatedAt cursor carries timestamp 0.
-    assert query_ids(db, r#"{"things":{"$":{"after":["t2","tid","t2"]}}}"#, "tid")? == "t1,t2,t3"
-    assert query_ids(db, r#"{"things":{"$":{"before":["t2","tid","t2"]}}}"#, "tid")? == ""
+    // 3-tuple cursors are rejected when ordering by serverCreatedAt.
+    assert query_fails_with(
+        db.clone(),
+        parse_json(r#"{"things":{"$":{"after":["t2","tid","t2"]}}}"#),
+        "Expected a join row with 4 items for the cursor when ordering by `serverCreatedAt`.",
+    )
+    assert query_fails_with(
+        db.clone(),
+        parse_json(r#"{"things":{"$":{"before":["t2","tid","t2"]}}}"#),
+        "Expected a join row with 4 items for the cursor when ordering by `serverCreatedAt`.",
+    )
 
+    // 3-tuple cursors remain valid for custom order fields.
     let goal_db = seed_query_options()
     assert query_goal_ids(
-        goal_db,
+        goal_db.clone(),
         r#"{"goals":{"$":{"order":{"title":"asc"},"after":["g2","gtitle","alpha"]}}}"#,
     )? == "g5,g4,g3,g1"
+    assert query_goal_ids(
+        goal_db,
+        r#"{"goals":{"$":{"order":{"title":"asc"},"before":["g5","gtitle","alpha"]}}}"#,
+    )? == "g2"
 }
 
 test "cursor bounds page info is computed against the full ordered list" {
