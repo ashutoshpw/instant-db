@@ -377,7 +377,7 @@ test "postgres load_app round-trips attrs idents triples and durable tx id" {
         assert snap.app_id == aid
         assert snap.tx_id == result.tx_id
         assert snap.tx_id != 777777
-        assert snap.attrs.len() == 2
+        assert snap.attrs.len() == 9
         assert snap.triples.len() == 2
 
         let saw_title = false
@@ -436,6 +436,94 @@ test "postgres load_app round-trips attrs idents triples and durable tx id" {
         }
         assert saw_title_triple
         assert saw_tag_triple
+    }
+}
+
+@tag("postgres")
+test "postgres load_app includes system catalog attrs and app triples on them" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let aid = new_uuid()?
+        defer cleanup_app(mut storage, aid)?
+
+        let aid_u = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_own = new_uuid()?
+        let ident_own = new_uuid()?
+        let entity_own = new_uuid()?
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [Attr {
+                id: attr_own.clone(),
+                value_type: .Blob,
+                cardinality: .One,
+                forward: Ident { id: ident_own.clone(), etype: "goal".clone(), label: "title".clone() },
+                reverse: .None,
+                unique: false,
+                index: false,
+                required: false,
+                inferred_types: [],
+            }],
+            attrs_delete: [],
+            triples_upsert: [Triple { e: entity_own.clone(), a: attr_own.clone(), v: test_json_str("\"Own\""), t: 3 }],
+            triples_delete: [],
+        }
+        Storage.commit_plan(mut storage, aid.clone(), plan)?
+
+        let user_id = new_uuid()?
+        let user_u = try { pg.decode_uuid(user_id.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let user_sql = "INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,$2::uuid,a.id,to_jsonb(v.val),md5(to_jsonb(v.val)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM (VALUES ('${SYSTEM_USERS_ID_ATTR}'::uuid,$2::uuid::text),('${SYSTEM_USERS_EMAIL_ATTR}'::uuid,$3::text)) AS v(attr_id,val) JOIN attrs a ON a.id=v.attr_id AND a.app_id='${SYSTEM_CATALOG_APP}' AND a.deletion_marked_at IS NULL"
+        q_exec(mut storage, user_sql, [pg.Param.uuid(aid_u), pg.Param.uuid(user_u), pg.Param.text("catalog-test@example.com".clone())], 349)?
+
+        let snap = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        assert snap.attrs.len() == 8
+        let saw_own = false
+        let saw_catalog_id = false
+        let saw_catalog_email = false
+        let saw_catalog_ref = false
+        for attr in snap.attrs {
+            if attr.id == attr_own { saw_own = true }
+            if attr.id == SYSTEM_USERS_ID_ATTR {
+                saw_catalog_id = true
+                assert attr.forward.id == SYSTEM_USERS_ID_IDENT
+                assert attr.forward.etype == "$$users"
+                assert attr.forward.label == "id"
+            }
+            if attr.id == SYSTEM_USERS_EMAIL_ATTR { saw_catalog_email = true }
+            if attr.id == SYSTEM_USER_REFRESH_TOKENS_USER_ATTR {
+                saw_catalog_ref = true
+                match attr.reverse {
+                    .Some(rev) => assert rev.id == SYSTEM_USERS_REFRESH_TOKENS_IDENT,
+                    .None => fail StorageError.Codec { message: "expected catalog reverse ident" },
+                }
+            }
+        }
+        assert saw_own
+        assert saw_catalog_id
+        assert saw_catalog_email
+        assert saw_catalog_ref
+
+        assert snap.triples.len() == 3
+        let saw_own_triple = false
+        let saw_catalog_id_triple = false
+        let saw_catalog_email_triple = false
+        for triple in snap.triples {
+            if triple.a == attr_own { saw_own_triple = true }
+            if triple.a == SYSTEM_USERS_ID_ATTR && triple.e == user_id {
+                saw_catalog_id_triple = true
+                assert triple.v.as_str() == .Some(user_id.clone())
+            }
+            if triple.a == SYSTEM_USERS_EMAIL_ATTR && triple.e == user_id {
+                saw_catalog_email_triple = true
+                assert triple.v.as_str() == .Some("catalog-test@example.com")
+            }
+        }
+        assert saw_own_triple
+        assert saw_catalog_id_triple
+        assert saw_catalog_email_triple
     }
 }
 
@@ -502,11 +590,17 @@ test "postgres load_app returns none for unknown app and isolates apps" {
         }
         assert snap_a.app_id == aid_a
         assert snap_a.tx_id == tx_a.tx_id
-        assert snap_a.attrs.len() == 1
-        assert snap_a.attrs[0].id == attr_a
-        assert snap_a.attrs[0].forward.id == ident_a
-        assert snap_a.attrs[0].forward.etype == "entity"
-        assert snap_a.attrs[0].forward.label == "name"
+        assert snap_a.attrs.len() == 8
+        let saw_own_a = false
+        for attr in snap_a.attrs {
+            if attr.id == attr_a {
+                saw_own_a = true
+                assert attr.forward.id == ident_a
+                assert attr.forward.etype == "entity"
+                assert attr.forward.label == "name"
+            }
+        }
+        assert saw_own_a
         assert snap_a.triples.len() == 1
         assert snap_a.triples[0].a == attr_a
         assert snap_a.triples[0].e == entity_a
@@ -518,10 +612,16 @@ test "postgres load_app returns none for unknown app and isolates apps" {
         }
         assert snap_b.app_id == aid_b
         assert snap_b.tx_id == tx_b.tx_id
-        assert snap_b.attrs.len() == 1
-        assert snap_b.attrs[0].id == attr_b
-        assert snap_b.attrs[0].forward.id == ident_b
-        assert snap_b.attrs[0].forward.label == "title"
+        assert snap_b.attrs.len() == 8
+        let saw_own_b = false
+        for attr in snap_b.attrs {
+            if attr.id == attr_b {
+                saw_own_b = true
+                assert attr.forward.id == ident_b
+                assert attr.forward.label == "title"
+            }
+        }
+        assert saw_own_b
         assert snap_b.triples.len() == 1
         assert snap_b.triples[0].a == attr_b
         assert snap_b.triples[0].e == entity_b

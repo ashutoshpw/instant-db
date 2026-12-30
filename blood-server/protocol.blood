@@ -7,6 +7,8 @@ pub struct Session {
     pub app_id: str,
     pub inited: bool,
     pub queries: Vec<std.json.Value>,
+    pub user: Option<User>,
+    pub admin: bool,
 }
 
 pub struct PeerMessage {
@@ -22,7 +24,14 @@ pub struct HandleResult {
 }
 
 pub fn Session.new(id: str) -> Session {
-    Session { id: id.clone(), app_id: "", inited: false, queries: [] }
+    Session {
+        id: id.clone(),
+        app_id: "",
+        inited: false,
+        queries: [],
+        user: Option.None<User>,
+        admin: false,
+    }
 }
 
 pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms: i64) -> HandleResult {
@@ -38,7 +47,11 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
     let op = json_str_field(parsed.clone(), "op") ?? ""
     let event_id = json_str_field(parsed.clone(), "client-event-id") ?? ""
     if op == "init" {
-        return handle_init(mut store, mut session, parsed, event_id)
+        let token_present = match json_get(parsed.clone(), "refresh-token") {
+            .Some(value) => !value.is_null(),
+            .None => false,
+        }
+        return handle_init(mut store, mut session, parsed, event_id, Option.None<User>, token_present)
     }
     if !session.inited {
         return HandleResult {
@@ -81,9 +94,25 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
     let op = json_str_field(parsed.clone(), "op") ?? ""
     let event_id = json_str_field(parsed.clone(), "client-event-id") ?? ""
     if op == "init" {
-        if !session.inited {
-            let app_id = json_str_field(parsed.clone(), "app-id") ?? ""
-            if app_id.len() > 0 {
+        let app_id = json_str_field(parsed.clone(), "app-id") ?? ""
+        let refresh_token = json_str_field(parsed.clone(), "refresh-token")
+        let token_present = match json_get(parsed.clone(), "refresh-token") {
+            .Some(value) => !value.is_null(),
+            .None => false,
+        }
+        let auth_user: Option<User> = match refresh_token {
+            .Some(token) => {
+                if session.inited {
+                    Option.None<User>
+                } else {
+                    resolve_init_user(mut storage, app_id.clone(), token)
+                }
+            }
+            .None => Option.None<User>,
+        }
+        if !session.inited && app_id.len() > 0 {
+            let token_invalid = token_present && auth_user.is_none()
+            if !token_invalid {
                 try {
                     ensure_app_loaded(mut storage, mut store, app_id)?
                 } catch {
@@ -95,7 +124,7 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
                 }
             }
         }
-        return handle_init(mut store, mut session, parsed, event_id)
+        return handle_init(mut store, mut session, parsed, event_id, auth_user, token_present)
     }
     if !session.inited {
         return HandleResult {
@@ -150,6 +179,17 @@ priv fn discard_storage_option(move storage: Option<Storage>) needs { std.sys.Ne
         .None => {}
         .Some(s) => Storage.close(move s),
     }
+}
+
+priv fn resolve_init_user(mut storage: Option<Storage>, app_id: str, token: str) -> Option<User> needs { std.sys.Net, std.sys.Poll } {
+    let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return Option.None<User>,
+        .Some(s) => s,
+    }
+    let resolved = resolve_refresh_token(mut s, app_id, token)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    discard_storage_option(move old_storage)
+    resolved
 }
 
 priv fn ensure_app_loaded(mut storage: Option<Storage>, mut store: Store, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
@@ -228,7 +268,7 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
     }
 }
 
-priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value, event_id: str, auth_user: Option<User>, token_present: bool) -> HandleResult {
     if session.inited {
         return HandleResult {
             replies: [error_json(event_id, "init", "`init` has already run for this session.")],
@@ -244,9 +284,22 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
             peer_messages: [],
         }
     }
+    if token_present && auth_user.is_none() {
+        return HandleResult {
+            replies: [error_json(event_id, "init", "invalid refresh token")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let user_json = match auth_user.clone() {
+        .Some(user) => user_to_json(user)
+        .None => "null".clone()
+    }
     store.ensure_app(app_id.clone())
     session.app_id = app_id.clone()
     session.inited = true
+    session.user = auth_user.clone()
+    session.admin = false
     let attrs = match store.apps.lookup(app_id.clone()) {
         .Some(db) => attrs_json(db)
         .None => "[]"
@@ -258,7 +311,9 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
     json_escape_into(mut out, event_id)
     out.push_str(",\"auth\":{\"app\":{\"id\":")
     json_escape_into(mut out, app_id)
-    out.push_str("},\"user\":null,\"admin?\":true},\"attrs\":")
+    out.push_str("},\"user\":")
+    out.push_str(user_json)
+    out.push_str(",\"admin?\":false},\"attrs\":")
     out.push_str(attrs)
     out.push_str(",\"app-status\":{\"status\":\"active\"}}")
     HandleResult {

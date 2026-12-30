@@ -357,11 +357,13 @@ pub fn export_app(snapshot: AppSnapshot, config: BackupConfig, emit_entity: (str
     let ti: u64 = 0
     while ti < snapshot.triples.len() {
         let tr = snapshot.triples[ti]
-        let et = match attrs.lookup(tr.a.clone()) {
-            .Some(attr) => attr.forward.etype.clone(),
-            .None => "".clone(),
+        match attrs.lookup(tr.a.clone()) {
+            .Some(attr) => {
+                let et = attr.forward.etype.clone()
+                keys.push(BkpTripleKey { e: tr.e.clone(), et, a: tr.a.clone(), vj: tr.v.encode(), idx: ti })
+            }
+            .None => {}
         }
-        keys.push(BkpTripleKey { e: tr.e.clone(), et, a: tr.a.clone(), vj: tr.v.encode(), idx: ti })
         ti += 1
     }
     keys.sort_by { a, b => bkp_cmp_triple_key(a, b) }

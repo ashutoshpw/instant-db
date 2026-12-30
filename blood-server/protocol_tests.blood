@@ -1,5 +1,120 @@
 namespace instant_blood
 
+fn prt_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn prt_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn prt_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: prt_database_url() })?
+}
+
+fn prt_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn prt_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "test storage slot is empty" },
+    }
+}
+
+fn prt_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn prt_uuid(text: str) -> std.Uuid fails { StorageError } {
+    try { pg.decode_uuid(text)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+}
+
+fn prt_exec(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = prt_take(mut slot)?
+    defer prt_restore(mut slot, move s)
+    s.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn prt_create_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = prt_uuid(app_id)?
+    let creator = prt_uuid(SYSTEM_CREATOR.clone())?
+    let _ = prt_exec(mut slot, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'protocol-auth-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 741)?
+}
+
+fn prt_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { _ => return }
+    let _ = try { prt_exec(mut slot, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 742)?; true } catch { _ => false }
+}
+
+fn prt_seed_token(
+    mut slot: Option<Storage>,
+    app_id: str,
+    user_id: str,
+    token: str,
+    email: Option<str>,
+    user_type: str,
+    image_url: Option<str>,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = prt_take(mut slot)?
+    defer prt_restore(mut slot, move s)
+    if !create_app_user(mut s, app_id.clone(), user_id.clone(), email, user_type, image_url) {
+        fail StorageError.Codec { message: "failed to create app user" }
+    }
+    match create_refresh_token(mut s, app_id, user_id, token) {
+        .Some(_) => {}
+        .None => fail StorageError.Codec { message: "failed to create refresh token" },
+    }
+}
+
+fn prt_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn prt_expect_init_rejected(mut store: Store, mut session: Session, msg: str, raw_token: str, mut opt: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    let result = handle_message_with_storage(mut store, mut session, msg, 10, mut opt)
+    assert result.replies.len() == 1
+    assert result.refresh_app.is_none()
+    assert !result.replies[0].contains(raw_token)
+    assert !result.replies[0].contains("init-ok")
+    let reply = prt_json(result.replies[0].clone())
+    assert json_str_field(reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(reply.clone(), "message") == .Some("invalid refresh token".clone())
+    let original = json_get(reply, "original-event") ?? std.json.Value.Null
+    assert json_str_field(original, "op") == .Some("init".clone())
+    assert !session.inited
+    assert session.app_id == ""
+    assert session.user.is_none()
+    assert !session.admin
+
+    let q_res = handle_message_with_storage(mut store, mut session, r#"{"op":"add-query","client-event-id":"eq","q":{"goals":{}}}"#, 11, mut opt)
+    assert q_res.replies.len() == 1
+    assert q_res.refresh_app.is_none()
+    let q_reply = prt_json(q_res.replies[0].clone())
+    assert json_str_field(q_reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(q_reply.clone(), "message") == .Some("`init` has not run for this session.".clone())
+    let q_original = json_get(q_reply, "original-event") ?? std.json.Value.Null
+    assert json_str_field(q_original, "op") == .Some("add-query".clone())
+    assert session.queries.len() == 0
+
+    let tx_res = handle_message_with_storage(mut store, mut session, r#"{"op":"transact","client-event-id":"et","tx-steps":[]}"#, 12, mut opt)
+    assert tx_res.replies.len() == 1
+    assert tx_res.refresh_app.is_none()
+    let tx_reply = prt_json(tx_res.replies[0].clone())
+    assert json_str_field(tx_reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(tx_reply.clone(), "message") == .Some("`init` has not run for this session.".clone())
+    let tx_original = json_get(tx_reply, "original-event") ?? std.json.Value.Null
+    assert json_str_field(tx_original, "op") == .Some("transact".clone())
+}
+
 test "init creates an app and returns attrs" {
     let store = Store.new()
     let session = Session.new("sess-1")
@@ -33,6 +148,389 @@ test "refresh-ok includes subscribed query results" {
     assert refresh.len() == 1
     assert refresh[0].contains("refresh-ok")
     assert refresh[0].contains("live")
+}
+
+test "init without token emits null user and non-admin auth payload" {
+    let store = Store.new()
+    let session = Session.new("sess-anon")
+    let app_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    let msg = r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#
+    let result = handle_message(mut store, mut session, msg, 1)
+    assert result.replies.len() == 1
+    assert result.refresh_app.is_none()
+    assert session.inited
+    assert session.app_id == app_id
+    assert session.user.is_none()
+    assert !session.admin
+    assert !result.replies[0].contains("refresh_token")
+    assert !result.replies[0].contains("refresh-token")
+
+    let reply = prt_json(result.replies[0].clone())
+    assert json_str_field(reply.clone(), "op") == .Some("init-ok".clone())
+    assert json_str_field(reply.clone(), "session-id") == .Some("sess-anon".clone())
+    assert json_str_field(reply.clone(), "client-event-id") == .Some("e1".clone())
+    let auth = json_get(reply.clone(), "auth") ?? std.json.Value.Null
+    let app = json_get(auth.clone(), "app") ?? std.json.Value.Null
+    assert json_str_field(app, "id") == .Some(app_id.clone())
+    let user = json_get(auth.clone(), "user") ?? std.json.Value.Bool(true)
+    assert user.is_null()
+    let admin = json_get(auth, "admin?") ?? std.json.Value.Null
+    assert admin.as_bool() == .Some(false)
+    let attrs = json_get(reply, "attrs") ?? std.json.Value.Null
+    assert attrs.encode() == "[]"
+}
+
+test "init rejects supplied refresh token without storage and blocks queries" {
+    let store = Store.new()
+    let session = Session.new("sess-invalid")
+    let raw_token = "11111111-1111-2222-3333-444444444444"
+    let msg = "{\"op\":\"init\",\"app-id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"refresh-token\":\"${raw_token}\",\"client-event-id\":\"e1\"}"
+    let result = handle_message(mut store, mut session, msg, 1)
+    assert result.replies.len() == 1
+    assert result.refresh_app.is_none()
+    assert !result.replies[0].contains(raw_token)
+    assert !result.replies[0].contains("init-ok")
+    let reply = prt_json(result.replies[0].clone())
+    assert json_str_field(reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(reply.clone(), "message") == .Some("invalid refresh token".clone())
+    let original = json_get(reply, "original-event") ?? std.json.Value.Null
+    assert json_str_field(original, "op") == .Some("init".clone())
+    assert !session.inited
+    assert session.app_id == ""
+    assert session.user.is_none()
+    assert !session.admin
+    assert !store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+
+    let q = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"goals":{}}}"#, 2)
+    let q_reply = prt_json(q.replies[0].clone())
+    assert json_str_field(q_reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(q_reply.clone(), "message") == .Some("`init` has not run for this session.".clone())
+    let tx = handle_message(mut store, mut session, r#"{"op":"transact","client-event-id":"e3","tx-steps":[]}"#, 3)
+    let tx_reply = prt_json(tx.replies[0].clone())
+    assert json_str_field(tx_reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(tx_reply.clone(), "message") == .Some("`init` has not run for this session.".clone())
+    assert !store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+}
+
+test "repeat init is rejected and preserves session identity" {
+    let store = Store.new()
+    let session = Session.new("sess-repeat")
+    let app_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    let app_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    let first = handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+    assert first.replies[0].contains("init-ok")
+    let second = handle_message(mut store, mut session, r#"{"op":"init","app-id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","refresh-token":"11111111-1111-2222-3333-444444444444","client-event-id":"e2"}"#, 2)
+    assert second.replies.len() == 1
+    assert second.refresh_app.is_none()
+    assert !second.replies[0].contains("init-ok")
+    let reply = prt_json(second.replies[0].clone())
+    assert json_str_field(reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(reply.clone(), "message") == .Some("`init` has already run for this session.".clone())
+    let original = json_get(reply, "original-event") ?? std.json.Value.Null
+    assert json_str_field(original, "op") == .Some("init".clone())
+    assert session.inited
+    assert session.app_id == app_a
+    assert session.user.is_none()
+    assert !session.admin
+    assert store.apps.contains(app_a)
+    assert !store.apps.contains(app_b)
+}
+
+@tag("postgres")
+test "postgres init resolves guest and user tokens and emits compatible auth" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(prt_open_storage()?)
+        defer prt_close_opt(move opt)
+        let app_id = prt_new_uuid()?
+        defer prt_cleanup_app(mut opt, app_id.clone())
+        prt_create_app(mut opt, app_id.clone())?
+
+        let guest_id = prt_new_uuid()?
+        let guest_token = prt_new_uuid()?
+        prt_seed_token(mut opt, app_id.clone(), guest_id.clone(), guest_token.clone(), .None, "guest".clone(), .None)?
+
+        let user_id = prt_new_uuid()?
+        let user_token = prt_new_uuid()?
+        prt_seed_token(
+            mut opt,
+            app_id.clone(),
+            user_id.clone(),
+            user_token.clone(),
+            .Some("alice@example.com".clone()),
+            "user".clone(),
+            .Some("https://img.example/alice.png".clone()),
+        )?
+
+        let store = Store.new()
+        let guest_session = Session.new("sess-guest")
+        let guest_msg = "{\"op\":\"init\",\"app-id\":\"${app_id}\",\"refresh-token\":\"${guest_token}\",\"client-event-id\":\"e1\"}"
+        let guest_res = handle_message_with_storage(mut store, mut guest_session, guest_msg, 1, mut opt)
+        assert guest_res.replies.len() == 1
+        assert guest_res.refresh_app.is_none()
+        assert !guest_res.replies[0].contains(guest_token)
+        assert !guest_res.replies[0].contains("refresh_token")
+        let guest_reply = prt_json(guest_res.replies[0].clone())
+        assert json_str_field(guest_reply.clone(), "op") == .Some("init-ok".clone())
+        assert json_str_field(guest_reply.clone(), "session-id") == .Some("sess-guest".clone())
+        assert json_str_field(guest_reply.clone(), "client-event-id") == .Some("e1".clone())
+        let guest_auth = json_get(guest_reply, "auth") ?? std.json.Value.Null
+        let guest_app = json_get(guest_auth.clone(), "app") ?? std.json.Value.Null
+        assert json_str_field(guest_app, "id") == .Some(app_id.clone())
+        assert (json_get(guest_auth.clone(), "admin?") ?? std.json.Value.Null).as_bool() == .Some(false)
+        let guest_user = json_get(guest_auth, "user") ?? std.json.Value.Null
+        assert json_str_field(guest_user.clone(), "id") == .Some(guest_id.clone())
+        assert json_str_field(guest_user.clone(), "type") == .Some("guest".clone())
+        assert (json_get(guest_user.clone(), "isGuest") ?? std.json.Value.Null).as_bool() == .Some(true)
+        assert json_get(guest_user.clone(), "email").is_none()
+        assert json_get(guest_user.clone(), "imageURL").is_none()
+        assert json_get(guest_user.clone(), "refresh_token").is_none()
+        assert guest_session.inited
+        assert guest_session.app_id == app_id
+        assert !guest_session.admin
+        assert store.apps.contains(app_id.clone())
+        match guest_session.user.clone() {
+            .Some(u) => {
+                assert u.id == guest_id
+                assert u.type == "guest"
+                assert u.is_guest
+                assert u.email.is_none()
+                assert u.image_url.is_none()
+            }
+            .None => fail StorageError.Codec { message: "session did not record guest user" },
+        }
+
+        let user_session = Session.new("sess-user")
+        let user_msg = "{\"op\":\"init\",\"app-id\":\"${app_id}\",\"refresh-token\":\"${user_token}\",\"client-event-id\":\"e2\"}"
+        let user_res = handle_message_with_storage(mut store, mut user_session, user_msg, 2, mut opt)
+        assert user_res.replies.len() == 1
+        assert !user_res.replies[0].contains(user_token)
+        assert !user_res.replies[0].contains("refresh_token")
+        let user_reply = prt_json(user_res.replies[0].clone())
+        assert json_str_field(user_reply.clone(), "op") == .Some("init-ok".clone())
+        let user_auth = json_get(user_reply, "auth") ?? std.json.Value.Null
+        assert (json_get(user_auth.clone(), "admin?") ?? std.json.Value.Null).as_bool() == .Some(false)
+        let user_obj = json_get(user_auth, "user") ?? std.json.Value.Null
+        assert json_str_field(user_obj.clone(), "id") == .Some(user_id.clone())
+        assert json_str_field(user_obj.clone(), "email") == .Some("alice@example.com".clone())
+        assert json_str_field(user_obj.clone(), "imageURL") == .Some("https://img.example/alice.png".clone())
+        assert json_str_field(user_obj.clone(), "type") == .Some("user".clone())
+        assert (json_get(user_obj.clone(), "isGuest") ?? std.json.Value.Null).as_bool() == .Some(false)
+        assert json_get(user_obj, "refresh_token").is_none()
+        assert !user_session.admin
+        match user_session.user.clone() {
+            .Some(u) => {
+                assert u.id == user_id
+                assert u.type == "user"
+                assert !u.is_guest
+                assert u.email == Option.Some("alice@example.com".clone())
+                assert u.image_url == Option.Some("https://img.example/alice.png".clone())
+            }
+            .None => fail StorageError.Codec { message: "session did not record user" },
+        }
+
+        let anon_session = Session.new("sess-anon-pg")
+        let anon_msg = "{\"op\":\"init\",\"app-id\":\"${app_id}\",\"client-event-id\":\"e3\"}"
+        let anon_res = handle_message_with_storage(mut store, mut anon_session, anon_msg, 3, mut opt)
+        assert anon_res.replies.len() == 1
+        let anon_reply = prt_json(anon_res.replies[0].clone())
+        assert json_str_field(anon_reply.clone(), "op") == .Some("init-ok".clone())
+        let anon_auth = json_get(anon_reply, "auth") ?? std.json.Value.Null
+        assert (json_get(anon_auth.clone(), "user") ?? std.json.Value.Bool(true)).is_null()
+        assert (json_get(anon_auth, "admin?") ?? std.json.Value.Null).as_bool() == .Some(false)
+        assert anon_session.inited
+        assert anon_session.user.is_none()
+        assert !anon_session.admin
+    }
+}
+
+@tag("postgres")
+test "postgres init rejects unknown malformed cross-app and revoked tokens" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(prt_open_storage()?)
+        defer prt_close_opt(move opt)
+        let app_a = prt_new_uuid()?
+        let app_b = prt_new_uuid()?
+        defer prt_cleanup_app(mut opt, app_a.clone())
+        defer prt_cleanup_app(mut opt, app_b.clone())
+        prt_create_app(mut opt, app_a.clone())?
+        prt_create_app(mut opt, app_b.clone())?
+        let user_a = prt_new_uuid()?
+        let token_a = prt_new_uuid()?
+        prt_seed_token(mut opt, app_a.clone(), user_a.clone(), token_a.clone(), .None, "user".clone(), .None)?
+        let user_b = prt_new_uuid()?
+        let token_b = prt_new_uuid()?
+        prt_seed_token(mut opt, app_b.clone(), user_b.clone(), token_b.clone(), .None, "guest".clone(), .None)?
+
+        // Unknown but well-formed token.
+        let unknown_token = prt_new_uuid()?
+        let unknown_store = Store.new()
+        let unknown_session = Session.new("sess-unknown")
+        let unknown_msg = "{\"op\":\"init\",\"app-id\":\"${app_a}\",\"refresh-token\":\"${unknown_token}\",\"client-event-id\":\"e1\"}"
+        prt_expect_init_rejected(mut unknown_store, mut unknown_session, unknown_msg, unknown_token.clone(), mut opt)
+        assert !unknown_store.apps.contains(app_a.clone())
+
+        // Malformed token.
+        let malformed_store = Store.new()
+        let malformed_session = Session.new("sess-malformed")
+        let malformed_msg = "{\"op\":\"init\",\"app-id\":\"${app_a}\",\"refresh-token\":\"not-a-uuid\",\"client-event-id\":\"e2\"}"
+        prt_expect_init_rejected(mut malformed_store, mut malformed_session, malformed_msg, "not-a-uuid".clone(), mut opt)
+        assert !malformed_store.apps.contains(app_a.clone())
+
+        // Present but non-string token must also fail closed.
+        let nonstring_store = Store.new()
+        let nonstring_session = Session.new("sess-nonstring")
+        let nonstring_msg = "{\"op\":\"init\",\"app-id\":\"${app_a}\",\"refresh-token\":12345,\"client-event-id\":\"e3\"}"
+        prt_expect_init_rejected(mut nonstring_store, mut nonstring_session, nonstring_msg, "12345".clone(), mut opt)
+        assert !nonstring_store.apps.contains(app_a.clone())
+
+        // App A token must not authenticate app B.
+        let cross_store = Store.new()
+        let cross_session = Session.new("sess-cross")
+        let cross_msg = "{\"op\":\"init\",\"app-id\":\"${app_b}\",\"refresh-token\":\"${token_a}\",\"client-event-id\":\"e4\"}"
+        prt_expect_init_rejected(mut cross_store, mut cross_session, cross_msg, token_a.clone(), mut opt)
+        assert !cross_store.apps.contains(app_b.clone())
+
+        // App B token must not authenticate app A.
+        let cross_store_b = Store.new()
+        let cross_session_b = Session.new("sess-cross-b")
+        let cross_msg_b = "{\"op\":\"init\",\"app-id\":\"${app_a}\",\"refresh-token\":\"${token_b}\",\"client-event-id\":\"e5\"}"
+        prt_expect_init_rejected(mut cross_store_b, mut cross_session_b, cross_msg_b, token_b.clone(), mut opt)
+        assert !cross_store_b.apps.contains(app_a.clone())
+
+        // Revoke app A's token; it must not authenticate app A.
+        let aid = prt_uuid(app_a.clone())?
+        let deleted = prt_exec(mut opt, "DELETE FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(aid)], 743)?
+        assert deleted == 1
+        let revoked_store = Store.new()
+        let revoked_session = Session.new("sess-revoked")
+        let revoked_msg = "{\"op\":\"init\",\"app-id\":\"${app_a}\",\"refresh-token\":\"${token_a}\",\"client-event-id\":\"e6\"}"
+        prt_expect_init_rejected(mut revoked_store, mut revoked_session, revoked_msg, token_a.clone(), mut opt)
+        assert !revoked_store.apps.contains(app_a.clone())
+
+        // App B's token remains valid after app A revocation.
+        let valid_store = Store.new()
+        let valid_session = Session.new("sess-valid-b")
+        let valid_msg = "{\"op\":\"init\",\"app-id\":\"${app_b}\",\"refresh-token\":\"${token_b}\",\"client-event-id\":\"e7\"}"
+        let valid_res = handle_message_with_storage(mut valid_store, mut valid_session, valid_msg, 20, mut opt)
+        assert valid_res.replies[0].contains("init-ok")
+        assert valid_session.inited
+        match valid_session.user.clone() {
+            .Some(u) => assert u.id == user_b,
+            .None => fail StorageError.Codec { message: "valid app B token did not authenticate" },
+        }
+    }
+}
+
+@tag("postgres")
+test "postgres init keeps auth isolated per session and rejects repeat init" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(prt_open_storage()?)
+        defer prt_close_opt(move opt)
+        let app_a = prt_new_uuid()?
+        let app_b = prt_new_uuid()?
+        defer prt_cleanup_app(mut opt, app_a.clone())
+        defer prt_cleanup_app(mut opt, app_b.clone())
+        prt_create_app(mut opt, app_a.clone())?
+        prt_create_app(mut opt, app_b.clone())?
+
+        let guest_a = prt_new_uuid()?
+        let token_a = prt_new_uuid()?
+        prt_seed_token(mut opt, app_a.clone(), guest_a.clone(), token_a.clone(), .None, "guest".clone(), .None)?
+        let user_b = prt_new_uuid()?
+        let token_b = prt_new_uuid()?
+        prt_seed_token(
+            mut opt,
+            app_b.clone(),
+            user_b.clone(),
+            token_b.clone(),
+            .Some("bob@example.com".clone()),
+            "user".clone(),
+            .Some("https://img.example/bob.png".clone()),
+        )?
+
+        let store = Store.new()
+        let session_a = Session.new("sess-a")
+        let msg_a = "{\"op\":\"init\",\"app-id\":\"${app_a}\",\"refresh-token\":\"${token_a}\",\"client-event-id\":\"e1\"}"
+        let res_a = handle_message_with_storage(mut store, mut session_a, msg_a, 1, mut opt)
+        assert res_a.replies[0].contains("init-ok")
+        let session_b = Session.new("sess-b")
+        let msg_b = "{\"op\":\"init\",\"app-id\":\"${app_b}\",\"refresh-token\":\"${token_b}\",\"client-event-id\":\"e2\"}"
+        let res_b = handle_message_with_storage(mut store, mut session_b, msg_b, 2, mut opt)
+        assert res_b.replies[0].contains("init-ok")
+        let session_anon = Session.new("sess-none")
+        let msg_none = "{\"op\":\"init\",\"app-id\":\"${app_a}\",\"client-event-id\":\"e3\"}"
+        let res_none = handle_message_with_storage(mut store, mut session_anon, msg_none, 3, mut opt)
+        assert res_none.replies[0].contains("init-ok")
+
+        assert session_a.inited
+        assert session_a.app_id == app_a
+        assert !session_a.admin
+        match session_a.user.clone() {
+            .Some(u) => {
+                assert u.id == guest_a
+                assert u.type == "guest"
+                assert u.is_guest
+                assert u.email.is_none()
+            }
+            .None => fail StorageError.Codec { message: "session A missing guest user" },
+        }
+        assert session_b.inited
+        assert session_b.app_id == app_b
+        assert !session_b.admin
+        match session_b.user.clone() {
+            .Some(u) => {
+                assert u.id == user_b
+                assert u.type == "user"
+                assert !u.is_guest
+                assert u.email == Option.Some("bob@example.com".clone())
+                assert u.image_url == Option.Some("https://img.example/bob.png".clone())
+            }
+            .None => fail StorageError.Codec { message: "session B missing user" },
+        }
+        assert session_anon.inited
+        assert session_anon.app_id == app_a
+        assert session_anon.user.is_none()
+        assert !session_anon.admin
+
+        // Session A cannot switch to app B's authenticated identity on repeat init.
+        let repeat_msg = "{\"op\":\"init\",\"app-id\":\"${app_b}\",\"refresh-token\":\"${token_b}\",\"client-event-id\":\"e4\"}"
+        let repeat_res = handle_message_with_storage(mut store, mut session_a, repeat_msg, 4, mut opt)
+        assert repeat_res.replies.len() == 1
+        assert repeat_res.refresh_app.is_none()
+        assert !repeat_res.replies[0].contains("init-ok")
+        assert !repeat_res.replies[0].contains(token_b)
+        let repeat_reply = prt_json(repeat_res.replies[0].clone())
+        assert json_str_field(repeat_reply.clone(), "op") == .Some("error".clone())
+        assert json_str_field(repeat_reply.clone(), "message") == .Some("`init` has already run for this session.".clone())
+        let repeat_original = json_get(repeat_reply, "original-event") ?? std.json.Value.Null
+        assert json_str_field(repeat_original, "op") == .Some("init".clone())
+        assert session_a.app_id == app_a
+        assert !session_a.admin
+        match session_a.user.clone() {
+            .Some(u) => {
+                assert u.id == guest_a
+                assert u.is_guest
+            }
+            .None => fail StorageError.Codec { message: "repeat init cleared session A user" },
+        }
+
+        // A fresh connection has no inherited auth even for the same app.
+        let fresh_session = Session.new("sess-fresh")
+        assert !fresh_session.inited
+        assert fresh_session.user.is_none()
+        assert !fresh_session.admin
+        let fresh_msg = "{\"op\":\"init\",\"app-id\":\"${app_a}\",\"client-event-id\":\"e5\"}"
+        let fresh_res = handle_message_with_storage(mut store, mut fresh_session, fresh_msg, 5, mut opt)
+        assert fresh_res.replies[0].contains("init-ok")
+        assert fresh_session.inited
+        assert fresh_session.app_id == app_a
+        assert fresh_session.user.is_none()
+        assert !fresh_session.admin
+        let fresh_reply = prt_json(fresh_res.replies[0].clone())
+        let fresh_auth = json_get(fresh_reply, "auth") ?? std.json.Value.Null
+        assert (json_get(fresh_auth.clone(), "user") ?? std.json.Value.Bool(true)).is_null()
+        assert (json_get(fresh_auth, "admin?") ?? std.json.Value.Null).as_bool() == .Some(false)
+    }
 }
 
 test "query replies carry page-info inside data only when paginating" {
@@ -357,4 +855,78 @@ test "rooms are isolated by app and disconnect removes memberships and presence"
     assert restarted.rooms.rooms.len() == 0
     assert restarted.rooms.memberships.len() == 0
     assert !restarted.rooms.in_room("app-y", "same-id", "room")
+}
+
+@tag("postgres")
+test "postgres init and queries hide system refresh token attrs and triples" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(prt_open_storage()?)
+        defer prt_close_opt(move opt)
+        let app_id = prt_new_uuid()?
+        defer prt_cleanup_app(mut opt, app_id.clone())
+        prt_create_app(mut opt, app_id.clone())?
+
+        let user_id = prt_new_uuid()?
+        let token = prt_new_uuid()?
+        prt_seed_token(
+            mut opt,
+            app_id.clone(),
+            user_id.clone(),
+            token.clone(),
+            .Some("hidden@example.com".clone()),
+            "user".clone(),
+            .None,
+        )?
+
+        let store = Store.new()
+        let session = Session.new("sess-hidden")
+        let msg = "{\"op\":\"init\",\"app-id\":\"${app_id}\",\"refresh-token\":\"${token}\",\"client-event-id\":\"e1\"}"
+        let res = handle_message_with_storage(mut store, mut session, msg, 1, mut opt)
+        assert res.replies.len() == 1
+        assert res.replies[0].contains("init-ok")
+        assert !res.replies[0].contains(token)
+        let reply = prt_json(res.replies[0].clone())
+        let attrs = json_get(reply, "attrs") ?? std.json.Value.Null
+        assert attrs.is_array()
+        assert attrs.len() == 4
+        let saw_users_email = false
+        let i: u64 = 0
+        while i < attrs.len() {
+            let item = attrs.at(i) catch { NotFound {} => std.json.Value.Null }
+            let id = json_str_field(item.clone(), "id") ?? ""
+            let catalog = json_str_field(item, "catalog") ?? ""
+            assert catalog == "system"
+            assert id != SYSTEM_USER_REFRESH_TOKENS_ID_ATTR
+            assert id != SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR
+            assert id != SYSTEM_USER_REFRESH_TOKENS_USER_ATTR
+            if id == SYSTEM_USERS_EMAIL_ATTR { saw_users_email = true }
+            i += 1
+        }
+        assert saw_users_email
+        assert !res.replies[0].contains("hashedToken")
+        assert !res.replies[0].contains(r#"$userRefreshTokens"#)
+
+        let q_users = handle_message_with_storage(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"$users":{"$userRefreshTokens":{}}}}"#, 2, mut opt)
+        assert q_users.replies.len() == 1
+        assert q_users.replies[0].contains("add-query-ok")
+        assert q_users.replies[0].contains("hidden@example.com")
+        assert !q_users.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_ID_ATTR)
+        assert !q_users.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR)
+        assert !q_users.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_USER_ATTR)
+
+        let q_tokens = handle_message_with_storage(mut store, mut session, r#"{"op":"add-query","client-event-id":"e3","q":{"$userRefreshTokens":{}}}"#, 3, mut opt)
+        assert q_tokens.replies.len() == 1
+        assert q_tokens.replies[0].contains("add-query-ok")
+        assert q_tokens.replies[0].contains("\"join-rows\":[[]]")
+        assert !q_tokens.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_ID_ATTR)
+        assert !q_tokens.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR)
+        assert !q_tokens.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_USER_ATTR)
+
+        let refresh = refresh_messages(store, session)
+        assert refresh.len() == 1
+        assert refresh[0].contains("refresh-ok")
+        assert !refresh[0].contains(SYSTEM_USER_REFRESH_TOKENS_ID_ATTR)
+        assert !refresh[0].contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR)
+        assert !refresh[0].contains(SYSTEM_USER_REFRESH_TOKENS_USER_ATTR)
+    }
 }

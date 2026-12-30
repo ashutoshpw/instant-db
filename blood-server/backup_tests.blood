@@ -187,6 +187,88 @@ test "backup export streams sorted entities and config schema" {
     assert (json_str_field(rev, "has") ?? "") == "one"
 }
 
+test "backup export includes auth triples and excludes other app triples" {
+    let a_email = Attr {
+        id: SYSTEM_USERS_EMAIL_ATTR.clone(),
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: SYSTEM_USERS_EMAIL_IDENT.clone(), etype: SYSTEM_USERS_ETYPE.clone(), label: "email".clone() },
+        reverse: .None,
+        unique: false,
+        index: true,
+        required: false,
+        inferred_types: [],
+    }
+    let a_hashed_token = Attr {
+        id: SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone(),
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_IDENT.clone(), etype: SYSTEM_USER_REFRESH_TOKENS_ETYPE.clone(), label: "hashedToken".clone() },
+        reverse: .None,
+        unique: false,
+        index: true,
+        required: false,
+        inferred_types: [],
+    }
+
+    let snapshot = AppSnapshot {
+        app_id: "app-1".clone(),
+        attrs: [a_email.clone(), a_hashed_token.clone()],
+        triples: [
+            Triple { e: "user-entity".clone(), a: SYSTEM_USERS_EMAIL_ATTR.clone(), v: bkp_json("\"user@example.com\""), t: 1 },
+            Triple { e: "rt-entity".clone(), a: SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone(), v: bkp_json("\"hash-1\""), t: 1 },
+            Triple { e: "other-entity".clone(), a: "other-app-attr".clone(), v: bkp_json("\"other@example.com\""), t: 1 },
+        ],
+        tx_id: 5,
+    }
+
+    let config = BackupConfig {
+        app_id: "app-1".clone(),
+        backup_id: "backup-1".clone(),
+        title: "Auth Backup".clone(),
+        description: "Auth backup".clone(),
+        backup_at: "2026-01-01T00:00:00Z".clone(),
+        isn: "isn-1".clone(),
+        entity_created_at: Map.new(),
+    }
+
+    let lines: Vec<str> = []
+    let etypes: Vec<str> = []
+    let configs: Vec<str> = []
+    let summary = export_app(snapshot, config, { line, etype => {
+        lines.push(line.clone())
+        etypes.push(etype.clone())
+    } }, { cfg => {
+        configs.push(cfg.clone())
+    } })
+
+    assert summary.entity_count == 2
+    assert summary.triple_count == 2
+    assert lines.len() == 2
+    assert etypes.len() == 2
+    assert configs.len() == 1
+    assert etypes[0] == SYSTEM_USER_REFRESH_TOKENS_ETYPE
+    assert etypes[1] == SYSTEM_USERS_ETYPE
+
+    let rt = bkp_json(lines[0])
+    let user = bkp_json(lines[1])
+    assert !(rt is .Null)
+    assert !(user is .Null)
+    let rt_entity = json_get(rt, "entity") ?? std.json.Value.Null
+    let user_entity = json_get(user, "entity") ?? std.json.Value.Null
+    assert (json_str_field(rt_entity, "hashedToken") ?? "") == "hash-1"
+    assert (json_str_field(user_entity, "email") ?? "") == "user@example.com"
+
+    let all_lines = "${lines[0]}${lines[1]}"
+    assert !all_lines.contains("other-entity".clone())
+    assert !all_lines.contains("other@example.com".clone())
+
+    let cv = bkp_json(configs[0])
+    let counts = json_get(cv, "counts") ?? std.json.Value.Null
+    assert counts.encode() == "{\"$$userRefreshTokens\":1,\"$$users\":1}"
+    assert (json_get(cv, "tripleCount") ?? std.json.Value.Null).encode() == "2"
+}
+
 @tag("postgres")
 test "postgres backup export loads app emits config and matches schema columns" {
     provide { std.sys.Host } {

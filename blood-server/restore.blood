@@ -199,6 +199,81 @@ pub fn parse_restore_schema(config_json: str) -> RestoreSchema needs { std.sys.R
     RestoreSchema { title, attrs, id_attrs, triple_count }
 }
 
+priv fn rst_normalize_catalog_attr(move attr: Attr) -> Attr {
+    if attr.value_type is .Blob {
+        let et = attr.forward.etype.clone()
+        let label = attr.forward.label.clone()
+        if et == SYSTEM_USERS_ETYPE && label == "id".clone() {
+            attr.id = SYSTEM_USERS_ID_ATTR.clone()
+            attr.forward.id = SYSTEM_USERS_ID_IDENT.clone()
+        } else if et == SYSTEM_USERS_ETYPE && label == "email".clone() {
+            attr.id = SYSTEM_USERS_EMAIL_ATTR.clone()
+            attr.forward.id = SYSTEM_USERS_EMAIL_IDENT.clone()
+        } else if et == SYSTEM_USERS_ETYPE && label == "type".clone() {
+            attr.id = SYSTEM_USERS_TYPE_ATTR.clone()
+            attr.forward.id = SYSTEM_USERS_TYPE_IDENT.clone()
+        } else if et == SYSTEM_USERS_ETYPE && label == "imageURL".clone() {
+            attr.id = SYSTEM_USERS_IMAGE_URL_ATTR.clone()
+            attr.forward.id = SYSTEM_USERS_IMAGE_URL_IDENT.clone()
+        } else if et == SYSTEM_USER_REFRESH_TOKENS_ETYPE && label == "id".clone() {
+            attr.id = SYSTEM_USER_REFRESH_TOKENS_ID_ATTR.clone()
+            attr.forward.id = SYSTEM_USER_REFRESH_TOKENS_ID_IDENT.clone()
+        } else if et == SYSTEM_USER_REFRESH_TOKENS_ETYPE && label == "hashedToken".clone() {
+            attr.id = SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone()
+            attr.forward.id = SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_IDENT.clone()
+        }
+    } else {
+        let reverse_matches = match attr.reverse.clone() {
+            .Some(rev) => rev.etype == SYSTEM_USERS_ETYPE && rev.label == "$$userRefreshTokens".clone(),
+            .None => false,
+        }
+        let is_system_ref = attr.forward.etype == SYSTEM_USER_REFRESH_TOKENS_ETYPE
+            && attr.forward.label == "$$user".clone()
+            && reverse_matches
+        if is_system_ref {
+            attr.id = SYSTEM_USER_REFRESH_TOKENS_USER_ATTR.clone()
+            attr.forward.id = SYSTEM_USER_REFRESH_TOKENS_USER_IDENT.clone()
+            match attr.reverse.clone() {
+                .Some(rev) => {
+                    attr.reverse = Option.Some(Ident {
+                        id: SYSTEM_USERS_REFRESH_TOKENS_IDENT.clone(),
+                        etype: rev.etype,
+                        label: rev.label,
+                    })
+                }
+                .None => {}
+            }
+        }
+    }
+    attr
+}
+
+// Auth catalog attributes live once in the shared system catalog app. Backup
+// configs describe them as ordinary schema entries, so rewrite those entries
+// to their deterministic system ids and let restore_app skip re-inserting them
+// into the destination app.
+priv fn rst_normalize_system_catalog(move schema: RestoreSchema) -> RestoreSchema {
+    let i: u64 = 0
+    while i < schema.attrs.len() {
+        let attr = schema.attrs[i].clone()
+        schema.attrs[i] = rst_normalize_catalog_attr(move attr)
+        i += 1
+    }
+    match schema.id_attrs.lookup(SYSTEM_USERS_ETYPE.clone()) {
+        .Some(_) => {
+            schema.id_attrs.insert(SYSTEM_USERS_ETYPE.clone(), SYSTEM_USERS_ID_ATTR.clone())
+        }
+        .None => {}
+    }
+    match schema.id_attrs.lookup(SYSTEM_USER_REFRESH_TOKENS_ETYPE.clone()) {
+        .Some(_) => {
+            schema.id_attrs.insert(SYSTEM_USER_REFRESH_TOKENS_ETYPE.clone(), SYSTEM_USER_REFRESH_TOKENS_ID_ATTR.clone())
+        }
+        .None => {}
+    }
+    schema
+}
+
 pub struct RestoreRequest {
     pub config: RestoreConfig,
     pub config_json: str,
@@ -356,7 +431,7 @@ priv fn rst_insert_triples(mut c: pg.Conn, app_id: str, triples: Vec<RestoreTrip
             params.push(pg.Param.text(std.text.show((i + 1).to_i64())))
             i += 1
         }
-        sql_bytes.push_str(") AS u(e,a,v,ms,t) JOIN attrs a ON a.app_id=$1 AND a.id=u.a::uuid AND a.deletion_marked_at IS NULL")
+        sql_bytes.push_str(") AS u(e,a,v,ms,t) JOIN attrs a ON a.id=u.a::uuid AND (a.app_id=$1 OR a.app_id='${SYSTEM_CATALOG_APP}'::uuid) AND a.deletion_marked_at IS NULL")
         let sql = try { sql_bytes.to_str()? } catch { e => fail pg.Error.Protocol(std.text.show(e)) }
         let n = c.exec(sql, params, 620, .Auto)?
         total += n
@@ -366,7 +441,8 @@ priv fn rst_insert_triples(mut c: pg.Conn, app_id: str, triples: Vec<RestoreTrip
 }
 
 pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { RestoreError } {
-    let schema = parse_restore_schema(req.config_json.clone())?
+    let parsed = parse_restore_schema(req.config_json.clone())?
+    let schema = rst_normalize_system_catalog(move parsed)
     let aid = pg.decode_uuid(req.config.app_id.clone()) catch { e => fail .InvalidConfig { message: "invalid app_id: ${std.text.show(e)}" } }
     let cid = pg.decode_uuid(req.config.creator_id.clone()) catch { e => fail .InvalidConfig { message: "invalid creator_id: ${std.text.show(e)}" } }
 
@@ -445,6 +521,7 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
         let summary = storage.conn.tx(|mut c: pg.Conn| -> RestoreSummary {
             let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3)", [pg.Param.uuid(aid), pg.Param.uuid(cid), pg.Param.text(req.config.title.clone())], 610, .Auto)?
             for attr in schema.attrs {
+                if is_system_catalog_attr_id(attr.id.clone()) { continue }
                 let au = pg.decode_uuid(attr.id.clone())?
                 let fi = pg.decode_uuid(attr.forward.id.clone())?
                 let vt = if attr.value_type is .Ref { "ref" } else { "blob" }

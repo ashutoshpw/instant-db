@@ -104,6 +104,7 @@ priv fn row_optional_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fail
 // optional filters/columns are only referenced when present.
 pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
     let aid = try { pg.decode_uuid(app_id)? } catch { e => fail .Codec { message: std.text.show(e) } }
+    let catalog_aid = try { pg.decode_uuid(SYSTEM_CATALOG_APP)? } catch { e => fail .Codec { message: std.text.show(e) } }
     let app_rows = storage.conn.query("SELECT id FROM apps WHERE id=$1 LIMIT 1", [pg.Param.uuid(aid)], 101, .Auto) catch { e => fail sql_error(e) }
     if app_rows.rows.len() == 0 { return .None }
 
@@ -124,7 +125,7 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
         has_transactions = row_text(row, 4)? == "t"
     }
 
-    let ident_rows = storage.conn.query("SELECT id,attr_id,etype,label FROM idents WHERE app_id=$1 ORDER BY attr_id,id", [pg.Param.uuid(aid)], 103, .Auto) catch { e => fail sql_error(e) }
+    let ident_rows = storage.conn.query("SELECT id,attr_id,etype,label FROM idents WHERE app_id=$1 OR app_id=$2 ORDER BY attr_id,id", [pg.Param.uuid(aid), pg.Param.uuid(catalog_aid)], 103, .Auto) catch { e => fail sql_error(e) }
     let idents: Map<str, Ident> = Map.new()
     for row in ident_rows.rows {
         let iid = uuid_text(row_text(row, 0)?)?
@@ -135,12 +136,12 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
 
     let required_expr = if has_required { "COALESCE(is_required,false)" } else { "false" }
     let attr_filter = if has_attr_deletion { " AND deletion_marked_at IS NULL" } else { "" }
-    let attr_sql = "SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,${required_expr} FROM attrs WHERE app_id=$1${attr_filter} ORDER BY id LIMIT $2::bigint OFFSET $3::bigint"
+    let attr_sql = "SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,${required_expr} FROM attrs WHERE (app_id=$1 OR app_id=$2)${attr_filter} ORDER BY id LIMIT $3::bigint OFFSET $4::bigint"
     let attrs: Vec<Attr> = []
     let attr_offset: i64 = 0
     let attr_done = false
     while !attr_done {
-        let attr_rows = storage.conn.query(attr_sql, [pg.Param.uuid(aid), pg.Param.text("500"), pg.Param.text(std.text.show(attr_offset))], 104, .Auto) catch { e => fail sql_error(e) }
+        let attr_rows = storage.conn.query(attr_sql, [pg.Param.uuid(aid), pg.Param.uuid(catalog_aid), pg.Param.text("500"), pg.Param.text(std.text.show(attr_offset))], 104, .Auto) catch { e => fail sql_error(e) }
         let page_len = attr_rows.rows.len()
         for row in attr_rows.rows {
             let id = uuid_text(row_text(row, 0)?)?
@@ -168,14 +169,20 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
 
     let triple_t_expr = if has_triple_t { "COALESCE(tr.t,0)" } else { "0::bigint" }
     let triple_filter = if has_triple_deletion { " AND NOT tr.deletion" } else { "" }
-    let attr_join_filter = if has_attr_deletion { " AND EXISTS(SELECT 1 FROM attrs a WHERE a.app_id=tr.app_id AND a.id=tr.attr_id AND a.deletion_marked_at IS NULL)" } else { "" }
-    let triple_sql = "SELECT tr.entity_id,tr.attr_id,tr.value,${triple_t_expr} FROM triples tr WHERE tr.app_id=$1${triple_filter}${attr_join_filter} ORDER BY tr.entity_id,tr.attr_id,tr.value_md5 LIMIT $2::bigint OFFSET $3::bigint"
+    let attr_join_filter = if has_attr_deletion { " AND EXISTS(SELECT 1 FROM attrs a WHERE (a.app_id=tr.app_id OR a.app_id=$2) AND a.id=tr.attr_id AND a.deletion_marked_at IS NULL)" } else { "" }
+    let triple_limit = if has_attr_deletion { "$3::bigint OFFSET $4::bigint" } else { "$2::bigint OFFSET $3::bigint" }
+    let triple_sql = "SELECT tr.entity_id,tr.attr_id,tr.value,${triple_t_expr} FROM triples tr WHERE tr.app_id=$1${triple_filter}${attr_join_filter} ORDER BY tr.entity_id,tr.attr_id,tr.value_md5 LIMIT ${triple_limit}"
     let triples: Vec<Triple> = []
     let max_t: i64 = 0
     let triple_offset: i64 = 0
     let triple_done = false
     while !triple_done {
-        let triple_rows = storage.conn.query(triple_sql, [pg.Param.uuid(aid), pg.Param.text("500"), pg.Param.text(std.text.show(triple_offset))], 105, .Auto) catch { e => fail sql_error(e) }
+        let triple_params: Vec<pg.Param> = if has_attr_deletion {
+            [pg.Param.uuid(aid), pg.Param.uuid(catalog_aid), pg.Param.text("500"), pg.Param.text(std.text.show(triple_offset))]
+        } else {
+            [pg.Param.uuid(aid), pg.Param.text("500"), pg.Param.text(std.text.show(triple_offset))]
+        }
+        let triple_rows = storage.conn.query(triple_sql, triple_params, 105, .Auto) catch { e => fail sql_error(e) }
         let page_len = triple_rows.rows.len()
         for row in triple_rows.rows {
             let t_text = row_text(row, 3)?

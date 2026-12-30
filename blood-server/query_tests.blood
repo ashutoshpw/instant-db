@@ -560,6 +560,62 @@ test "page info reports cursors and page flags for root pagination" {
     assert last_pi.has_previous_page
 }
 
+fn hidden_test_attr(id: str, etype: str, label: str, ident_id: str, value_type: ValueType) -> Attr {
+    Attr {
+        id: id.clone(),
+        value_type,
+        cardinality: .One,
+        forward: Ident { id: ident_id.clone(), etype: etype.clone(), label: label.clone() },
+        reverse: Option.None<Ident>,
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    }
+}
+
+fn has_triple_attr(triples: Vec<Triple>, attr_id: str) -> bool {
+    for t in triples {
+        if t.a == attr_id { return true }
+    }
+    false
+}
+
+test "eval_query hides user refresh token attrs and triples" {
+    let db = seed_goals()
+    db.put_attr(hidden_test_attr(
+        SYSTEM_USER_REFRESH_TOKENS_ID_ATTR.clone(),
+        r#"$userRefreshTokens"#.clone(),
+        "id".clone(),
+        SYSTEM_USER_REFRESH_TOKENS_ID_IDENT.clone(),
+        .Blob,
+    ))
+    db.put_attr(hidden_test_attr(
+        SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone(),
+        r#"$userRefreshTokens"#.clone(),
+        "hashedToken".clone(),
+        SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_IDENT.clone(),
+        .Blob,
+    ))
+    db.put_attr(hidden_test_attr(
+        SYSTEM_USER_REFRESH_TOKENS_USER_ATTR.clone(),
+        r#"$userRefreshTokens"#.clone(),
+        r#"$user"#.clone(),
+        SYSTEM_USER_REFRESH_TOKENS_USER_IDENT.clone(),
+        .Ref,
+    ))
+    db.add_triple("rt1", SYSTEM_USER_REFRESH_TOKENS_ID_ATTR.clone(), parse_json("\"rt1\""), 100) ?? ()
+    db.add_triple("rt1", SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone(), parse_json("\"secret-hash\""), 101) ?? ()
+    db.add_triple("rt1", SYSTEM_USER_REFRESH_TOKENS_USER_ATTR.clone(), parse_json("\"u1\""), 102) ?? ()
+
+    let goals = eval_query(db.clone(), parse_json(r#"{"goals":{}}"#))?
+    assert has_title(goals.clone(), "ship")
+    assert !has_triple_attr(goals, SYSTEM_USER_REFRESH_TOKENS_ID_ATTR.clone())
+
+    let tokens = eval_query(db, parse_json(r#"{"$userRefreshTokens":{}}"#))?
+    assert tokens.len() == 0
+}
+
 test "cursor options validate shapes types and inclusive booleans" {
     let db = seed_query_options()
     assert query_fails_with(
