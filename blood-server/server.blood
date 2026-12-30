@@ -368,10 +368,11 @@ priv fn queue_http_json(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) 
 // with the stored Content-Type and an optional Content-Disposition header.
 priv fn queue_http_bytes(mut conns: Vec<Conn>, idx: u64, status: u64, content_type: str, content_disposition: Option<str>, body: [u8]) {
     let reason = http_reason(status)
+    let safe_content_type = http_strip_header_ctl(content_type)
     let out = std.bytes.Bytes.new()
-    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: ${content_type}\r\n")
+    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: ${safe_content_type}\r\n")
     match content_disposition {
-        .Some(cd) => out.push_str("Content-Disposition: ${cd}\r\n"),
+        .Some(cd) => out.push_str("Content-Disposition: ${http_strip_header_ctl(cd)}\r\n"),
         .None => {},
     }
     out.push_str("Content-Length: ")
@@ -379,6 +380,23 @@ priv fn queue_http_bytes(mut conns: Vec<Conn>, idx: u64, status: u64, content_ty
     out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     out.push_bytes(body)
     conns[idx].outbuf.push_bytes(out.view_of())
+}
+
+// Defense in depth against directly-poisoned stored metadata: strip CR, LF
+// and NUL from a stored header value before it reaches the response head, so
+// the database can never emit a forged header line even if an upload-time
+// check was bypassed.
+priv fn http_strip_header_ctl(value: str) -> str {
+    let raw = std.bytes.of_str(value)
+    let clean = std.bytes.Bytes.new()
+    for b in raw {
+        let is_ctl = b == 13u8 || b == 10u8 || b == 0u8
+        if !is_ctl {
+            clean.push_bytes([b])
+        }
+    }
+    let stripped = std.bytes.to_str(clean.view_of()) catch { _ => value }
+    stripped
 }
 
 priv fn http_reason(status: u64) -> str {

@@ -327,3 +327,91 @@ test "postgres storage delete removes file entity and blob with idempotent missi
         assert del_guest.status == 403
     }
 }
+
+@tag("postgres")
+test "postgres storage rejects CR-LF-NUL stored headers at upload and strips them at serve; guest upload denied 403" {
+    provide { std.sys.Host } {
+        let storage = sft_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = sft_new_uuid()?
+        defer sft_cleanup_app(mut storage, app_id.clone())
+        let user_id = sft_new_uuid()?
+        let guest_id = sft_new_uuid()?
+        let aid = pg.decode_uuid(app_id.clone())?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let _ = sft_q_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'files-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 741)?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
+        let token = "46799aab-7777-4888-9ddd-eeeeeeee0001"
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+        assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
+        let guest_token = "46799aab-7777-4888-9ddd-eeeeeeee0002"
+        assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
+
+        // Guest session: authenticated but denied by the storage policy
+        // (403, matching the guest download/delete denials; only the
+        // missing/invalid-token path stays 401).
+        let guest_body = std.bytes.Bytes.new()
+        guest_body.push_str("nope")
+        let guest_up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${guest_token}\r\npath: test/guest-upload.txt\r\ncontent-length: 4\r\n\r\n"
+        let guest_up = storage_upload_response(mut storage, guest_up_head, guest_body.view_of())
+        assert guest_up.status == 403
+        assert guest_up.body == "{\"error\":{\"message\":\"Unauthorized\"}}"
+
+        // A stored Content-Disposition with an interior bare LF would forge
+        // an extra header line on every download: the upload is rejected
+        // with 400 and nothing is persisted.
+        let evil_body = std.bytes.Bytes.new()
+        evil_body.push_str("evil")
+        let evil_up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/evil-header.txt\r\ncontent-disposition: attachment; filename=\"x.txt\"\nX-Injected: yes\r\ncontent-length: 4\r\n\r\n"
+        let evil_up = storage_upload_response(mut storage, evil_up_head, evil_body.view_of())
+        assert evil_up.status == 400
+        assert evil_up.body == "{\"error\":{\"message\":\"Invalid header characters in content-type or content-disposition\"}}"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 742)? == "0"
+
+        // Clean upload whose stored headers are then poisoned directly in
+        // the database (simulating a check bypass): the download response
+        // head must contain no injected header line.
+        let body = std.bytes.Bytes.new()
+        body.push_str("clean")
+        let up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: test/poison-me.txt\r\ncontent-type: text/plain\r\ncontent-disposition: attachment; filename=\"a.txt\"\r\ncontent-length: 5\r\n\r\n"
+        let up = storage_upload_response(mut storage, up_head, body.view_of())
+        assert up.status == 200
+        let parsed = std.json.Value.parse(up.body) catch { _ => std.json.Value.Null }
+        let data = json_get(parsed.clone(), "data") ?? std.json.Value.Null
+        let entity_id = json_str_field(data, "id") ?? ""
+        let location_id = json_str_field(data, "location-id") ?? ""
+        assert location_id.len() == 36
+        let entity_uuid = pg.decode_uuid(entity_id.clone())?
+        let poisoned_cd = "attachment; filename=\"a.txt\"\r\nX-Injected: yes"
+        let _ = sft_q_exec(mut storage, "UPDATE triples SET value=to_jsonb($1::text) WHERE app_id=$2::uuid AND entity_id=$3::uuid AND attr_id='${SYSTEM_FILES_CONTENT_DISPOSITION_ATTR}'::uuid", [pg.Param.text(poisoned_cd.clone()), pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 743)?
+        let poisoned_ct = "text/plain\r\nX-Evil: 1"
+        let _ = sft_q_exec(mut storage, "UPDATE triples SET value=to_jsonb($1::text) WHERE app_id=$2::uuid AND entity_id=$3::uuid AND attr_id='${SYSTEM_FILES_CONTENT_TYPE_ATTR}'::uuid", [pg.Param.text(poisoned_ct.clone()), pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 744)?
+
+        let target = "/storage/${app_id}/${location_id}"
+        let dl_head = "GET ${target} HTTP/1.1\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let dl = storage_download_response(mut storage, dl_head, target)
+        assert dl.status == 200
+        assert dl.content_type == poisoned_ct
+        let dl_status = dl.status
+        let dl_ct = dl.content_type
+        let got_cd = match dl.content_disposition { .Some(v) => v.clone(), .None => "".clone() }
+        assert got_cd == poisoned_cd
+
+        // The queued response head strips CR/LF/NUL from stored values, so
+        // the poisoned metadata cannot forge a header line.
+        let conns: Vec<Conn> = [Conn { raw: 0, token: 0, inbuf: std.bytes.Bytes.new(), outbuf: std.bytes.Bytes.new(), upgraded: false, session: Session.new("sft-head".clone()), closed: false, cleaned: false }]
+        let dl_cd_opt = dl.content_disposition
+        queue_http_bytes(mut conns, 0, dl_status, dl_ct, dl_cd_opt, dl.body.view_of())
+        let head_text = std.bytes.to_str(conns[0].outbuf.view_of()) catch { _ => "" }
+        let lines = head_text.split("\r\n")
+        assert lines.len() == 8
+        assert lines[0] == "HTTP/1.1 200 OK"
+        assert lines[1] == "Content-Type: text/plainX-Evil: 1"
+        assert lines[2] == "Content-Disposition: attachment; filename=\"a.txt\"X-Injected: yes"
+        assert lines[3] == "Content-Length: 5"
+        assert lines[4] == "Connection: close"
+        assert lines[5] == "Access-Control-Allow-Origin: *"
+        assert lines[6] == ""
+        assert lines[7] == "clean"
+    }
+}

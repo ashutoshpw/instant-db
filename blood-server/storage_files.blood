@@ -304,12 +304,23 @@ priv fn file_upload_core(mut storage: Storage, head: str, body: [u8]) -> UploadO
     }
     // 4. Path: `path` header, `filename` header, then `filename` query param.
     let path = file_request_path(head, target)?
-    // 5. Policy: deny-by-default; anonymous callers are rejected.
+    // 5. Policy: deny-by-default; anonymous callers are rejected. Policy
+    //    denials are 403 (matching download/delete); only missing or invalid
+    //    credentials above are 401.
     if !storage_files_policy(app_id, "create", Option.Some(user), path) {
-        fail FileApiError.Unauthorized
+        fail FileApiError.Forbidden { message: "Unauthorized" }
     }
     let content_type = file_coerce_content_type(head)
     let content_disposition = file_coerce_content_disposition(head)
+    // Stored Content-Type/Content-Disposition values are interpolated
+    // verbatim into every download response head; reject uploads whose
+    // values carry CR, LF or NUL so a single request cannot persist a
+    // forged header line (header injection, CWE-113).
+    let ct_has_ctl = match content_type { .Some(v) => file_header_has_ctl(v), .None => false }
+    let cd_has_ctl = match content_disposition { .Some(v) => file_header_has_ctl(v), .None => false }
+    if ct_has_ctl || cd_has_ctl {
+        fail FileApiError.BadRequest { message: "Invalid header characters in content-type or content-disposition" }
+    }
     // 6. Allocate ids and store the blob (upstream S3 upload).
     let entity = std.Uuid.v4() catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
     let location = std.Uuid.v4() catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
@@ -500,6 +511,20 @@ priv fn file_coerce_content_disposition(head: str) -> Option<str> {
         return Option.None<str>
     }
     Option.Some(trimmed)
+}
+
+// A stored header value must not contain CR, LF or NUL: CR/LF would forge
+// additional header lines in the download response head (CWE-113) and NUL
+// would truncate it. Upload rejects such values outright.
+priv fn file_header_has_ctl(value: str) -> bool {
+    let raw = std.bytes.of_str(value)
+    for b in raw {
+        let is_ctl = b == 13u8 || b == 10u8 || b == 0u8
+        if is_ctl {
+            return true
+        }
+    }
+    false
 }
 
 // Upstream http-util/coerce-bearer-token: split on "Bearer ", keep the last
