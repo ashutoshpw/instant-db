@@ -82,6 +82,9 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
     if op == "resync-table" {
         return handle_resync_table(mut store, session, parsed, event_id)
     }
+    if op == "remove-sync" {
+        return handle_remove_sync(mut store, session, parsed, event_id)
+    }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
     }
@@ -201,6 +204,11 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
             }
         }
         return handle_resync_table(mut store, session, parsed, event_id)
+    }
+    if op == "remove-sync" {
+        // Registry-only op: no storage load needed. Teardown takes effect
+        // immediately for the commit-driven push loop and resync-table.
+        return handle_remove_sync(mut store, session, parsed, event_id)
     }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
@@ -1211,5 +1219,69 @@ pub fn handle_resync_table(mut store: Store, session: Session, msg: std.json.Val
                 peer_messages: [],
             }
         }
+    }
+}
+
+// remove-sync: `keep-subscription: false` tears the subscription down — the
+// registry entry is dropped, so the commit-driven push loop stops delivering
+// sync-update-triples for it and the minted token no longer authorizes
+// resync-table. `keep-subscription: true` keeps tracking: the subscription
+// stays registered, pushes continue, and the token stays valid for a later
+// resync-table. The sync-table client contract defines no reply frame for
+// this op, so success returns no replies; failures use the standard error
+// shape keyed by the client-event-id, each with its own distinct message.
+pub fn handle_remove_sync(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    if !session.admin {
+        return HandleResult {
+            replies: [error_json(event_id, "remove-sync", "remove-sync is currently supported for admins only.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let sub_id = json_str_field(msg.clone(), "subscription-id") ?? ""
+    if sub_id.len() == 0 {
+        return HandleResult {
+            replies: [error_json(event_id, "remove-sync", "`remove-sync` requires the subscription id minted by start-sync.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let keep_v = json_get(msg.clone(), "keep-subscription") ?? std.json.Value.Null
+    let keep: bool = match keep_v.as_bool() {
+        .Some(b) => b,
+        .None => {
+            return HandleResult {
+                replies: [error_json(event_id, "remove-sync", "`remove-sync` requires a boolean `keep-subscription` flag.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    match store.sync_subs.lookup(sub_id.clone()) {
+        .Some(sub) => {
+            let sub_app = sub.app_id.clone()
+            if sub_app != session.app_id {
+                return HandleResult {
+                    replies: [error_json(event_id, "remove-sync", "`remove-sync` requires a subscription id minted by start-sync for this app.")],
+                    refresh_app: Option.None<str>,
+                    peer_messages: [],
+                }
+            }
+            if !keep {
+                store.sync_subs.remove(sub_id.clone())
+            }
+        }
+        .None => {
+            return HandleResult {
+                replies: [error_json(event_id, "remove-sync", "`remove-sync` requires a subscription id minted by start-sync for this app.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    HandleResult {
+        replies: [],
+        refresh_app: Option.None<str>,
+        peer_messages: [],
     }
 }
