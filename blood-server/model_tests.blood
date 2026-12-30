@@ -104,6 +104,20 @@ test "lookup refs resolve through unique attributes" {
     assert eid == "u1"
 }
 
+test "lookup refs reject non-unique attributes" {
+    let db = AppDb.new("app")
+    db.put_attr(move sample_title_attr())
+    let lookup = std.json.Value.parse(r#"["attr-title","ship"]"#)?
+    let message = try {
+        let _eid = resolve_lookup(db, lookup)?
+        ""
+    } catch {
+        ModelError.BadLookup { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert message.contains("not a unique attribute")
+}
+
 test "delete entity removes outbound triples and inbound refs" {
     let db = AppDb.new("app")
     db.put_attr(move sample_id_attr())

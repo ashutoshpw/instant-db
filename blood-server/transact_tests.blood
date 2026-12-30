@@ -484,3 +484,53 @@ test "links to missing lookups are rejected" {
     assert db.values_for("g1", "gowner").len() == 0
 }
 
+test "non-unique lookup refs are rejected atomically" {
+    let entity_db = modes_seed_db()?
+    let entity_steps = tx_json(r#"[
+        ["add-triple", "g2", "gtitle", "partial"],
+        ["add-triple", ["gtitle","ship"], "gtitle", "bad"]
+    ]"#)
+    let entity_err = try {
+        apply_tx_steps(mut entity_db, entity_steps, 2)?
+        ""
+    } catch {
+        ModelError.BadLookup { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert entity_err.contains("not a unique attribute")
+    assert entity_db.tx_id == 1
+    assert !entity_db.entity_exists("g2")
+
+    let value_db = modes_seed_db()?
+    let value_steps = tx_json(r#"[
+        ["add-triple", "g2", "gtitle", "partial"],
+        ["add-triple", "g1", "gtitle", ["gtitle","ship"]]
+    ]"#)
+    let value_err = try {
+        apply_tx_steps(mut value_db, value_steps, 2)?
+        ""
+    } catch {
+        ModelError.BadLookup { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert value_err.contains("not a unique attribute")
+    assert value_db.tx_id == 1
+    assert !value_db.entity_exists("g2")
+
+    let unknown_db = modes_seed_db()?
+    let unknown_steps = tx_json(r#"[
+        ["add-triple", "g2", "gtitle", "partial"],
+        ["add-triple", ["missing","x"], "gtitle", "bad"]
+    ]"#)
+    let unknown_err = try {
+        apply_tx_steps(mut unknown_db, unknown_steps, 2)?
+        ""
+    } catch {
+        ModelError.BadLookup { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert unknown_err.contains("not a valid lookup attribute")
+    assert unknown_db.tx_id == 1
+    assert !unknown_db.entity_exists("g2")
+}
+

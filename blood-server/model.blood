@@ -405,6 +405,22 @@ pub fn AppDb.delete_entity(mut db: AppDb, eid: str) {
     db.triples = kept
 }
 
+pub fn validate_lookup_attr(attr: Attr) fails { ModelError } {
+    if !attr.unique {
+        fail .BadLookup { message: "${attr.forward.label} is not a unique attribute on ${attr.forward.etype}" }
+    }
+}
+
+pub fn AppDb.lookup_attr(db: AppDb, aid: str) -> Attr fails { ModelError } {
+    match db.attrs.lookup(aid.clone()) {
+        .Some(attr) => {
+            validate_lookup_attr(attr.clone())?
+            attr
+        }
+        .None => fail .BadLookup { message: "${aid} is not a valid lookup attribute." }
+    }
+}
+
 pub fn resolve_lookup(db: AppDb, lookup: std.json.Value) -> str fails { ModelError } {
     if lookup.is_str() {
         return lookup.as_str() ?? fail .BadLookup { message: "lookup string is empty" }
@@ -414,10 +430,11 @@ pub fn resolve_lookup(db: AppDb, lookup: std.json.Value) -> str fails { ModelErr
             NotFound {} => fail .BadLookup { message: "lookup attr id missing" }
         }
         let aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
+        let attr = db.lookup_attr(aid.clone())?
         let val = lookup.at(1) catch {
             NotFound {} => fail .BadLookup { message: "lookup value missing" }
         }
-        let owners = db.entities_with_value(aid.clone(), val)
+        let owners = db.entities_with_value(attr.id, val)
         if owners.len() == 0 {
             fail .BadLookup { message: "lookup did not match an entity" }
         }

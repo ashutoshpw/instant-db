@@ -7,6 +7,7 @@ pub fn apply_tx_steps(mut db: AppDb, steps: std.json.Value, now_ms: i64) -> i64 
         fail .BadStep { message: "tx-steps must be an array" }
     }
     validate_tx_modes(db, steps)?
+    validate_lookup_refs(db, steps)?
     let i: u64 = 0
     while i < steps.len() {
         let step = steps.at(i) catch {
@@ -94,10 +95,11 @@ priv fn lookup_target_exists(db: AppDb, steps: std.json.Value, lookup: std.json.
             NotFound {} => fail .BadLookup { message: "lookup attr id missing" }
         }
         let lookup_aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
+        let attr = lookup_attr_for_id(db, steps, lookup_aid.clone())?
         let val = lookup.at(1) catch {
             NotFound {} => fail .BadLookup { message: "lookup value missing" }
         }
-        let owners = db.entities_with_value(lookup_aid.clone(), val)
+        let owners = db.entities_with_value(attr.id, val)
         return owners.len() > 0
     }
     fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
@@ -164,6 +166,90 @@ priv fn entity_exists_for_attr(db: AppDb, steps: std.json.Value, eid: str, aid: 
             false
         }
         .None => fail .UnknownAttr { id: aid.clone() }
+    }
+}
+
+priv fn lookup_attr_for_id(db: AppDb, steps: std.json.Value, aid: str) -> Attr fails { ModelError } {
+    match validation_attr_for_id(db, steps, aid.clone())? {
+        .Some(attr) => {
+            validate_lookup_attr(attr.clone())?
+            attr
+        }
+        .None => fail .BadLookup { message: "${aid} is not a valid lookup attribute." }
+    }
+}
+
+priv fn validate_entity_lookup(db: AppDb, steps: std.json.Value, lookup: std.json.Value) fails { ModelError } {
+    if lookup.is_str() {
+        return
+    }
+    if lookup.is_array() && lookup.len() == 2 {
+        let aid_v = lookup.at(0) catch {
+            NotFound {} => fail .BadLookup { message: "lookup attr id missing" }
+        }
+        let aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
+        let _attr = lookup_attr_for_id(db, steps, aid)?
+        return
+    }
+    fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
+}
+
+priv fn validate_value_lookup(db: AppDb, steps: std.json.Value, value: std.json.Value) fails { ModelError } {
+    if !value.is_array() || value.len() != 2 {
+        return
+    }
+    let aid_v = value.at(0) catch {
+        NotFound {} => return
+    }
+    let aid = match aid_v.as_str() {
+        .Some(s) => s.clone()
+        .None => return
+    }
+    match validation_attr_for_id(db, steps, aid)? {
+        .Some(attr) => {
+            validate_lookup_attr(attr.clone())?
+        }
+        .None => {}
+    }
+}
+
+priv fn validate_lookup_refs(db: AppDb, steps: std.json.Value) fails { ModelError } {
+    let i: u64 = 0
+    while i < steps.len() {
+        let step = steps.at(i) catch {
+            NotFound {} => fail .BadStep { message: "tx step missing" }
+        }
+        if step.is_array() && step.len() > 0 {
+            let op_v = step.at(0) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            let op = match op_v.as_str() {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+            if op == "add-triple" || op == "deep-merge-triple" || op == "retract-triple" {
+                if step.len() >= 2 {
+                    let lookup = step.at(1) catch {
+                        NotFound {} => std.json.Value.Null
+                    }
+                    validate_entity_lookup(db, steps, lookup)?
+                }
+                if step.len() >= 4 {
+                    let value = step.at(3) catch {
+                        NotFound {} => std.json.Value.Null
+                    }
+                    validate_value_lookup(db, steps, value)?
+                }
+            } else if op == "delete-entity" {
+                if step.len() >= 2 {
+                    let lookup = step.at(1) catch {
+                        NotFound {} => std.json.Value.Null
+                    }
+                    validate_entity_lookup(db, steps, lookup)?
+                }
+            }
+        }
+        i += 1
     }
 }
 
@@ -366,13 +452,14 @@ priv fn resolve_or_create_lookup(mut db: AppDb, lookup: std.json.Value, aid: str
     if lookup.is_str() {
         return lookup.as_str() ?? fail .BadLookup { message: "empty entity id" }
     }
+    let lookup_aid = lookup_attr_id(lookup.clone()) ?? fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
+    let _lookup_attr = db.lookup_attr(lookup_aid.clone())?
     try {
         resolve_lookup(db, lookup.clone())?
     } catch {
         ModelError.BadLookup { .. } => {
             // Create a new entity for an unmatched lookup ref. A lookup on a
             // non-id attribute gets a fresh UUID; the lookup attr/value is persisted.
-            let lookup_aid = lookup_attr_id(lookup.clone()) ?? fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
             let lookup_val = lookup.at(1) catch {
                 NotFound {} => fail .BadLookup { message: "lookup value missing" }
             }
