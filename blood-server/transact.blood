@@ -96,6 +96,7 @@ priv fn lookup_target_exists(db: AppDb, steps: std.json.Value, lookup: std.json.
         }
         let lookup_aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
         let attr = lookup_attr_for_id(db, steps, lookup_aid.clone())?
+        validate_lookup_value(attr.clone(), lookup.clone())?
         let val = lookup.at(1) catch {
             NotFound {} => fail .BadLookup { message: "lookup value missing" }
         }
@@ -188,7 +189,8 @@ priv fn validate_entity_lookup(db: AppDb, steps: std.json.Value, lookup: std.jso
             NotFound {} => fail .BadLookup { message: "lookup attr id missing" }
         }
         let aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
-        let _attr = lookup_attr_for_id(db, steps, aid)?
+        let attr = lookup_attr_for_id(db, steps, aid)?
+        validate_lookup_value(attr, lookup)?
         return
     }
     fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
@@ -208,6 +210,7 @@ priv fn validate_value_lookup(db: AppDb, steps: std.json.Value, value: std.json.
     match validation_attr_for_id(db, steps, aid)? {
         .Some(attr) => {
             validate_lookup_attr(attr.clone())?
+            validate_lookup_value(attr, value)?
         }
         .None => {}
     }

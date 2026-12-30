@@ -411,6 +411,30 @@ pub fn validate_lookup_attr(attr: Attr) fails { ModelError } {
     }
 }
 
+pub fn validate_lookup_value(attr: Attr, lookup: std.json.Value) fails { ModelError } {
+    if attr.forward.label != "id" {
+        return
+    }
+    let val = lookup.at(1) catch {
+        NotFound {} => fail .BadLookup { message: "lookup value missing" }
+    }
+    let is_uuid = match val.as_str() {
+        .Some(s) => {
+            try {
+                let _parsed = pg.decode_uuid(s.clone())?
+                true
+            } catch {
+                _ => false
+            }
+        }
+        .None => false
+    }
+    if !is_uuid {
+        let encoded = lookup.encode()
+        fail .BadLookup { message: "Invalid lookup '${encoded}'. The lookup attribute is '${attr.forward.etype}.${attr.forward.label}', but the lookup value is not a valid UUID." }
+    }
+}
+
 pub fn AppDb.lookup_attr(db: AppDb, aid: str) -> Attr fails { ModelError } {
     match db.attrs.lookup(aid.clone()) {
         .Some(attr) => {
@@ -431,6 +455,7 @@ pub fn resolve_lookup(db: AppDb, lookup: std.json.Value) -> str fails { ModelErr
         }
         let aid = aid_v.as_str() ?? fail .BadLookup { message: "lookup attr id must be a string" }
         let attr = db.lookup_attr(aid.clone())?
+        validate_lookup_value(attr.clone(), lookup.clone())?
         let val = lookup.at(1) catch {
             NotFound {} => fail .BadLookup { message: "lookup value missing" }
         }

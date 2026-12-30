@@ -10,7 +10,9 @@ fn modes_seed_db() -> AppDb fails { ModelError } {
         ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
         ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],
         ["add-triple", "g1", "gid", "g1"],
-        ["add-triple", "g1", "gtitle", "ship"]
+        ["add-triple", "g1", "gtitle", "ship"],
+        ["add-triple", "22222222-2222-4222-8222-222222222222", "gid", "22222222-2222-4222-8222-222222222222"],
+        ["add-triple", "22222222-2222-4222-8222-222222222222", "gtitle", "uuid goal"]
     ]"#)
     apply_tx_steps(mut db, steps, 1)?
     db
@@ -123,13 +125,13 @@ test "create mode accepts new ids and lookup refs for both triple ops" {
     let ops = ["add-triple", "deep-merge-triple"]
     for op in ops {
         let db = modes_seed_db()?
-        let steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"new\",{\"mode\":\"create\"}],[\"${op}\",\"g2\",\"gid\",\"g2\",{\"mode\":\"create\"}],[\"${op}\",[\"gid\",\"g3\"],\"gtitle\",\"lookup\",{\"mode\":\"create\"}]]")
+        let steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"new\",{\"mode\":\"create\"}],[\"${op}\",\"g2\",\"gid\",\"g2\",{\"mode\":\"create\"}],[\"${op}\",[\"gid\",\"33333333-3333-4333-8333-333333333333\"],\"gtitle\",\"lookup\",{\"mode\":\"create\"}]]")
         let tx_id = apply_tx_steps(mut db, steps, 2)?
         assert tx_id == 2
         let titles = db.values_for("g2", "gtitle")
         assert titles.len() == 1
         assert (titles[0].as_str() ?? "") == "new"
-        let lookup_titles = db.values_for("g3", "gtitle")
+        let lookup_titles = db.values_for("33333333-3333-4333-8333-333333333333", "gtitle")
         assert lookup_titles.len() == 1
         assert (lookup_titles[0].as_str() ?? "") == "lookup"
     }
@@ -154,7 +156,7 @@ test "create mode rejects existing ids and lookup refs atomically for both tripl
         assert g1_titles.len() == 1
         assert (g1_titles[0].as_str() ?? "") == "ship"
 
-        let lookup_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",[\"gid\",\"g1\"],\"gtitle\",\"overwrite\",{\"mode\":\"create\"}]]")
+        let lookup_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",[\"gid\",\"22222222-2222-4222-8222-222222222222\"],\"gtitle\",\"overwrite\",{\"mode\":\"create\"}]]")
         let lookup_err = try {
             apply_tx_steps(mut db, lookup_steps, 2)?
             ""
@@ -163,7 +165,7 @@ test "create mode rejects existing ids and lookup refs atomically for both tripl
             _ => "unexpected error"
         }
         assert lookup_err.contains("Creating entities that exist")
-        assert lookup_err.contains("g1")
+        assert lookup_err.contains("22222222-2222-4222-8222-222222222222")
         assert db.tx_id == 1
         assert !db.entity_exists("g2")
     }
@@ -179,11 +181,13 @@ test "update mode accepts existing ids and lookup refs for both triple ops" {
         let id_titles = db.values_for("g1", "gtitle")
         assert (id_titles[0].as_str() ?? "") == "updated"
 
-        let lookup_steps = tx_json("[[\"${op}\",[\"gid\",\"g1\"],\"gtitle\",\"lookup-updated\",{\"mode\":\"update\"}]]")
+        let lookup_steps = tx_json("[[\"${op}\",[\"gid\",\"22222222-2222-4222-8222-222222222222\"],\"gtitle\",\"lookup-updated\",{\"mode\":\"update\"}]]")
         let tx_id_2 = apply_tx_steps(mut db, lookup_steps, 3)?
         assert tx_id_2 == 3
-        let lookup_titles = db.values_for("g1", "gtitle")
+        let lookup_titles = db.values_for("22222222-2222-4222-8222-222222222222", "gtitle")
         assert (lookup_titles[0].as_str() ?? "") == "lookup-updated"
+        let seeded_titles = db.values_for("g1", "gtitle")
+        assert (seeded_titles[0].as_str() ?? "") == "updated"
     }
 }
 
@@ -203,7 +207,7 @@ test "update mode rejects new ids and unmatched lookup refs atomically for both 
         assert db.tx_id == 1
         assert !db.entity_exists("g2")
 
-        let lookup_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",[\"gid\",\"g4\"],\"gtitle\",\"missing\",{\"mode\":\"update\"}]]")
+        let lookup_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",[\"gid\",\"44444444-4444-4444-8444-444444444444\"],\"gtitle\",\"missing\",{\"mode\":\"update\"}]]")
         let lookup_err = try {
             apply_tx_steps(mut db, lookup_steps, 2)?
             ""
@@ -212,7 +216,7 @@ test "update mode rejects new ids and unmatched lookup refs atomically for both 
             _ => "unexpected error"
         }
         assert lookup_err.contains("Updating entities that don't exist")
-        assert lookup_err.contains("g4")
+        assert lookup_err.contains("44444444-4444-4444-8444-444444444444")
         assert db.tx_id == 1
         assert !db.entity_exists("g2")
     }
@@ -413,6 +417,7 @@ test "add-triple resolves lookup refs in both eid and value positions" {
     assert names.len() == 1
     assert (names[0].as_str() ?? "") == "Bea"
 }
+
 test "lookup refs create and upsert missing slug entities with UUID ids" {
     let db = AppDb.new("app")
     let setup = tx_json(r#"[
@@ -534,3 +539,40 @@ test "non-unique lookup refs are rejected atomically" {
     assert !unknown_db.entity_exists("g2")
 }
 
+test "id lookups require UUID values before writes" {
+    let entity_db = modes_seed_db()?
+    let entity_steps = tx_json(r#"[
+        ["add-triple", "g2", "gtitle", "partial"],
+        ["add-triple", ["gid","not-a-uuid"], "gtitle", "bad"]
+    ]"#)
+    let entity_err = try {
+        apply_tx_steps(mut entity_db, entity_steps, 2)?
+        ""
+    } catch {
+        ModelError.BadLookup { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert entity_err.contains("Invalid lookup")
+    assert entity_err.contains("goals.id")
+    assert entity_err.contains("not a valid UUID")
+    assert entity_db.tx_id == 1
+    assert !entity_db.entity_exists("g2")
+
+    let value_db = modes_seed_db()?
+    let value_steps = tx_json(r#"[
+        ["add-triple", "g2", "gtitle", "partial"],
+        ["add-triple", "g1", "gtitle", ["gid","not-a-uuid"]]
+    ]"#)
+    let value_err = try {
+        apply_tx_steps(mut value_db, value_steps, 2)?
+        ""
+    } catch {
+        ModelError.BadLookup { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert value_err.contains("Invalid lookup")
+    assert value_err.contains("goals.id")
+    assert value_err.contains("not a valid UUID")
+    assert value_db.tx_id == 1
+    assert !value_db.entity_exists("g2")
+}
