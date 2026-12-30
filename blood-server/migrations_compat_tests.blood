@@ -42,6 +42,39 @@ fn mct_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, 
     Storage.open(StorageConfig { url: mct_database_url() })?
 }
 
+fn mct_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn mct_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "test storage slot is empty" },
+    }
+}
+
+fn mct_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn mct_opt_exec(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = mct_take(mut slot)?
+    defer mct_restore(mut slot, move s)
+    s.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn mct_opt_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { _ => return }
+    let _ = try { mct_opt_exec(mut slot, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 809)?; true } catch { _ => false }
+}
+
 @tag("postgres")
 test "postgres upstream migrations schema supports commit_plan and restore_app with bigint created_at" {
     provide { std.sys.Host } {
@@ -117,5 +150,81 @@ test "postgres upstream migrations schema supports commit_plan and restore_app w
         assert triple_total == "2855"
         let positive_ms = mct_q_text(mut storage, "SELECT count(*) FILTER (WHERE created_at IS NOT NULL AND created_at > 1000000000000)::text FROM triples WHERE app_id=$1", [pg.Param.uuid(restore_aid)], 798)?
         assert positive_ms != "0"
+    }
+}
+
+@tag("postgres")
+test "postgres migrated schema resolves Instant-format refresh token on init" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(mct_open_storage()?)
+        defer mct_close_opt(move opt)
+        let app_id = mct_new_uuid()?
+        defer mct_opt_cleanup_app(mut opt, app_id.clone())
+        let aid = try { pg.decode_uuid(app_id.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let creator = try { pg.decode_uuid(SYSTEM_CREATOR.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let app_count = mct_opt_exec(mut opt, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'migrated-auth-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 810)?
+        assert app_count == 1
+
+        let user_id = mct_new_uuid()?
+        let uid = try { pg.decode_uuid(user_id.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let token = mct_new_uuid()?
+        let hashed = match hash_token(token.clone()) {
+            .Some(h) => h,
+            .None => fail StorageError.Codec { message: "failed to hash migrated test token" },
+        }
+
+        let user_sql = "INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,$2::uuid,a.id,to_jsonb(v.val),md5(to_jsonb(v.val)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM (VALUES ('${SYSTEM_USERS_ID_ATTR}'::uuid,$2::uuid::text),('${SYSTEM_USERS_EMAIL_ATTR}'::uuid,$3::text),('${SYSTEM_USERS_TYPE_ATTR}'::uuid,$4::text),('${SYSTEM_USERS_IMAGE_URL_ATTR}'::uuid,$5::text)) AS v(attr_id,val) JOIN attrs a ON a.id=v.attr_id AND a.deletion_marked_at IS NULL WHERE v.val IS NOT NULL"
+        let user_rows = mct_opt_exec(
+            mut opt,
+            user_sql,
+            [pg.Param.uuid(aid), pg.Param.uuid(uid), pg.Param.text("migrated@example.com".clone()), pg.Param.text("user".clone()), pg.Param.text("https://img.example/migrated.png".clone())],
+            811,
+        )?
+        assert user_rows == 4
+
+        let token_sql = "WITH e AS (SELECT md5($3::text)::uuid AS id) INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,e.id,a.id,to_jsonb(v.val),md5(to_jsonb(v.val)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM e CROSS JOIN LATERAL (VALUES ('${SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR}'::uuid,$3::text),('${SYSTEM_USER_REFRESH_TOKENS_ID_ATTR}'::uuid,e.id::text),('${SYSTEM_USER_REFRESH_TOKENS_USER_ATTR}'::uuid,$2::uuid::text)) AS v(attr_id,val) JOIN attrs a ON a.id=v.attr_id AND a.deletion_marked_at IS NULL WHERE EXISTS (SELECT 1 FROM triples u WHERE u.app_id=$1::uuid AND u.entity_id=$2::uuid AND u.attr_id='${SYSTEM_USERS_ID_ATTR}'::uuid)"
+        let token_rows = mct_opt_exec(
+            mut opt,
+            token_sql,
+            [pg.Param.uuid(aid), pg.Param.uuid(uid), pg.Param.text(hashed.clone())],
+            812,
+        )?
+        assert token_rows == 3
+
+        let store = Store.new()
+        let session = Session.new("sess-migrated-auth")
+        let msg = "{\"op\":\"init\",\"app-id\":\"${app_id}\",\"refresh-token\":\"${token}\",\"client-event-id\":\"m1\"}"
+        let res = handle_message_with_storage(mut store, mut session, msg, 1, mut opt)
+        assert res.replies.len() == 1
+        assert res.refresh_app.is_none()
+        assert !res.replies[0].contains(token.clone())
+        assert !res.replies[0].contains(hashed.clone())
+        assert !res.replies[0].contains("refresh_token")
+        let reply = std.json.Value.parse(res.replies[0].clone()) ?? std.json.Value.Null
+        assert json_str_field(reply.clone(), "op") == Option.Some("init-ok".clone())
+        let auth = json_get(reply, "auth") ?? std.json.Value.Null
+        let auth_app = json_get(auth.clone(), "app") ?? std.json.Value.Null
+        assert json_str_field(auth_app, "id") == Option.Some(app_id.clone())
+        assert (json_get(auth.clone(), "admin?") ?? std.json.Value.Null).as_bool() == Option.Some(false)
+        let user = json_get(auth, "user") ?? std.json.Value.Null
+        assert json_str_field(user.clone(), "id") == Option.Some(user_id.clone())
+        assert json_str_field(user.clone(), "email") == Option.Some("migrated@example.com".clone())
+        assert json_str_field(user.clone(), "imageURL") == Option.Some("https://img.example/migrated.png".clone())
+        assert json_str_field(user.clone(), "type") == Option.Some("user".clone())
+        assert (json_get(user, "isGuest") ?? std.json.Value.Null).as_bool() == Option.Some(false)
+        assert session.inited
+        assert session.app_id == app_id
+        assert !session.admin
+        assert store.apps.contains(app_id.clone())
+        match session.user.clone() {
+            .Some(u) => {
+                assert u.id == user_id
+                assert u.type == "user"
+                assert !u.is_guest
+                assert u.email == Option.Some("migrated@example.com".clone())
+                assert u.image_url == Option.Some("https://img.example/migrated.png".clone())
+            }
+            .None => fail StorageError.Codec { message: "migrated session did not record user" },
+        }
     }
 }
