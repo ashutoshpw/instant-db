@@ -307,6 +307,92 @@ test "postgres restore round-trips zeneca fixture schema and triples" {
     }
 }
 
+@tag("postgres")
+test "postgres backup export and restore preserve auth refresh token lookup" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let src_app_id = rst_new_uuid()?
+        let dst_app_id = rst_new_uuid()?
+        let other_app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, src_app_id.clone())
+        defer rst_cleanup_app(mut storage, dst_app_id.clone())
+        defer rst_cleanup_app(mut storage, other_app_id.clone())
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let src_aid = pg.decode_uuid(src_app_id.clone())?
+        let other_aid = pg.decode_uuid(other_app_id.clone())?
+        let _ = storage.conn.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'auth-src')", [pg.Param.uuid(src_aid), pg.Param.uuid(creator.clone())], 650, .Auto)?
+        let _ = storage.conn.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'auth-other')", [pg.Param.uuid(other_aid), pg.Param.uuid(creator)], 651, .Auto)?
+
+        let user_id = rst_new_uuid()?
+        let token = rst_new_uuid()?
+        let email = "restore-alice@example.com"
+        let image_url = "https://img.example/restore-alice.png"
+        assert create_app_user(mut storage, src_app_id.clone(), user_id.clone(), Option.Some(email.clone()), "user".clone(), Option.Some(image_url.clone()))
+        assert create_refresh_token(mut storage, src_app_id.clone(), user_id.clone(), token.clone()).is_some()
+
+        let other_user_id = rst_new_uuid()?
+        let other_token = rst_new_uuid()?
+        assert create_app_user(mut storage, other_app_id.clone(), other_user_id.clone(), Option.Some("restore-other@example.com".clone()), "user".clone(), Option.None<str>)
+        assert create_refresh_token(mut storage, other_app_id.clone(), other_user_id.clone(), other_token.clone()).is_some()
+
+        let snapshot = Storage.load_app(mut storage, src_app_id.clone())? ?? fail RestoreError.Internal { message: "auth source app missing" }
+        assert snapshot.triples.len() == 7
+        let user_lines: Vec<str> = []
+        let token_lines: Vec<str> = []
+        let exported_configs: Vec<str> = []
+        let export_summary = export_app(snapshot, BackupConfig {
+            app_id: src_app_id.clone(),
+            backup_id: rst_new_uuid()?,
+            title: "auth-backup".clone(),
+            description: "auth backup".clone(),
+            backup_at: "2026-01-01T00:00:00Z".clone(),
+            isn: "0".clone(),
+            entity_created_at: Map.new(),
+        }, { line, etype => {
+            if etype == SYSTEM_USERS_ETYPE {
+                user_lines.push(line.clone())
+            } else if etype == SYSTEM_USER_REFRESH_TOKENS_ETYPE {
+                token_lines.push(line.clone())
+            }
+        } }, { cfg => {
+            exported_configs.push(cfg.clone())
+        } })
+        assert export_summary.entity_count == 2
+        assert export_summary.triple_count == 7
+        assert user_lines.len() == 1
+        assert token_lines.len() == 1
+        assert exported_configs.len() == 1
+
+        let req = RestoreRequest {
+            config: RestoreConfig { app_id: dst_app_id.clone(), title: "auth-restored".clone(), creator_id: SYSTEM_CREATOR.clone(), org_id: .None },
+            config_json: exported_configs[0].clone(),
+            entity_files: [
+                RestoreEntityFile { etype: SYSTEM_USERS_ETYPE.clone(), lines: user_lines },
+                RestoreEntityFile { etype: SYSTEM_USER_REFRESH_TOKENS_ETYPE.clone(), lines: token_lines },
+            ],
+            file_ids: [],
+        }
+        let summary = restore_app(mut storage, req)?
+        assert summary.entity_count == 2
+        assert summary.triple_count == 7
+
+        let restored = Storage.load_app(mut storage, dst_app_id.clone())? ?? fail RestoreError.Internal { message: "restored auth app missing" }
+        assert restored.triples.len() == 7
+        match resolve_refresh_token(mut storage, dst_app_id.clone(), token.clone()) {
+            .Some(user) => {
+                assert user.id == user_id
+                assert user.email == Option.Some(email.clone())
+                assert user.image_url == Option.Some(image_url.clone())
+                assert user.type == "user"
+                assert !user.is_guest
+            }
+            .None => fail RestoreError.Internal { message: "restored refresh token did not resolve" },
+        }
+        assert resolve_refresh_token(mut storage, dst_app_id.clone(), other_token.clone()).is_none()
+    }
+}
+
 const RST_ARRAY_BLOB_CONFIG: str = "{\"title\":\"array-blob\",\"counts\":{},\"tripleCount\":4,\"schema\":{\"entities\":{\"item\":{\"attrs\":{\"meta\":{\"valueType\":\"any\",\"config\":{\"unique\":false,\"indexed\":false}}}},\"tag\":{\"attrs\":{}}},\"links\":{\"itemTags\":{\"forward\":{\"on\":\"item\",\"label\":\"tags\",\"has\":\"many\"},\"reverse\":{\"on\":\"tag\",\"label\":\"items\",\"has\":\"one\"}}}}}"
 
 @tag("postgres")
