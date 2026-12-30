@@ -42,6 +42,34 @@ fn mct_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, 
     Storage.open(StorageConfig { url: mct_database_url() })?
 }
 
+fn mct_seed_instant_catalog() needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    let parsed = pg.Config.from_url(mct_database_url()) catch { e => fail StorageError.Config { message: std.text.show(e) } }
+    let conn = pg.connect(parsed) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+    let sql = r#"
+INSERT INTO instant_users(id,email) VALUES('e1111111-1111-1111-1111-111111111ca7','system-catalog-user@instantdb.com') ON CONFLICT DO NOTHING;
+INSERT INTO apps(id,creator_id,title) VALUES('a1111111-1111-1111-1111-111111111ca7','e1111111-1111-1111-1111-111111111ca7','System catalog') ON CONFLICT DO NOTHING;
+INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,checked_data_type,on_delete,forward_ident,reverse_ident,etype,label,reverse_etype,reverse_label) VALUES
+  ('96653230-13ff-ffff-a4b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-a4b4-81ffffffffff',NULL,'$users','id',NULL,NULL),
+  ('96653230-13ff-ffff-a4b4-46010bffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,'string',NULL,'96653231-03ff-ffff-a4b4-46010bffffff',NULL,'$users','email',NULL,NULL),
+  ('96653230-13ff-ffff-a4b5-3cbc9fffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'string',NULL,'96653231-03ff-ffff-a4b5-3cbc9fffffff',NULL,'$users','type',NULL,NULL),
+  ('96653230-13ff-ffff-a4b4-8600c4a457ff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'string',NULL,'96653231-03ff-ffff-a4b4-8600c4a457ff',NULL,'$users','imageURL',NULL,NULL),
+  ('96653230-13ff-ffff-a474-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-a474-81ffffffffff',NULL,'$userRefreshTokens','id',NULL,NULL),
+  ('96653230-13ff-ffff-a474-7048e41cdcaf','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,'string',NULL,'96653231-03ff-ffff-a474-7048e41cdcaf',NULL,'$userRefreshTokens','hashedToken',NULL,NULL),
+  ('96653230-13ff-ffff-a475-49123fffffff','a1111111-1111-1111-1111-111111111ca7','ref','one',false,true,NULL,'cascade','96653231-03ff-ffff-a475-49123fffffff','96653231-03ff-ffff-a4b5-48ffffffffff','$userRefreshTokens','$user','$users','$userRefreshTokens') ON CONFLICT DO NOTHING;
+INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES
+  ('96653231-03ff-ffff-a4b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-81ffffffffff','$users','id'),
+  ('96653231-03ff-ffff-a4b4-46010bffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-46010bffffff','$users','email'),
+  ('96653231-03ff-ffff-a4b5-3cbc9fffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b5-3cbc9fffffff','$users','type'),
+  ('96653231-03ff-ffff-a4b4-8600c4a457ff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a4b4-8600c4a457ff','$users','imageURL'),
+  ('96653231-03ff-ffff-a474-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a474-81ffffffffff','$userRefreshTokens','id'),
+  ('96653231-03ff-ffff-a474-7048e41cdcaf','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a474-7048e41cdcaf','$userRefreshTokens','hashedToken'),
+  ('96653231-03ff-ffff-a475-49123fffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a475-49123fffffff','$userRefreshTokens','$user'),
+  ('96653231-03ff-ffff-a4b5-48ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-a475-49123fffffff','$users','$userRefreshTokens') ON CONFLICT DO NOTHING;
+"#
+    let _ = conn.simple_query(sql) catch { e => { pg.Conn.close(move conn); fail StorageError.Database { message: std.text.show(e) } } }
+    pg.Conn.close(move conn)
+}
+
 fn mct_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
     match move slot {
         .None => {}
@@ -156,6 +184,7 @@ test "postgres upstream migrations schema supports commit_plan and restore_app w
 @tag("postgres")
 test "postgres migrated schema resolves Instant-format refresh token on init" {
     provide { std.sys.Host } {
+        mct_seed_instant_catalog()?
         let opt = Option.Some(mct_open_storage()?)
         defer mct_close_opt(move opt)
         let app_id = mct_new_uuid()?
