@@ -568,6 +568,69 @@ test "query replies carry page-info inside data only when paginating" {
     assert refresh[0].contains(r#""data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}}"#)
 }
 
+test "aggregate queries return data aggregate for admin sessions and refresh" {
+    let store = Store.new()
+    let session = Session.new("sess-aggregate")
+    handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+    handle_message(
+        mut store,
+        mut session,
+        r#"{"op":"transact","client-event-id":"e2","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","one"],["add-triple","g2","gid","g2"],["add-triple","g2","gtitle","two"]]}"#,
+        2,
+    )
+
+    let non_admin = handle_message(
+        mut store,
+        mut session,
+        r#"{"op":"add-query","client-event-id":"e3","q":{"goals":{"$":{"aggregate":"count"}}}}"#,
+        3,
+    )
+    assert non_admin.replies.len() == 1
+    assert !non_admin.replies[0].contains("add-query-ok")
+    let non_admin_reply = prt_json(non_admin.replies[0].clone())
+    assert json_str_field(non_admin_reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(non_admin_reply, "message") == .Some("Aggregates are currently only available for admin queries.".clone())
+    assert session.queries.len() == 0
+
+    session.admin = true
+    let invalid = handle_message(
+        mut store,
+        mut session,
+        r#"{"op":"add-query","client-event-id":"e4","q":{"goals":{"$":{"aggregate":"sum"}}}}"#,
+        4,
+    )
+    assert invalid.replies.len() == 1
+    assert !invalid.replies[0].contains("add-query-ok")
+    let invalid_reply = prt_json(invalid.replies[0].clone())
+    assert json_str_field(invalid_reply.clone(), "op") == .Some("error".clone())
+    assert json_str_field(invalid_reply, "message") == .Some(r#"The aggregate field only accepts "count", got "sum"."#.clone())
+    assert session.queries.len() == 0
+
+    let added = handle_message(
+        mut store,
+        mut session,
+        r#"{"op":"add-query","client-event-id":"e5","q":{"goals":{"$":{"aggregate":"count"}}}}"#,
+        5,
+    )
+    assert added.replies.len() == 1
+    assert added.replies[0].contains("add-query-ok")
+    assert added.replies[0].contains(r#""result":[{"data":{"datalog-result":{"join-rows":[[]]},"aggregate":{"goals":{"count":2}}},"child-nodes":[]}]"#)
+    assert !added.replies[0].contains("page-info")
+    assert session.queries.len() == 1
+
+    handle_message(
+        mut store,
+        mut session,
+        r#"{"op":"transact","client-event-id":"e6","tx-steps":[["add-triple","g3","gid","g3"],["add-triple","g3","gtitle","three"]]}"#,
+        6,
+    )
+    let refresh = refresh_messages(store, session)
+    assert refresh.len() == 1
+    assert refresh[0].contains("refresh-ok")
+    assert refresh[0].contains(r#""instaql-result":[{"data":{"datalog-result":{"join-rows":[[]]},"aggregate":{"goals":{"count":3}}},"child-nodes":[]}]"#)
+    assert !refresh[0].contains("page-info")
+}
+
 fn init_msg(app_id: str, event_id: str) -> str {
     "{\"op\":\"init\",\"app-id\":\"${app_id}\",\"client-event-id\":\"${event_id}\"}"
 }
