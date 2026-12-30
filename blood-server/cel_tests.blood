@@ -117,6 +117,7 @@ fn cel_error_message(e: CelError) -> str {
         .Lex { message } => message.clone()
         .Parse { message } => message.clone()
         .Unsupported { message } => message.clone()
+        .Eval { message } => message.clone()
     }
 }
 
@@ -151,6 +152,52 @@ fn cle_allow_expr(code: std.json.Value, etype: str, action: str) -> Option<str> 
             .Some(allow) => json_str_field(allow, action)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator test helpers
+// ---------------------------------------------------------------------------
+
+fn cle_try_eval(src: str, bindings: Vec<CelBinding>) -> Result<CelVal, CelError> {
+    try {
+        .Ok(cel_eval(src, bindings)?)
+    } catch { e => .Err(e) }
+}
+
+fn cle_expect_eval(src: str, bindings: Vec<CelBinding>, want: CelVal) {
+    match cle_try_eval(src, bindings) {
+        .Ok(got) => assert cel_val_eq(got, want)
+        .Err(_) => assert false
+    }
+}
+
+fn cle_expect_eval_error(src: str, bindings: Vec<CelBinding>, want: str) {
+    match cle_try_eval(src, bindings) {
+        .Ok(_) => assert false
+        .Err(e) => assert cel_error_message(e) == want
+    }
+}
+
+// The bindings map the permission engine will hand the evaluator: data,
+// auth, ruleParams and request are populated; newData, linkedData and
+// actions stay absent so unknown-identifier behavior can be asserted.
+fn cle_test_bindings() -> Vec<CelBinding> {
+    let data = cel_val_map([
+        cel_val_entry("id", cel_val_str("u1")),
+        cel_val_entry("n", cel_val_null()),
+        cel_val_entry("arr", cel_val_list([cel_val_int(1), cel_val_int(2)])),
+        cel_val_entry("s", cel_val_str("hello")),
+        cel_val_entry("m", cel_val_map([cel_val_entry("deep", cel_val_map([cel_val_entry("x", cel_val_int(1))]))])),
+    ])
+    let auth = cel_val_map([cel_val_entry("id", cel_val_str("u1"))])
+    let params = cel_val_map([cel_val_entry("role", cel_val_str("admin"))])
+    let request = cel_val_map([cel_val_entry("time", cel_val_timestamp(1767225600000))])
+    [
+        cel_binding("data", data),
+        cel_binding("auth", auth),
+        cel_binding("ruleParams", params),
+        cel_binding("request", request),
+    ]
 }
 
 fn cle_bin_text(op: BinOp) -> str {
@@ -372,5 +419,125 @@ test "postgres cel parses stored rules allow expressions with precedence and rej
         cle_expect_error("{1}", "expected ':' in map literal")
         cle_expect_error("data.", "expected field name after '.'")
         cle_expect_error("has(data.x", "expected ')' after has argument")
+    }
+}
+
+@tag("postgres")
+test "postgres cel evaluates stored rules allow expressions against bindings and reports eval errors" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(cle_open_storage()?)
+        defer cle_close_opt(move opt)
+        let app_id = cle_new_uuid()?
+        defer cle_cleanup_opt(mut opt, app_id.clone())?
+        cle_create_app_slot(mut opt, app_id.clone())?
+
+        // Seed a rules row whose allow expressions cover the evaluator: the
+        // seven variable namespaces, literals, arithmetic, string builtins,
+        // in, has, ternaries, structural equality, timestamps and cel.bind.
+        let code_text = "{\"$$default\":{\"allow\":{\"$$default\":\"auth.id != null && data.id == auth.id && data.missing == null && data.n == null\"}},\"$$users\":{\"allow\":{\"create\":\"size(data.s) > 3 && data.s.startsWith('hel') && data.s.endsWith('lo') && data.s.contains('ell') && ('role' in ruleParams && 1 + 2 * 3 - 4 / 2 == 5) && 'x' + 'y' == 'xy'\",\"update\":\"has(data.m.deep) && !has(data.n) && (data.arr == [1, 2] ? 'yes' : 'no') == 'yes' && data.arr != [1, 2, 3]\",\"delete\":\"request.time == timestamp('2026-01-01T00:00:00Z') && request.time.getTime() == 1767225600000\",\"view\":\"cel.bind('aid', auth.id, aid == 'u1' && data.id == aid) && !cel.bind('aid', 'other', aid == 'u1')\"}},\"$$files\":{\"allow\":{\"view\":\"(data.missing.deep == 1 || true) && !(data.n.deep != null && false)\",\"create\":\"{'k': [1, 'a', true, null, 2.5], 'n': {'deep': 2}}\",\"delete\":\"!(request.time == 1767225600000) && 1 == 1.0 && 2.0 == 2 && !(1 == '1')\"}}}"
+        let code = std.json.Value.parse(code_text) ?? std.json.Value.Null
+        let row = cle_put_slot(mut opt, app_id.clone(), code)?
+        assert row.version == 0
+
+        // Evaluate every stored allow expression against the bindings; each
+        // must come out true (and data.id == 'other' must come out false, so
+        // the asserts are not vacuous).
+        let bindings = cle_test_bindings()
+        let deny_expr = cle_allow_expr(row.code, "$$default", "$$default")
+        match deny_expr {
+            .None => assert false
+            .Some(src) => {
+                cle_expect_eval(src, bindings.clone(), cel_val_bool(true))
+                cle_expect_eval("data.id == 'other'", bindings.clone(), cel_val_bool(false))
+            }
+        }
+
+        // Literals, arithmetic precedence, in, concat and the string
+        // builtins, all read back out of the stored row.
+        let create_expr = cle_allow_expr(row.code, "$$users", "create")
+        match create_expr {
+            .None => assert false
+            .Some(src) => cle_expect_eval(src, bindings.clone(), cel_val_bool(true))
+        }
+
+        // has(), ternary branching and structural list/map equality.
+        let update_expr = cle_allow_expr(row.code, "$$users", "update")
+        match update_expr {
+            .None => assert false
+            .Some(src) => cle_expect_eval(src, bindings.clone(), cel_val_bool(true))
+        }
+
+        // Timestamps are their own kind: equal to the parsed RFC3339 value
+        // and getTime() yields unix millis.
+        let delete_expr = cle_allow_expr(row.code, "$$users", "delete")
+        match delete_expr {
+            .None => assert false
+            .Some(src) => cle_expect_eval(src, bindings.clone(), cel_val_bool(true))
+        }
+
+        // cel.bind scoping: the body sees the bound name, a second bind
+        // shadows it, and an unused bind is harmless.
+        let view_expr = cle_allow_expr(row.code, "$$users", "view")
+        match view_expr {
+            .None => assert false
+            .Some(src) => cle_expect_eval(src, bindings.clone(), cel_val_bool(true))
+        }
+        cle_expect_eval("cel.bind('unused', 1, data.id == 'u1')", bindings.clone(), cel_val_bool(true))
+
+        // The CEL truth table: a field-on-null error on the right of || with
+        // a true right side stays true, and an errored && right with false
+        // stays false. Nothing crashes.
+        let files_expr = cle_allow_expr(row.code, "$$files", "view")
+        match files_expr {
+            .None => assert false
+            .Some(src) => cle_expect_eval(src, bindings.clone(), cel_val_bool(true))
+        }
+
+        // Direct value assertion of list/map literals with mixed kinds.
+        let literal_expr = cle_allow_expr(row.code, "$$files", "create")
+        match literal_expr {
+            .None => assert false
+            .Some(src) => {
+                let want = cel_val_map([
+                    cel_val_entry("k", cel_val_list([cel_val_int(1), cel_val_str("a"), cel_val_bool(true), cel_val_null(), cel_val_double(2.5)])),
+                    cel_val_entry("n", cel_val_map([cel_val_entry("deep", cel_val_int(2))])),
+                ])
+                cle_expect_eval(src, bindings.clone(), want)
+            }
+        }
+
+        // Cross-kind equality: timestamps never equal ints, ints and
+        // doubles compare numerically, strings never equal numbers.
+        let files_delete = cle_allow_expr(row.code, "$$files", "delete")
+        match files_delete {
+            .None => assert false
+            .Some(src) => cle_expect_eval(src, bindings.clone(), cel_val_bool(true))
+        }
+
+        // Ordering: timestamps order among themselves; ints and doubles
+        // interleave; other kinds are incomparable.
+        cle_expect_eval("request.time > timestamp('2025-01-01T00:00:00Z')", bindings.clone(), cel_val_bool(true))
+        cle_expect_eval("1.5 > 1 && 1 < 2.0", bindings.clone(), cel_val_bool(true))
+        cle_expect_eval("7.0 / 2.0", bindings.clone(), cel_val_double(3.5))
+        cle_expect_eval("10 % 3", bindings.clone(), cel_val_int(1))
+        cle_expect_eval("size([1, 2]) == 2 && size({'a': 1}) == 1 && size(data.s) == 5", bindings.clone(), cel_val_bool(true))
+        cle_expect_eval("has(data.m.deep) ? data.m.deep.x : 0", bindings.clone(), cel_val_int(1))
+
+        // Eval-error contracts, each asserted by its descriptive message.
+        cle_expect_eval_error("data.n.deep", bindings.clone(), "field access on null value (field 'deep')")
+        cle_expect_eval_error("data.arr[5]", bindings.clone(), "index out of bounds: 5 (length 2)")
+        cle_expect_eval_error("data.arr['x']", bindings.clone(), "list index must be an integer")
+        cle_expect_eval_error("1 ? 2 : 3", bindings.clone(), "ternary condition must be a boolean")
+        cle_expect_eval_error("timestamp('nope')", bindings.clone(), "invalid timestamp: nope")
+        cle_expect_eval_error("size(1)", bindings.clone(), "size requires a string, list or map, got int")
+        cle_expect_eval_error("'a'.contains(1)", bindings.clone(), "contains requires a string argument")
+        cle_expect_eval_error("data.s + 1", bindings.clone(), "cannot add string and int")
+        cle_expect_eval_error("1 / 0", bindings.clone(), "division by zero")
+        cle_expect_eval_error("'a' < 1", bindings.clone(), "cannot compare string and int")
+
+        // A known variable missing from the bindings map is an eval error,
+        // not a crash.
+        let no_auth: Vec<CelBinding> = [cel_binding("data", cel_val_map([cel_val_entry("id", cel_val_str("u1"))]))]
+        cle_expect_eval_error("auth.id == data.id", no_auth, "unknown identifier: auth")
     }
 }

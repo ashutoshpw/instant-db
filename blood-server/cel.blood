@@ -17,10 +17,15 @@ namespace instant_blood
 //   anything else is rejected here so rules-put validation (task D) can
 //   surface it as a 400.
 
+// Two error kinds, both surfaced as failed evaluation (spec: "CEL subset"):
+// Lex/Parse/Unsupported are compile errors (rules-put validation, task D);
+// Eval is a runtime evaluation failure. Task G maps Eval to the upstream
+// evaluation-failure message; nothing here hardcodes that message.
 pub enum CelError {
     Lex { message: str },
     Parse { message: str },
     Unsupported { message: str },
+    Eval { message: str },
 }
 
 pub enum TokKind {
@@ -888,4 +893,1224 @@ priv fn check_cel_bind(name: str, args: Vec<Cel>, binds: Vec<str>) -> () fails {
     }
     cel_check(args[1], binds)?
     cel_check(args[2], binds_with(binds, bind_name))?
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator (CEL task C)
+//
+// Consumes a checked AST (cel_parse runs cel_check) plus a bindings map —
+// one CelBinding per variable (data, newData, linkedData, auth, ruleParams,
+// request, actions) — and produces a CelVal. Tasks D/G own the integration
+// that builds those bindings and maps eval errors onto their responses, so
+// nothing here hardcodes upstream response strings.
+// ---------------------------------------------------------------------------
+
+// Runtime CEL value. Timestamp is its own kind (unix milliseconds) so that
+// equality and ordering distinguish timestamps from plain ints.
+pub enum CelVal {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Double { value: f64 },
+    Str { value: str },
+    List { items: Vec<CelVal> },
+    Map { entries: Vec<CelValEntry> },
+    Timestamp { ms: i64 },
+}
+
+pub struct CelValEntry {
+    pub key: str,
+    pub value: CelVal,
+}
+
+// One top-level variable binding (name -> value).
+pub struct CelBinding {
+    pub name: str,
+    pub value: CelVal,
+}
+
+// Evaluation environment: top-level bindings plus the cel.bind scope stack
+// (innermost scope last; lookups walk it back-to-front so inner bindings
+// shadow outer ones).
+priv struct CelEnv {
+    bindings: Vec<CelBinding>,
+    scopes: Vec<CelBinding>,
+}
+
+// Parses and compiles (lex, parse, unsupported-feature check) then evaluates.
+pub fn cel_eval(src: str, bindings: Vec<CelBinding>) -> CelVal fails { CelError } {
+    let expr = cel_parse(src)?
+    cel_eval_expr(expr, bindings)?
+}
+
+// Evaluates an already-checked AST against the bindings map.
+pub fn cel_eval_expr(expr: Cel, bindings: Vec<CelBinding>) -> CelVal fails { CelError } {
+    cel_eval_cel(expr, CelEnv { bindings: bindings.clone(), scopes: [] })?
+}
+
+// Core AST walk. cel_check guarantees the shape (whitelisted calls, has() on
+// member selections, cel.bind arity and string-literal name), so every error
+// raised in this section is a runtime .Eval error.
+priv fn cel_eval_cel(expr: Cel, env: CelEnv) -> CelVal fails { CelError } {
+    match expr {
+        .NullLit => CelVal.Null,
+        .BoolLit { value } => CelVal.Bool { value: value },
+        .IntLit { value } => CelVal.Int { value: value },
+        .DoubleLit { value } => CelVal.Double { value: value },
+        .StrLit { value } => CelVal.Str { value: value.clone() },
+        .Ident { name } => cel_lookup(env, name)?,
+        .Member { obj, field } => {
+            let base = cel_eval_cel(obj, env)?
+            cel_field(base, field)?
+        },
+        .Index { obj, index } => {
+            let base = cel_eval_cel(obj, env)?
+            let idx = cel_eval_cel(index, env)?
+            cel_index(base, idx)?
+        },
+        .ListLit { items } => {
+            let out: Vec<CelVal> = []
+            let i = 0u64
+            while i < items.len() {
+                let v = cel_eval_cel(items[i], env)?
+                out.push(v)
+                i += 1
+            }
+            CelVal.List { items: out }
+        },
+        .MapLit { entries } => {
+            let built: Vec<CelValEntry> = []
+            let i = 0u64
+            while i < entries.len() {
+                let key_val = cel_eval_cel(entries[i].key, env)?
+                let value = cel_eval_cel(entries[i].value, env)?
+                match key_val {
+                    .Str { value: key } => built.push(CelValEntry { key: key.clone(), value: value.clone() }),
+                    _ => fail .Eval { message: "map literal keys must be strings" },
+                }
+                i += 1
+            }
+            let out: Vec<CelValEntry> = []
+            let j = 0u64
+            while j < built.len() {
+                let e = built[j].clone()
+                let hit = cel_entry_index(out, 0, e.key)
+                if hit.is_none() {
+                    out.push(e)
+                }
+                j += 1
+            }
+            CelVal.Map { entries: out }
+        },
+        .CallFn { name, args } => cel_eval_call(name, args, env)?,
+        .CallMethod { obj, name, args } => cel_eval_method(obj, name, args, env)?,
+        .Has { operand } => cel_eval_has(operand, env)?,
+        .Unary { op, operand } => {
+            let v = cel_eval_cel(operand, env)?
+            cel_eval_unary(op, v)?
+        },
+        .Binary { op, left, right } => cel_eval_binary(op, left, right, env)?,
+        .Ternary { cond, if_true, if_false } => {
+            let c = cel_eval_cel(cond, env.clone())?
+            cel_eval_ternary(c, if_true, if_false, env)?
+        },
+    }
+}
+
+// Ternary: the condition must be bool; only the chosen branch evaluates.
+priv fn cel_eval_ternary(c: CelVal, if_true: Cel, if_false: Cel, env: CelEnv) -> CelVal fails { CelError } {
+    match c {
+        .Bool { value } => {
+            if value {
+                cel_eval_cel(if_true, env)?
+            } else {
+                cel_eval_cel(if_false, env)?
+            }
+        },
+        _ => fail .Eval { message: "ternary condition must be a boolean" },
+    }
+}
+
+// Result of a guarded sub-evaluation: && and || implement the CEL truth
+// table, where an errored side can still yield false (&&) or true (||).
+priv enum CelTry {
+    Done { value: CelVal },
+    Failed { message: str },
+}
+
+priv fn cel_try_eval(expr: Cel, env: CelEnv) -> CelTry {
+    try {
+        let v = cel_eval_cel(expr, env)?
+        CelTry.Done { value: v }
+    } catch {
+        e => CelTry.Failed { message: cel_error_text(e) }
+    }
+}
+
+priv fn cel_error_text(e: CelError) -> str {
+    match e {
+        .Lex { message } => message.clone(),
+        .Parse { message } => message.clone(),
+        .Unsupported { message } => message.clone(),
+        .Eval { message } => message.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node evaluators: identifiers, member access, indexing, literals and has().
+// ---------------------------------------------------------------------------
+
+// Identifier lookup: cel.bind scopes first (innermost scope wins), then the
+// top-level bindings. Unknown names are runtime eval errors.
+priv fn cel_lookup(env: CelEnv, name: str) -> CelVal fails { CelError } {
+    let scope_hit = cel_binding_value(env.scopes, name)
+    match scope_hit {
+        .Some(v) => return v,
+        .None => {},
+    }
+    let bound_hit = cel_binding_value(env.bindings, name)
+    match bound_hit {
+        .Some(v) => v,
+        .None => fail .Eval { message: "unknown identifier: ${name}" },
+    }
+}
+
+// Linear scan for a binding by name (binding lists are tiny: at most the
+// seven CEL variables plus a handful of cel.bind scopes).
+priv fn cel_binding_value(bindings: Vec<CelBinding>, name: str) -> Option<CelVal> {
+    let i = 0u64
+    while i < bindings.len() {
+        let b = bindings[i].clone()
+        if b.name == name {
+            return Option.Some(b.value)
+        }
+        i += 1
+    }
+    return Option.None<CelVal>
+}
+
+// Extends the cel.bind scope stack with one binding.
+priv fn cel_scope_with(env: CelEnv, name: str, value: CelVal) -> CelEnv {
+    let bindings = env.bindings.clone()
+    let scopes = env.scopes.clone()
+    scopes.push(CelBinding { name: name.clone(), value: value.clone() })
+    CelEnv { bindings: bindings, scopes: scopes }
+}
+
+// Member access. Missing map keys yield null; a field access on any other
+// kind (including null) is an eval error.
+priv fn cel_field(base: CelVal, field: str) -> CelVal fails { CelError } {
+    match base {
+        .Map { entries } => {
+            let i = 0u64
+            while i < entries.len() {
+                let e = entries[i].clone()
+                if e.key == field {
+                    return e.value
+                }
+                i += 1
+            }
+            CelVal.Null
+        },
+        .Null => fail .Eval { message: "field access on null value (field '${field}')" },
+        .Bool { .. } => fail .Eval { message: "field access on bool value (field '${field}')" },
+        .Int { .. } => fail .Eval { message: "field access on int value (field '${field}')" },
+        .Double { .. } => fail .Eval { message: "field access on double value (field '${field}')" },
+        .Str { .. } => fail .Eval { message: "field access on string value (field '${field}')" },
+        .List { .. } => fail .Eval { message: "field access on list value (field '${field}')" },
+        .Timestamp { .. } => fail .Eval { message: "field access on timestamp value (field '${field}')" },
+    }
+}
+
+// Index access. Maps index by string key (missing key -> null); lists index
+// by integer (out-of-bounds and non-integer indexes are eval errors).
+priv fn cel_index(base: CelVal, index: CelVal) -> CelVal fails { CelError } {
+    match base {
+        .Map { entries } => {
+            match index {
+                .Str { value } => {
+                    let i = 0u64
+                    while i < entries.len() {
+                        let e = entries[i].clone()
+                        if e.key == value {
+                            return e.value
+                        }
+                        i += 1
+                    }
+                    CelVal.Null
+                },
+                _ => fail .Eval { message: "map index must be a string" },
+            }
+        },
+        .List { items } => {
+            match index {
+                .Int { value } => {
+                    let len = items.len().to_i64()
+                    if value < 0 || value >= len {
+                        let shown_len = std.text.show(len)
+                        let shown_idx = std.text.show(value)
+                        fail .Eval { message: "index out of bounds: ${shown_idx} (length ${shown_len})" }
+                    }
+                    items[value.to_u64()].clone()
+                },
+                _ => fail .Eval { message: "list index must be an integer" },
+            }
+        },
+        .Null => fail .Eval { message: "index access on null value" },
+        .Bool { .. } => fail .Eval { message: "index access on bool value" },
+        .Int { .. } => fail .Eval { message: "index access on int value" },
+        .Double { .. } => fail .Eval { message: "index access on double value" },
+        .Str { .. } => fail .Eval { message: "index access on string value" },
+        .Timestamp { .. } => fail .Eval { message: "index access on timestamp value" },
+    }
+}
+
+// Position of the first entry with `key` at or after `i`, for dedupe.
+priv fn cel_entry_index(entries: Vec<CelValEntry>, i: u64, key: str) -> Option<u64> {
+    let j = i
+    while j < entries.len() {
+        let e = entries[j]
+        if e.key == key {
+            return Option.Some(j)
+        }
+        j += 1
+    }
+    return Option.None<u64>
+}
+
+// has(m.f) is true iff the map has the key and its value is non-null. Never
+// errors on maps; on other kinds it is an eval error (the checker
+// guarantees has() only wraps a field selection).
+priv fn cel_eval_has(operand: Cel, env: CelEnv) -> CelVal fails { CelError } {
+    match operand {
+        .Member { obj, field } => {
+            let base = cel_eval_cel(obj, env)?
+            match base {
+                .Map { entries } => {
+                    let i = 0u64
+                    while i < entries.len() {
+                        let e = entries[i]
+                        if e.key == field {
+                            match e.value {
+                                .Null => return CelVal.Bool { value: false },
+                                _ => return CelVal.Bool { value: true },
+                            }
+                        }
+                        i += 1
+                    }
+                    CelVal.Bool { value: false }
+                },
+                _ => {
+                    let kind = cel_kind_name(base)
+                    fail .Eval { message: "has() requires a map value, got ${kind}" }
+                },
+            }
+        },
+        _ => fail .Eval { message: "has() requires a field selection" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unary operators, calls, methods and cel.bind.
+// ---------------------------------------------------------------------------
+
+priv fn cel_eval_unary(op: UnaryOp, v: CelVal) -> CelVal fails { CelError } {
+    match op {
+        .Not => {
+            match v {
+                .Bool { value } => CelVal.Bool { value: !value },
+                _ => {
+                    let kind = cel_kind_name(v)
+                    fail .Eval { message: "logical not requires a bool, got ${kind}" }
+                },
+            }
+        },
+        .Neg => {
+            match v {
+                .Int { value } => CelVal.Int { value: 0 - value },
+                .Double { value } => CelVal.Double { value: 0.0 - value },
+                _ => {
+                    let kind = cel_kind_name(v)
+                    fail .Eval { message: "negation requires a number, got ${kind}" }
+                },
+            }
+        },
+    }
+}
+
+// Global builtins: size(x) and timestamp(text). Argument counts are not
+// checked at compile time, so arity is validated here before indexing args.
+priv fn cel_eval_call(name: str, args: Vec<Cel>, env: CelEnv) -> CelVal fails { CelError } {
+    if name == "size" {
+        if args.len() != 1 {
+            fail .Eval { message: "size requires exactly one argument" }
+        }
+        let v = cel_eval_cel(args[0], env)?
+        match v {
+            .Str { value } => return CelVal.Int { value: value.len().to_i64() },
+            .List { items } => return CelVal.Int { value: items.len().to_i64() },
+            .Map { entries } => return CelVal.Int { value: entries.len().to_i64() },
+            _ => {
+                let kind = cel_kind_name(v)
+                fail .Eval { message: "size requires a string, list or map, got ${kind}" }
+            },
+        }
+    }
+    if name == "timestamp" {
+        if args.len() != 1 {
+            fail .Eval { message: "timestamp requires exactly one argument" }
+        }
+        let v = cel_eval_cel(args[0], env)?
+        match v {
+            .Str { value } => {
+                let ts = cel_parse_rfc3339(value)?
+                return ts
+            },
+            _ => {
+                let kind = cel_kind_name(v)
+                fail .Eval { message: "timestamp requires a string argument, got ${kind}" }
+            },
+        }
+    }
+    fail .Eval { message: "unknown function: ${name}" }
+}
+
+// Method calls. `cel.bind(...)` is a method on the cel identifier; every
+// other method dispatches on the evaluated receiver (getTime on
+// timestamps/strings, contains/startsWith/endsWith on strings).
+priv fn cel_eval_method(obj: Cel, name: str, args: Vec<Cel>, env: CelEnv) -> CelVal fails { CelError } {
+    match obj {
+        .Ident { name: obj_name } => {
+            if obj_name == "cel" {
+                let bound = cel_eval_bind(args, env)?
+                return bound
+            }
+            let target = cel_lookup(env.clone(), obj_name)?
+            cel_eval_target_method(target, name, args, env)?
+        },
+        _ => {
+            let target = cel_eval_cel(obj, env.clone())?
+            cel_eval_target_method(target, name, args, env)?
+        },
+    }
+}
+
+// cel.bind(name, initializer, body): evaluates the initializer in the outer
+// scope, extends the scope stack, then evaluates the body in that scope.
+priv fn cel_eval_bind(args: Vec<Cel>, env: CelEnv) -> CelVal fails { CelError } {
+    if args.len() != 3 {
+        fail .Eval { message: "cel.bind requires exactly 3 arguments" }
+    }
+    match args[0] {
+        .StrLit { value } => {
+            let init = cel_eval_cel(args[1], env.clone())?
+            let scoped = cel_scope_with(env, value, init)
+            cel_eval_cel(args[2], scoped)?
+        },
+        _ => fail .Eval { message: "cel.bind requires a string literal name" },
+    }
+}
+
+// Dispatches a method call on an already-evaluated receiver.
+priv fn cel_eval_target_method(target: CelVal, name: str, args: Vec<Cel>, env: CelEnv) -> CelVal fails { CelError } {
+    if name == "getTime" {
+        if args.len() != 0 {
+            fail .Eval { message: "getTime requires no arguments" }
+        }
+        let v = cel_eval_get_time(target)?
+        return v
+    }
+    if name == "contains" || name == "startsWith" || name == "endsWith" {
+        if args.len() != 1 {
+            let shown = std.text.show(args.len())
+            fail .Eval { message: "${name} requires exactly one argument, got ${shown}" }
+        }
+        let arg = cel_eval_cel(args[0], env)?
+        match arg {
+            .Str { value: needle } => {
+                let r = cel_eval_str_method(target, name, needle)?
+                return r
+            },
+            _ => fail .Eval { message: "${name} requires a string argument" },
+        }
+    }
+    fail .Eval { message: "unsupported method: ${name}" }
+}
+
+// getTime(): on a timestamp it yields the unix-millisecond integer; on a
+// string it parses RFC3339 or epoch-millis text and yields the timestamp.
+priv fn cel_eval_get_time(target: CelVal) -> CelVal fails { CelError } {
+    match target {
+        .Timestamp { ms } => CelVal.Int { value: ms },
+        .Str { value } => cel_parse_timestamp_text(value)?,
+        _ => {
+            let kind = cel_kind_name(target)
+            fail .Eval { message: "getTime requires a timestamp or string, got ${kind}" }
+        },
+    }
+}
+
+// String builtins on an already-known string receiver.
+priv fn cel_eval_str_method(target: CelVal, name: str, needle: str) -> CelVal fails { CelError } {
+    match target {
+        .Str { value } => {
+            if name == "contains" {
+                return CelVal.Bool { value: cel_str_contains(value, needle) }
+            }
+            if name == "startsWith" {
+                return CelVal.Bool { value: cel_str_starts(value, needle) }
+            }
+            if name == "endsWith" {
+                return CelVal.Bool { value: cel_str_ends(value, needle) }
+            }
+            fail .Eval { message: "unsupported method: ${name}" }
+        },
+        _ => {
+            let kind = cel_kind_name(target)
+            fail .Eval { message: "${name} requires a string receiver, got ${kind}" }
+        },
+    }
+}
+
+// Byte-wise substring search.
+priv fn cel_str_contains(hay: str, needle: str) -> bool {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    let i = 0u64
+    while i + m <= n {
+        if cel_str_region_matches(hay, i, needle) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+priv fn cel_str_starts(hay: str, needle: str) -> bool {
+    if needle.len() > hay.len() {
+        return false
+    }
+    cel_str_region_matches(hay, 0, needle)
+}
+
+priv fn cel_str_ends(hay: str, needle: str) -> bool {
+    if needle.len() > hay.len() {
+        return false
+    }
+    cel_str_region_matches(hay, hay.len() - needle.len(), needle)
+}
+
+priv fn cel_str_region_matches(hay: str, at: u64, needle: str) -> bool {
+    let m = needle.len()
+    let i = 0u64
+    while i < m {
+        if hay.byte(at + i) != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps: RFC3339 parsing into unix milliseconds.
+// ---------------------------------------------------------------------------
+
+// Accepts RFC3339 text or a bare epoch-milliseconds integer (the spec's
+// "parses RFC3339 or epoch-millis integer and returns a timestamp"); used
+// by getTime() on strings. The timestamp() builtin itself is stricter and
+// only takes RFC3339 text.
+priv fn cel_parse_timestamp_text(text: str) -> CelVal fails { CelError } {
+    if cel_is_epoch_millis(text, 0) {
+        let ms = std.num.parse_i64(text) catch { _ => fail .Eval { message: "invalid timestamp: ${text}" } }
+        return CelVal.Timestamp { ms: ms }
+    }
+    cel_parse_rfc3339(text)?
+}
+
+// Parses RFC3339 ("2026-01-01T00:00:00Z", optional fractional seconds and
+// numeric zone offsets) into unix milliseconds.
+priv fn cel_parse_rfc3339(text: str) -> CelVal fails { CelError } {
+    let n = text.len()
+    if n < 20 {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let year = cel_ts_num(text, 0, 4)?
+    if text.byte(4) != 0x2d {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let month = cel_ts_num(text, 5, 2)?
+    if text.byte(7) != 0x2d {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let day = cel_ts_num(text, 8, 2)?
+    let sep = text.byte(10)
+    if sep != 0x54 && sep != 0x74 {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let hour = cel_ts_num(text, 11, 2)?
+    if text.byte(13) != 0x3a {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let minute = cel_ts_num(text, 14, 2)?
+    if text.byte(16) != 0x3a {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let second = cel_ts_num(text, 17, 2)?
+    if hour > 23 || minute > 59 || second > 59 {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    if month < 1 || month > 12 {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    if day < 1 || day > cel_days_in_month(year, month) {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let at: u64 = 19
+    let ms: i64 = 0
+    if text.byte(at) == 0x2e {
+        at = at + 1
+        let frac_start = at
+        while at < n && is_digit(text.byte(at)) {
+            at += 1
+        }
+        if at == frac_start {
+            fail .Eval { message: "invalid timestamp: ${text}" }
+        }
+        ms = cel_frac_ms(text, frac_start, at)
+    }
+    let offset_secs: i64 = 0
+    if at < n && (text.byte(at) == 0x5a || text.byte(at) == 0x7a) {
+        at = at + 1
+    } else {
+        if at + 6 > n {
+            fail .Eval { message: "invalid timestamp: ${text}" }
+        }
+        let sign = text.byte(at)
+        if sign != 0x2b && sign != 0x2d {
+            fail .Eval { message: "invalid timestamp: ${text}" }
+        }
+        let oh = cel_ts_num(text, at + 1, 2)?
+        if text.byte(at + 3) != 0x3a {
+            fail .Eval { message: "invalid timestamp: ${text}" }
+        }
+        let om = cel_ts_num(text, at + 4, 2)?
+        if oh > 23 || om > 59 {
+            fail .Eval { message: "invalid timestamp: ${text}" }
+        }
+        let mag = oh * 3600 + om * 60
+        if sign == 0x2d {
+            offset_secs = mag
+        } else {
+            offset_secs = 0 - mag
+        }
+    }
+    if at != n {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let days = cel_days_from_civil(year, month, day)
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second - offset_secs
+    CelVal.Timestamp { ms: secs * 1000 + ms }
+}
+
+// Reads exactly `count` ASCII digits at `at` as an integer.
+priv fn cel_ts_num(text: str, at: u64, count: u64) -> i64 fails { CelError } {
+    let end = at + count
+    if end > text.len() {
+        fail .Eval { message: "invalid timestamp: ${text}" }
+    }
+    let i = at
+    while i < end {
+        if !is_digit(text.byte(i)) {
+            fail .Eval { message: "invalid timestamp: ${text}" }
+        }
+        i += 1
+    }
+    std.num.parse_i64(text[at..end]) catch { _ => fail .Eval { message: "invalid timestamp: ${text}" } }
+}
+
+// Converts a fractional-seconds digit run into milliseconds; digits past
+// the third are truncated.
+priv fn cel_frac_ms(text: str, from: u64, to: u64) -> i64 {
+    let ms: i64 = 0
+    let scale: i64 = 100
+    let i = from
+    while i < to && scale > 0 {
+        let d = text.byte(i).to_i64() - 48
+        ms = ms + d * scale
+        scale = scale / 10
+        i += 1
+    }
+    ms
+}
+
+// True when text is a plain digit run at/after `from`, optionally
+// '-'-prefixed (an epoch-millis integer).
+priv fn cel_is_epoch_millis(text: str, from: u64) -> bool {
+    if from >= text.len() {
+        return false
+    }
+    let i = from
+    if text.byte(i) == 0x2d {
+        i = i + 1
+    }
+    if i >= text.len() {
+        return false
+    }
+    cel_all_digits_from(text, i)
+}
+
+priv fn cel_all_digits_from(text: str, from: u64) -> bool {
+    let i = from
+    while i < text.len() {
+        if !is_digit(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+priv fn cel_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 1 {
+        return 31
+    }
+    if month == 2 {
+        if year % 4 == 0 {
+            if year % 100 != 0 {
+                return 29
+            }
+            if year % 400 == 0 {
+                return 29
+            }
+        }
+        return 28
+    }
+    if month == 3 {
+        return 31
+    }
+    if month == 5 {
+        return 31
+    }
+    if month == 7 {
+        return 31
+    }
+    if month == 8 {
+        return 31
+    }
+    if month == 10 {
+        return 31
+    }
+    if month == 12 {
+        return 31
+    }
+    30
+}
+
+// Days since 1970-01-01 from a civil date (Howard Hinnant's algorithm).
+priv fn cel_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = year
+    if month <= 2 {
+        y = y - 1
+    }
+    let era: i64 = cel_floor_div(y, 400)
+    let yoe: i64 = y - era * 400
+    let mp: i64 = month + 9
+    let m: i64 = cel_mod(mp, 12)
+    let doy: i64 = (153 * m + 2) / 5 + day - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn cel_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 {
+        return q - 1
+    }
+    q
+}
+
+priv fn cel_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 {
+        return r + b
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Binary operators: logic, equality, ordering, in and arithmetic.
+// ---------------------------------------------------------------------------
+
+// && and || implement the CEL truth table (an errored side can still yield
+// false for && or true for ||); all other operators evaluate both sides.
+priv fn cel_eval_binary(op: BinOp, left: Cel, right: Cel, env: CelEnv) -> CelVal fails { CelError } {
+    match op {
+        .Or => cel_eval_or(left, right, env)?,
+        .And => cel_eval_and(left, right, env)?,
+        .Eq => {
+            let l = cel_eval_cel(left, env.clone())?
+            let r = cel_eval_cel(right, env)?
+            CelVal.Bool { value: cel_val_eq(l, r) }
+        },
+        .Ne => {
+            let l = cel_eval_cel(left, env.clone())?
+            let r = cel_eval_cel(right, env)?
+            CelVal.Bool { value: !cel_val_eq(l, r) }
+        },
+        .In => {
+            let item = cel_eval_cel(left, env.clone())?
+            let container = cel_eval_cel(right, env)?
+            cel_eval_in(item, container)?
+        },
+        .Lt => {
+            let c = cel_compare_values(left, right, env)?
+            CelVal.Bool { value: c < 0 }
+        },
+        .Le => {
+            let c = cel_compare_values(left, right, env)?
+            CelVal.Bool { value: c <= 0 }
+        },
+        .Gt => {
+            let c = cel_compare_values(left, right, env)?
+            CelVal.Bool { value: c > 0 }
+        },
+        .Ge => {
+            let c = cel_compare_values(left, right, env)?
+            CelVal.Bool { value: c >= 0 }
+        },
+        .Add => {
+            let l = cel_eval_cel(left, env.clone())?
+            let r = cel_eval_cel(right, env)?
+            cel_eval_add(l, r)?
+        },
+        .Sub => {
+            let l = cel_eval_cel(left, env.clone())?
+            let r = cel_eval_cel(right, env)?
+            cel_eval_arith(l, r, op)?
+        },
+        .Mul => {
+            let l = cel_eval_cel(left, env.clone())?
+            let r = cel_eval_cel(right, env)?
+            cel_eval_arith(l, r, op)?
+        },
+        .Div => {
+            let l = cel_eval_cel(left, env.clone())?
+            let r = cel_eval_cel(right, env)?
+            cel_eval_arith(l, r, op)?
+        },
+        .Mod => {
+            let l = cel_eval_cel(left, env.clone())?
+            let r = cel_eval_cel(right, env)?
+            cel_eval_arith(l, r, op)?
+        },
+    }
+}
+
+// || with CEL semantics: true short-circuits; false and errors fall through
+// to the right side, which must be bool (error || true -> true, error ||
+// false -> propagate the left error).
+priv fn cel_eval_or(left: Cel, right: Cel, env: CelEnv) -> CelVal fails { CelError } {
+    let l = cel_try_eval(left, env.clone())
+    match l {
+        .Done { value } => {
+            match value {
+                .Bool { value: b } => {
+                    if b {
+                        return CelVal.Bool { value: true }
+                    }
+                    let r = cel_eval_bool(right, env)?
+                    CelVal.Bool { value: r }
+                },
+                _ => {
+                    let r = cel_eval_bool(right, env)?
+                    CelVal.Bool { value: r }
+                },
+            }
+        },
+        .Failed { message } => {
+            let r = cel_eval_bool(right, env)?
+            if r {
+                return CelVal.Bool { value: true }
+            }
+            fail .Eval { message: message }
+        },
+    }
+}
+
+// && with CEL semantics: false short-circuits; true and errors fall through
+// to the right side, which must be bool (error && false -> false, error &&
+// true -> propagate the left error).
+priv fn cel_eval_and(left: Cel, right: Cel, env: CelEnv) -> CelVal fails { CelError } {
+    let l = cel_try_eval(left, env.clone())
+    match l {
+        .Done { value } => {
+            match value {
+                .Bool { value: b } => {
+                    if !b {
+                        return CelVal.Bool { value: false }
+                    }
+                    let r = cel_eval_bool(right, env)?
+                    CelVal.Bool { value: r }
+                },
+                _ => {
+                    let r = cel_eval_bool(right, env)?
+                    CelVal.Bool { value: r }
+                },
+            }
+        },
+        .Failed { message } => {
+            let r = cel_eval_bool(right, env)?
+            if !r {
+                return CelVal.Bool { value: false }
+            }
+            fail .Eval { message: message }
+        },
+    }
+}
+
+// Evaluates an expression that must be a bool (the non-short-circuited side
+// of && / ||).
+priv fn cel_eval_bool(expr: Cel, env: CelEnv) -> bool fails { CelError } {
+    let v = cel_eval_cel(expr, env)?
+    match v {
+        .Bool { value } => value,
+        _ => {
+            let kind = cel_kind_name(v)
+            fail .Eval { message: "logical operator requires bool operands, got ${kind}" }
+        },
+    }
+}
+
+// x in list is membership; x in map is string key membership.
+priv fn cel_eval_in(item: CelVal, container: CelVal) -> CelVal fails { CelError } {
+    match container {
+        .List { items } => {
+            let i = 0u64
+            while i < items.len() {
+                if cel_val_eq(item, items[i]) {
+                    return CelVal.Bool { value: true }
+                }
+                i += 1
+            }
+            CelVal.Bool { value: false }
+        },
+        .Map { entries } => {
+            match item {
+                .Str { value } => CelVal.Bool { value: cel_has_key(entries, value) },
+                _ => CelVal.Bool { value: false },
+            }
+        },
+        _ => {
+            let kind = cel_kind_name(container)
+            fail .Eval { message: "in requires a list or map, got ${kind}" }
+        },
+    }
+}
+
+priv fn cel_has_key(entries: Vec<CelValEntry>, key: str) -> bool {
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.key == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Compares two values for < <= > >=. Only numbers (int/double mix) and
+// timestamps are orderable; anything else is an eval error.
+priv fn cel_compare_values(left: Cel, right: Cel, env: CelEnv) -> i64 fails { CelError } {
+    let l = cel_eval_cel(left, env.clone())?
+    let r = cel_eval_cel(right, env)?
+    let lk = cel_kind_name(l.clone())
+    let rk = cel_kind_name(r.clone())
+    match l {
+        .Int { value: a } => {
+            match r {
+                .Int { value: b } => return cel_i64_order(a, b),
+                .Double { value: b } => return cel_f64_order(a.to_f64(), b),
+                _ => {},
+            }
+        },
+        .Double { value: a } => {
+            match r {
+                .Int { value: b } => return cel_f64_order(a, b.to_f64()),
+                .Double { value: b } => return cel_f64_order(a, b),
+                _ => {},
+            }
+        },
+        .Timestamp { ms: a } => {
+            match r {
+                .Timestamp { ms: b } => return cel_i64_order(a, b),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    fail .Eval { message: "cannot compare ${lk} and ${rk}" }
+}
+
+priv fn cel_i64_order(a: i64, b: i64) -> i64 {
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    0
+}
+
+priv fn cel_f64_order(a: f64, b: f64) -> i64 {
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    0
+}
+
+// + concatenates strings; everything numeric goes to cel_eval_arith.
+priv fn cel_eval_add(l: CelVal, r: CelVal) -> CelVal fails { CelError } {
+    match l {
+        .Str { value: a } => {
+            match r {
+                .Str { value: b } => {
+                    let out = std.bytes.Bytes.new()
+                    out.push_str(a)
+                    out.push_str(b)
+                    let joined = out.to_str() ?? ""
+                    CelVal.Str { value: joined }
+                },
+                _ => {
+                    let kind = cel_kind_name(r)
+                    fail .Eval { message: "cannot add string and ${kind}" }
+                },
+            }
+        },
+        _ => cel_eval_arith(l, r, .Add)?,
+    }
+}
+
+// Numeric arithmetic: int op int stays int (div/mod by zero error), any
+// double widens to f64 (modulo is integer-only).
+priv fn cel_eval_arith(l: CelVal, r: CelVal, op: BinOp) -> CelVal fails { CelError } {
+    match l {
+        .Int { value: a } => {
+            match r {
+                .Int { value: b } => return cel_eval_int_arith(a, b, op)?,
+                .Double { value: b } => return cel_eval_f64_arith(a.to_f64(), b, op)?,
+                _ => {},
+            }
+        },
+        .Double { value: a } => {
+            match r {
+                .Int { value: b } => return cel_eval_f64_arith(a, b.to_f64(), op)?,
+                .Double { value: b } => return cel_eval_f64_arith(a, b, op)?,
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    let lk = cel_kind_name(l.clone())
+    let rk = cel_kind_name(r.clone())
+    fail .Eval { message: "arithmetic requires numbers, got ${lk} and ${rk}" }
+}
+
+priv fn cel_eval_int_arith(a: i64, b: i64, op: BinOp) -> CelVal fails { CelError } {
+    match op {
+        .Add => CelVal.Int { value: a + b },
+        .Sub => CelVal.Int { value: a - b },
+        .Mul => CelVal.Int { value: a * b },
+        .Div => {
+            if b == 0 {
+                fail .Eval { message: "division by zero" }
+            }
+            CelVal.Int { value: a / b }
+        },
+        .Mod => {
+            if b == 0 {
+                fail .Eval { message: "modulo by zero" }
+            }
+            CelVal.Int { value: a % b }
+        },
+        _ => fail .Eval { message: "unsupported arithmetic operator" },
+    }
+}
+
+priv fn cel_eval_f64_arith(a: f64, b: f64, op: BinOp) -> CelVal fails { CelError } {
+    match op {
+        .Add => CelVal.Double { value: a + b },
+        .Sub => CelVal.Double { value: a - b },
+        .Mul => CelVal.Double { value: a * b },
+        .Div => {
+            if b == 0.0 {
+                fail .Eval { message: "division by zero" }
+            }
+            CelVal.Double { value: a / b }
+        },
+        .Mod => fail .Eval { message: "modulo requires integer operands" },
+        _ => fail .Eval { message: "unsupported arithmetic operator" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structural equality and value constructors.
+// ---------------------------------------------------------------------------
+
+// Structural equality. Ints and doubles compare numerically; timestamps are
+// their own kind and never equal an int.
+pub fn cel_val_eq(l: CelVal, r: CelVal) -> bool {
+    match l {
+        .Null => {
+            match r {
+                .Null => true,
+                _ => false,
+            }
+        },
+        .Bool { value: a } => {
+            match r {
+                .Bool { value: b } => a == b,
+                _ => false,
+            }
+        },
+        .Int { value: a } => {
+            match r {
+                .Int { value: b } => a == b,
+                .Double { value: b } => a.to_f64() == b,
+                _ => false,
+            }
+        },
+        .Double { value: a } => {
+            match r {
+                .Int { value: b } => a == b.to_f64(),
+                .Double { value: b } => a == b,
+                _ => false,
+            }
+        },
+        .Str { value: a } => {
+            match r {
+                .Str { value: b } => a == b,
+                _ => false,
+            }
+        },
+        .Timestamp { ms: a } => {
+            match r {
+                .Timestamp { ms: b } => a == b,
+                _ => false,
+            }
+        },
+        .List { items: a } => {
+            match r {
+                .List { items: b } => cel_lists_eq(a, b),
+                _ => false,
+            }
+        },
+        .Map { entries: a } => {
+            match r {
+                .Map { entries: b } => cel_maps_eq(a, b),
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn cel_lists_eq(a: Vec<CelVal>, b: Vec<CelVal>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if !cel_val_eq(a[i], b[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Order-insensitive: maps are equal when every key/value pair of `a` is
+// present (equal) in `b` and the sizes match.
+priv fn cel_maps_eq(a: Vec<CelValEntry>, b: Vec<CelValEntry>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        let e = a[i]
+        let hit = cel_entry_index(b, 0, e.key)
+        match hit {
+            .None => return false,
+            .Some(j) => {
+                if !cel_val_eq(e.value, b[j].value) {
+                    return false
+                }
+            },
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn cel_kind_name(v: CelVal) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Int { .. } => "int",
+        .Double { .. } => "double",
+        .Str { .. } => "string",
+        .List { .. } => "list",
+        .Map { .. } => "map",
+        .Timestamp { .. } => "timestamp",
+    }
+}
+
+// Constructors (used by callers building bindings and by tests).
+pub fn cel_val_null() -> CelVal {
+    CelVal.Null
+}
+
+pub fn cel_val_bool(value: bool) -> CelVal {
+    CelVal.Bool { value: value }
+}
+
+pub fn cel_val_int(value: i64) -> CelVal {
+    CelVal.Int { value: value }
+}
+
+pub fn cel_val_double(value: f64) -> CelVal {
+    CelVal.Double { value: value }
+}
+
+pub fn cel_val_str(value: str) -> CelVal {
+    CelVal.Str { value: value.clone() }
+}
+
+pub fn cel_val_timestamp(ms: i64) -> CelVal {
+    CelVal.Timestamp { ms: ms }
+}
+
+pub fn cel_val_list(items: Vec<CelVal>) -> CelVal {
+    CelVal.List { items: items.clone() }
+}
+
+pub fn cel_val_map(entries: Vec<CelValEntry>) -> CelVal {
+    CelVal.Map { entries: entries.clone() }
+}
+
+pub fn cel_val_entry(key: str, value: CelVal) -> CelValEntry {
+    CelValEntry { key: key.clone(), value: value.clone() }
+}
+
+pub fn cel_binding(name: str, value: CelVal) -> CelBinding {
+    CelBinding { name: name.clone(), value: value.clone() }
 }
