@@ -392,3 +392,98 @@ test "postgres admin perm checks plan without committing and reject admin impers
         assert r.body.contains("record-not-found")
     }
 }
+
+@tag("postgres")
+test "postgres admin schema renders catalog and as-user resolves email token guest" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 717)?
+        assert n == 1
+
+        // Seed one $users row with an email and a refresh token, then one
+        // app object with a blob attr so the schema has something to show.
+        let user_id = adm_new_uuid()?
+        let email = "imp-${app_id}@example.com"
+        let refresh = adm_new_uuid()?
+        let s = adm_take(mut opt)?
+        let ok = create_app_user(mut s, app_id.clone(), user_id.clone(), .Some(email.clone()), "user".clone(), .None)
+        let rhash = create_refresh_token(mut s, app_id.clone(), user_id.clone(), refresh.clone())
+        adm_restore(mut opt, move s)
+        assert ok
+        assert rhash.is_some()
+
+        let attr_id = adm_new_uuid()?
+        let ident_id = adm_new_uuid()?
+        let g1 = adm_new_uuid()?
+        let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), tx_body)
+        assert r.status == 200
+
+        // GET /admin/schema renders the upstream refs/blobs shape: the
+        // seeded etype and attr appear; refresh-token system attrs do not.
+        let r = admin_handle_schema(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()))
+        assert r.status == 200
+        assert r.body.contains("\"schema\":{\"refs\":{")
+        assert r.body.contains("\"blobs\":{")
+        let etype = SYSTEM_USERS_ETYPE
+        assert r.body.contains("\"${etype}\":{")
+        assert r.body.contains("\"goal\":{\"title\":{")
+        assert r.body.contains(attr_id.clone())
+        assert !r.body.contains("user_refresh_tokens")
+        let r = admin_handle_schema(mut opt, Option.Some(app_id.clone()), Option.Some(adm_new_uuid()?))
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+
+        // Admin query as the seeded user by email.
+        let email_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"email\":\"${email}\"}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), email_body)
+        assert r.status == 200
+        assert r.body.contains(g1.clone())
+
+        // Perm check as the seeded user by refresh token.
+        let token_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"token\":\"${refresh}\"}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), token_body)
+        assert r.status == 200
+        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
+
+        // A guest with an opaque numeric id resolves too.
+        let guest_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"guest\":7}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), guest_body)
+        assert r.status == 200
+        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
+
+        // Transact perm check as the user's own entity id.
+        let id_body = "{\"steps\":[[\"add-triple\",\"${g1}\",\"${attr_id}\",\"v2\"]],\"as-user\":{\"id\":\"${user_id}\"}}"
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), id_body)
+        assert r.status == 200
+        assert r.body.contains("\"all-checks-ok?\":true")
+        assert r.body.contains("\"committed?\":false")
+
+        // Admin impersonation stays rejected with the exact upstream error.
+        let admin_body = "{\"query\":{\"goal\":{}},\"as-user\":\"admin\"}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), admin_body)
+        assert r.status == 400
+        assert r.body.contains("Cannot test perms as admin")
+        let admin_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"admin\":true}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), admin_body)
+        assert r.status == 400
+        assert r.body.contains("Cannot test perms as admin")
+
+        // Unresolvable principals use the param-missing error shape.
+        let unknown_email = "{\"query\":{\"goal\":{}},\"as-user\":{\"email\":\"nobody@example.com\"}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), unknown_email)
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+        let unknown_token = adm_new_uuid()?
+        let unknown_token_body = "{\"query\":{\"goal\":{}},\"as-user\":{\"token\":\"${unknown_token}\"}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), unknown_token_body)
+        assert r.status == 400
+        assert r.body.contains("\"type\":\"param-missing\"")
+    }
+}
