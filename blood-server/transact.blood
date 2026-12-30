@@ -300,8 +300,8 @@ priv fn apply_add_triple(mut db: AppDb, step: std.json.Value, now_ms: i64, merge
         NotFound {} => fail .BadStep { message: "value missing" }
     }
     let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
-    let resolved_value = resolve_triple_value(db, value)?
     let eid = resolve_or_create_lookup(mut db, lookup.clone(), aid.clone(), now_ms)?
+    let resolved_value = resolve_triple_value(db, value)?
     if merge {
         let merged = merge_value(db, eid.clone(), aid.clone(), resolved_value)
         db.add_triple(eid, aid, merged, now_ms)?

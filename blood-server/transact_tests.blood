@@ -413,3 +413,74 @@ test "add-triple resolves lookup refs in both eid and value positions" {
     assert names.len() == 1
     assert (names[0].as_str() ?? "") == "Bea"
 }
+test "lookup refs create and upsert missing slug entities with UUID ids" {
+    let db = AppDb.new("app")
+    let setup = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gslug","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","slug"],"unique?":true,"index?":true}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i3","goals","title"],"unique?":false,"index?":false}]
+    ]"#)
+    apply_tx_steps(mut db, setup, 1)?
+
+    let create_steps = tx_json(r#"[
+        ["add-triple", ["gslug","brand-new"], "gid", ["gslug","brand-new"], {"mode":"create"}],
+        ["add-triple", ["gslug","brand-new"], "gtitle", "Lookup Create", {"mode":"create"}]
+    ]"#)
+    let tx_id = apply_tx_steps(mut db, create_steps, 2)?
+    assert tx_id == 2
+    let created = db.entities_with_value("gslug", tx_json("\"brand-new\""))
+    assert created.len() == 1
+    let created_id = created[0].clone()
+    assert created_id.len() == 36
+    let created_ids = db.values_for(created_id.clone(), "gid")
+    assert created_ids.len() == 1
+    assert (created_ids[0].as_str() ?? "") == created_id
+    let created_titles = db.values_for(created_id, "gtitle")
+    assert created_titles.len() == 1
+    assert (created_titles[0].as_str() ?? "") == "Lookup Create"
+
+    let upsert_steps = tx_json(r#"[
+        ["add-triple", ["gslug","missing-slug"], "gid", ["gslug","missing-slug"]],
+        ["add-triple", ["gslug","missing-slug"], "gtitle", "Lookup Upsert"]
+    ]"#)
+    let tx_id_2 = apply_tx_steps(mut db, upsert_steps, 3)?
+    assert tx_id_2 == 3
+    let upserted = db.entities_with_value("gslug", tx_json("\"missing-slug\""))
+    assert upserted.len() == 1
+    let upserted_id = upserted[0].clone()
+    assert upserted_id.len() == 36
+    let upserted_ids = db.values_for(upserted_id.clone(), "gid")
+    assert upserted_ids.len() == 1
+    assert (upserted_ids[0].as_str() ?? "") == upserted_id
+    let upserted_titles = db.values_for(upserted_id, "gtitle")
+    assert upserted_titles.len() == 1
+    assert (upserted_titles[0].as_str() ?? "") == "Lookup Upsert"
+}
+
+test "links to missing lookups are rejected" {
+    let db = AppDb.new("app")
+    let setup = tx_json(r#"[
+        ["add-attr", {"id":"uid","value-type":"blob","cardinality":"one","forward-identity":["i1","users","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"uemail","value-type":"blob","cardinality":"one","forward-identity":["i2","users","email"],"unique?":true,"index?":true}],
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i3","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gowner","value-type":"ref","cardinality":"one","forward-identity":["i4","goals","owner"],"unique?":false,"index?":false}],
+        ["add-triple", "u1", "uid", "u1"],
+        ["add-triple", "u1", "uemail", "a@example.com"],
+        ["add-triple", "g1", "gid", "g1"]
+    ]"#)
+    apply_tx_steps(mut db, setup, 1)?
+    let steps = tx_json(r#"[
+        ["add-triple", "g1", "gowner", ["uemail","missing@example.com"]]
+    ]"#)
+    let message = try {
+        apply_tx_steps(mut db, steps, 2)?
+        ""
+    } catch {
+        ModelError.BadLookup { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert message.contains("lookup did not match")
+    assert db.tx_id == 1
+    assert db.values_for("g1", "gowner").len() == 0
+}
+
