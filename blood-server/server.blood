@@ -692,16 +692,8 @@ priv fn queue_http(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
     conns[idx].outbuf.push_bytes(out.view_of())
 }
 
-// JSON variant of queue_http for the admin API responses.
-priv fn queue_http_json(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
-    let reason = if status == 200 { "OK" } else { "Bad Request" }
-    let out = std.bytes.Bytes.new()
-    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ")
-    out.push_str(u64_text(body.len()))
-    out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
-    out.push_str(body)
-    conns[idx].outbuf.push_bytes(out.view_of())
-}
+// JSON variant of queue_http for the admin API responses is defined above
+// (queue_http_json); the storage routes share it.
 
 priv fn content_length_or_zero(head: str) -> u64 {
     let v = header_value(head, "content-length") ?? return 0
