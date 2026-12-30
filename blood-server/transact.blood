@@ -566,14 +566,25 @@ priv fn merge_object_text(base: std.json.Value, keys: buf<str>, values: buf<std.
             let i: u64 = 0
             while i < bk.len() {
                 let key = bk[i].clone()
-                if wrote > 0 { out.push_byte(0x2c) }
-                json_escape_into(mut out, key.clone())
-                out.push_byte(0x3a)
-                match buf_key_index(keys, key) {
-                    .Some(j) => out.push_str(merge_value_text(bv[i].clone(), values[j].clone()))
-                    .None => out.push_str(bv[i].encode())
+                match buf_key_index(keys, key.clone()) {
+                    .Some(j) => {
+                        // Null in the incoming object deletes the key (including when it is absent).
+                        if !(values[j] is .Null) {
+                            if wrote > 0 { out.push_byte(0x2c) }
+                            json_escape_into(mut out, key)
+                            out.push_byte(0x3a)
+                            out.push_str(merge_value_text(bv[i].clone(), values[j].clone()))
+                            wrote += 1
+                        }
+                    }
+                    .None => {
+                        if wrote > 0 { out.push_byte(0x2c) }
+                        json_escape_into(mut out, key)
+                        out.push_byte(0x3a)
+                        out.push_str(bv[i].encode())
+                        wrote += 1
+                    }
                 }
-                wrote += 1
                 i += 1
             }
         }
@@ -582,10 +593,11 @@ priv fn merge_object_text(base: std.json.Value, keys: buf<str>, values: buf<std.
     let j: u64 = 0
     while j < keys.len() {
         let key = keys[j].clone()
-        if !base_has_key(base, key.clone()) {
+        if !base_has_key(base, key.clone()) && !(values[j] is .Null) {
             if wrote > 0 { out.push_byte(0x2c) }
             json_escape_into(mut out, key)
             out.push_byte(0x3a)
+            // New objects are inserted as-is, preserving any nested null keys.
             out.push_str(values[j].encode())
             wrote += 1
         }

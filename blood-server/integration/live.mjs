@@ -240,7 +240,8 @@ async function testDeepMergeTransactions(writer) {
       title: 'Deep Merge',
       profile: {
         name: 'Ada',
-        nested: { keep: true, n: 1 },
+        removeMe: 'old',
+        nested: { keep: true, n: 1, drop: 'old' },
         tags: ['a'],
       },
     }),
@@ -249,8 +250,10 @@ async function testDeepMergeTransactions(writer) {
     writer.tx.goals[mergeId].merge({
       profile: {
         name: 'Grace',
-        nested: { n: 2, added: 'x' },
+        removeMe: null,
+        nested: { n: 2, added: 'x', drop: null },
         tags: ['b', 'c'],
+        fresh: { keepNull: null },
       },
     }),
   );
@@ -266,6 +269,12 @@ async function testDeepMergeTransactions(writer) {
   }
   if (!profile.nested || profile.nested.keep !== true || profile.nested.n !== 2 || profile.nested.added !== 'x') {
     throw new Error(`deep merge did not recursively merge nested objects: ${JSON.stringify(profile)}`);
+  }
+  if (Object.prototype.hasOwnProperty.call(profile, 'removeMe') || Object.prototype.hasOwnProperty.call(profile.nested, 'drop')) {
+    throw new Error(`deep merge did not delete null keys: ${JSON.stringify(profile)}`);
+  }
+  if (!profile.fresh || !Object.prototype.hasOwnProperty.call(profile.fresh, 'keepNull') || profile.fresh.keepNull !== null) {
+    throw new Error(`deep merge did not preserve new object nested null key: ${JSON.stringify(profile)}`);
   }
   if (JSON.stringify(profile.tags) !== JSON.stringify(['b', 'c'])) {
     throw new Error(`deep merge did not replace array leaf: ${JSON.stringify(profile)}`);

@@ -629,6 +629,27 @@ test "deep-merge-triple replaces non-object leaves" {
     assert ((json_get(scalar, "now") ?? std.json.Value.Null).as_str() ?? "") == "object"
 }
 
+test "deep-merge-triple null values delete the corresponding keys" {
+    let db = deep_merge_seed_db()?
+    let steps = tx_json(r#"[
+        ["deep-merge-triple", "g1", "gprofile", {"details":{"name":"Patchy","occupation":"Programmer"},"fresh":{"keepNull":null}}],
+        ["deep-merge-triple", "g1", "gprofile", {"details":{"name":null},"addedNull":null}]
+    ]"#)
+    apply_tx_steps(mut db, steps, 2)?
+    let values = db.values_for("g1", "gprofile")
+    assert values.len() == 1
+    let merged = values[0].clone()
+    let details = json_get(merged.clone(), "details") ?? std.json.Value.Null
+    assert ((json_get(details.clone(), "name") ?? std.json.Value.Null) is .Null)
+    assert json_get(details, "name").is_none()
+    assert ((json_get(json_get(merged.clone(), "details") ?? std.json.Value.Null, "occupation") ?? std.json.Value.Null).as_str() ?? "") == "Programmer"
+    assert json_get(merged.clone(), "addedNull").is_none()
+    let fresh = json_get(merged, "fresh") ?? std.json.Value.Null
+    assert fresh.is_object()
+    assert (json_get(fresh.clone(), "keepNull") ?? std.json.Value.Null) is .Null
+    assert json_get(fresh, "keepNull").is_some()
+}
+
 test "deep-merge-triple creates a new triple like add-triple" {
     let db = deep_merge_seed_db()?
     let steps = tx_json(r#"[
