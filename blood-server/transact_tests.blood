@@ -4,6 +4,30 @@ fn tx_json(s: str) -> std.json.Value {
     std.json.Value.parse(s) ?? std.json.Value.Null
 }
 
+fn modes_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gid", "g1"],
+        ["add-triple", "g1", "gtitle", "ship"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
+fn delete_attr_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"gstatus","value-type":"blob","cardinality":"one","forward-identity":["i3","goals","status"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gtitle", "ship"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
 test "add-attr and add-triple persist an entity" {
     let db = AppDb.new("app")
     let steps = tx_json(r#"[
@@ -93,4 +117,264 @@ test "query sees data written by a transaction" {
         if t.a == "gtitle" && (t.v.as_str() ?? "") == "ship" { found = true }
     }
     assert found
+}
+
+test "create mode accepts new ids and lookup refs for both triple ops" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = modes_seed_db()?
+        let steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"new\",{\"mode\":\"create\"}],[\"${op}\",\"g2\",\"gid\",\"g2\",{\"mode\":\"create\"}],[\"${op}\",[\"gid\",\"g3\"],\"gtitle\",\"lookup\",{\"mode\":\"create\"}]]")
+        let tx_id = apply_tx_steps(mut db, steps, 2)?
+        assert tx_id == 2
+        let titles = db.values_for("g2", "gtitle")
+        assert titles.len() == 1
+        assert (titles[0].as_str() ?? "") == "new"
+        let lookup_titles = db.values_for("g3", "gtitle")
+        assert lookup_titles.len() == 1
+        assert (lookup_titles[0].as_str() ?? "") == "lookup"
+    }
+}
+
+test "create mode rejects existing ids and lookup refs atomically for both triple ops" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = modes_seed_db()?
+        let id_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",\"g1\",\"gtitle\",\"overwrite\",{\"mode\":\"create\"}]]")
+        let id_err = try {
+            apply_tx_steps(mut db, id_steps, 2)?
+            ""
+        } catch {
+            ModelError.BadStep { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert id_err.contains("Creating entities that exist: g1")
+        assert db.tx_id == 1
+        assert !db.entity_exists("g2")
+        let g1_titles = db.values_for("g1", "gtitle")
+        assert g1_titles.len() == 1
+        assert (g1_titles[0].as_str() ?? "") == "ship"
+
+        let lookup_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",[\"gid\",\"g1\"],\"gtitle\",\"overwrite\",{\"mode\":\"create\"}]]")
+        let lookup_err = try {
+            apply_tx_steps(mut db, lookup_steps, 2)?
+            ""
+        } catch {
+            ModelError.BadStep { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert lookup_err.contains("Creating entities that exist")
+        assert lookup_err.contains("g1")
+        assert db.tx_id == 1
+        assert !db.entity_exists("g2")
+    }
+}
+
+test "update mode accepts existing ids and lookup refs for both triple ops" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = modes_seed_db()?
+        let id_steps = tx_json("[[\"${op}\",\"g1\",\"gtitle\",\"updated\",{\"mode\":\"update\"}]]")
+        let tx_id = apply_tx_steps(mut db, id_steps, 2)?
+        assert tx_id == 2
+        let id_titles = db.values_for("g1", "gtitle")
+        assert (id_titles[0].as_str() ?? "") == "updated"
+
+        let lookup_steps = tx_json("[[\"${op}\",[\"gid\",\"g1\"],\"gtitle\",\"lookup-updated\",{\"mode\":\"update\"}]]")
+        let tx_id_2 = apply_tx_steps(mut db, lookup_steps, 3)?
+        assert tx_id_2 == 3
+        let lookup_titles = db.values_for("g1", "gtitle")
+        assert (lookup_titles[0].as_str() ?? "") == "lookup-updated"
+    }
+}
+
+test "update mode rejects new ids and unmatched lookup refs atomically for both triple ops" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = modes_seed_db()?
+        let id_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",\"g9\",\"gtitle\",\"missing\",{\"mode\":\"update\"}]]")
+        let id_err = try {
+            apply_tx_steps(mut db, id_steps, 2)?
+            ""
+        } catch {
+            ModelError.BadStep { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert id_err.contains("Updating entities that don't exist: g9")
+        assert db.tx_id == 1
+        assert !db.entity_exists("g2")
+
+        let lookup_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",[\"gid\",\"g4\"],\"gtitle\",\"missing\",{\"mode\":\"update\"}]]")
+        let lookup_err = try {
+            apply_tx_steps(mut db, lookup_steps, 2)?
+            ""
+        } catch {
+            ModelError.BadStep { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert lookup_err.contains("Updating entities that don't exist")
+        assert lookup_err.contains("g4")
+        assert db.tx_id == 1
+        assert !db.entity_exists("g2")
+    }
+}
+
+test "upsert and omitted or null modes keep existing behavior" {
+    let db = modes_seed_db()?
+    let steps = tx_json(r#"[
+        ["add-triple", "g1", "gtitle", "upserted", {"mode":"upsert"}],
+        ["deep-merge-triple", "g2", "gtitle", "created"],
+        ["add-triple", "g2", "gid", "g2", null],
+        ["deep-merge-triple", "g1", "gtitle", "null-mode", {"mode":null}]
+    ]"#)
+    let tx_id = apply_tx_steps(mut db, steps, 2)?
+    assert tx_id == 2
+    let g1_titles = db.values_for("g1", "gtitle")
+    assert g1_titles.len() == 1
+    assert (g1_titles[0].as_str() ?? "") == "null-mode"
+    assert db.entity_exists("g2")
+    let g2_titles = db.values_for("g2", "gtitle")
+    assert (g2_titles[0].as_str() ?? "") == "created"
+    let g2_ids = db.values_for("g2", "gid")
+    assert (g2_ids[0].as_str() ?? "") == "g2"
+}
+
+test "invalid mode is rejected as a bad step without partial writes" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = modes_seed_db()?
+        let unknown_steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"partial\"],[\"${op}\",\"g1\",\"gtitle\",\"bad\",{\"mode\":\"replace\"}]]")
+        let unknown_err = try {
+            apply_tx_steps(mut db, unknown_steps, 2)?
+            ""
+        } catch {
+            ModelError.BadStep { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert unknown_err.contains("unsupported tx step mode: replace")
+        assert db.tx_id == 1
+        assert !db.entity_exists("g2")
+    }
+
+    let db = modes_seed_db()?
+    let non_string_steps = tx_json(r#"[
+        ["add-triple", "g2", "gtitle", "partial"],
+        ["add-triple", "g1", "gtitle", "bad", {"mode": 123}]
+    ]"#)
+    let non_string_err = try {
+        apply_tx_steps(mut db, non_string_steps, 2)?
+        ""
+    } catch {
+        ModelError.BadStep { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert non_string_err.contains("tx step mode must be a string")
+    assert db.tx_id == 1
+    assert !db.entity_exists("g2")
+}
+
+test "create mode resolves attributes added in the same transaction" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = AppDb.new("app")
+        let user_setup = tx_json(r#"[
+            ["add-attr", {"id":"uid","value-type":"blob","cardinality":"one","forward-identity":["i1","users","id"],"unique?":true,"index?":false}],
+            ["add-attr", {"id":"uname","value-type":"blob","cardinality":"one","forward-identity":["i2","users","name"],"unique?":false,"index?":false}],
+            ["add-triple", "e1", "uid", "e1", {"mode":"create"}],
+            ["add-triple", "e1", "uname", "user", {"mode":"create"}]
+        ]"#)
+        apply_tx_steps(mut db, user_setup, 1)?
+        let profile_tx = tx_json("[[\"add-attr\",{\"id\":\"pid\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"i3\",\"profiles\",\"id\"],\"unique?\":true,\"index?\":false}],[\"add-attr\",{\"id\":\"pname\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"i4\",\"profiles\",\"name\"],\"unique?\":false,\"index?\":false}],[\"${op}\",\"e1\",\"pid\",\"e1\",{\"mode\":\"create\"}],[\"${op}\",\"e1\",\"pname\",\"profile\",{\"mode\":\"create\"}]]")
+        let tx_id = apply_tx_steps(mut db, profile_tx, 2)?
+        assert tx_id == 2
+        let user_names = db.values_for("e1", "uname")
+        assert (user_names[0].as_str() ?? "") == "user"
+        let profile_names = db.values_for("e1", "pname")
+        assert (profile_names[0].as_str() ?? "") == "profile"
+    }
+}
+
+test "create mode allows the same entity id under a different entity type" {
+    let db = AppDb.new("app")
+    let setup = tx_json(r#"[
+        ["add-attr", {"id":"uid","value-type":"blob","cardinality":"one","forward-identity":["i1","users","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"uname","value-type":"blob","cardinality":"one","forward-identity":["i2","users","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"pid","value-type":"blob","cardinality":"one","forward-identity":["i3","profiles","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"pname","value-type":"blob","cardinality":"one","forward-identity":["i4","profiles","name"],"unique?":false,"index?":false}],
+        ["add-triple", "e1", "uid", "e1", {"mode":"create"}],
+        ["add-triple", "e1", "uname", "user", {"mode":"create"}]
+    ]"#)
+    apply_tx_steps(mut db, setup, 1)?
+    let profile_steps = tx_json(r#"[
+        ["add-triple", "e1", "pid", "e1", {"mode":"create"}],
+        ["add-triple", "e1", "pname", "profile", {"mode":"create"}]
+    ]"#)
+    let tx_id = apply_tx_steps(mut db, profile_steps, 2)?
+    assert tx_id == 2
+    let profile_names = db.values_for("e1", "pname")
+    assert (profile_names[0].as_str() ?? "") == "profile"
+
+    let duplicate_user = tx_json(r#"[
+        ["add-triple", "e1", "uname", "again", {"mode":"create"}]
+    ]"#)
+    let err = try {
+        apply_tx_steps(mut db, duplicate_user, 3)?
+        ""
+    } catch {
+        ModelError.BadStep { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err.contains("Creating entities that exist: e1")
+    assert db.tx_id == 2
+}
+
+test "create mode rejects existing entity after same-transaction delete-attr" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = delete_attr_seed_db()?
+        let steps = tx_json("[[\"delete-attr\",\"gtitle\"],[\"${op}\",\"g1\",\"gstatus\",\"active\",{\"mode\":\"create\"}]]")
+        let err = try {
+            apply_tx_steps(mut db, steps, 2)?
+            ""
+        } catch {
+            ModelError.BadStep { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert err.contains("Creating entities that exist: g1")
+        assert db.tx_id == 1
+        assert db.values_for("g1", "gtitle").len() == 1
+        assert db.values_for("g1", "gstatus").len() == 0
+    }
+}
+
+test "update mode succeeds after same-transaction delete-attr" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = delete_attr_seed_db()?
+        let steps = tx_json("[[\"delete-attr\",\"gtitle\"],[\"${op}\",\"g1\",\"gstatus\",\"active\",{\"mode\":\"update\"}]]")
+        let tx_id = apply_tx_steps(mut db, steps, 2)?
+        assert tx_id == 2
+        assert db.values_for("g1", "gtitle").len() == 0
+        let statuses = db.values_for("g1", "gstatus")
+        assert statuses.len() == 1
+        assert (statuses[0].as_str() ?? "") == "active"
+    }
+}
+
+test "create mode rejects attributes deleted in the same transaction" {
+    let ops = ["add-triple", "deep-merge-triple"]
+    for op in ops {
+        let db = modes_seed_db()?
+        let steps = tx_json("[[\"${op}\",\"g2\",\"gtitle\",\"created\",{\"mode\":\"create\"}],[\"delete-attr\",\"gtitle\"]]")
+        let err = try {
+            apply_tx_steps(mut db, steps, 2)?
+            ""
+        } catch {
+            ModelError.UnknownAttr { id } => id.clone()
+            _ => "unexpected error"
+        }
+        assert err == "gtitle"
+        assert db.tx_id == 1
+        assert !db.entity_exists("g2")
+        assert db.attrs.lookup("gtitle").is_some()
+    }
 }
