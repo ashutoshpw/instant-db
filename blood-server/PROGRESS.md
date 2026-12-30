@@ -399,16 +399,21 @@ limit, and upload staging under `TMPDIR`.
 
 ### Phase 2B — refresh-token auth on init (done)
 
-- `storage_schema.blood` bootstraps Blood-native auth tables `blood_app_users`
-  and `blood_app_refresh_tokens` (named PK/FK/check constraints and indexes,
-  partial unique app email index) on both fresh and upstream-migrated schemas,
-  is idempotent, and refuses partial `blood_app_%` auth relations before any
-  DDL without altering or deleting pre-existing tables.
-- `auth.blood` implements upstream-compatible UUID token hashing (16-byte
-  big-endian SHA-256 hex), `User` with JSON serialization, user/refresh-token
-  creation, and app-scoped `resolve_refresh_token` joining tokens to users
-  within the same `app_id`; unknown, malformed, revoked, or other-app tokens
-  resolve to `None`.
+- `storage_schema.blood` bootstraps the shared system-catalog creator/app and
+  the deterministic upstream Instant system-catalog attrs and idents for
+  `$users` (`id`, `email`, `type`, `imageURL`) and `$userRefreshTokens` (`id`,
+  `hashedToken`, `$user` with reverse `$users.$userRefreshTokens`) on fresh
+  and upstream-migrated schemas. Bootstrap is idempotent, refuses partial or
+  incompatible system catalogs and legacy `blood_app_*` auth relations before
+  DDL runs, and never alters or deletes pre-existing tables.
+- `auth.blood` implements upstream-compatible token hashing (lowercase hex
+  SHA-256 of the 16-byte UUID token), `User` with JSON serialization,
+  user/refresh-token creation, and app-scoped `resolve_refresh_token` as
+  shared system-catalog triples stored under the owning `app_id` with
+  matching `ea/eav/av/ave/vae` lookup columns. Refresh-token entities use a
+  deterministic UUID derived from the hash and link to users in the same app;
+  unknown, malformed, revoked, or other-app tokens resolve to `None`, and raw
+  tokens are never stored.
 - `protocol.blood` resolves an optional `refresh-token` during storage-aware
   `init` before marking the session initialized and records `Session.user` and
   `Session.admin` for future permission context. Valid tokens emit `init-ok`
@@ -417,10 +422,20 @@ limit, and upload staging under `TMPDIR`.
   supplied tokens that fail to resolve return an `init` error
   (`invalid refresh token`), leave the session uninitialized, and block
   subsequent `add-query`/`transact`. Raw tokens are never logged or returned.
-- Intentional notes: auth storage uses Blood-native `blood_app_*` tables
-  rather than upstream `app_users`/`app_user_refresh_tokens`; `admin?` is
-  deferred and always `false`; the raw `refresh_token` is omitted from
-  `auth.user` replies while unmodified `@instantdb/core` clients keep working.
+- `backup.blood` exports app-owned `$users`/`$userRefreshTokens` triples and
+  system-catalog schema without leaking other-app triples; `restore.blood`
+  normalizes catalog attrs/idents to their deterministic system IDs, restores
+  auth triples in the destination app, and keeps restored refresh tokens
+  resolvable. `migrations_compat_tests.blood` seeds an Instant-format catalog
+  before Blood opens a migrated database, and `restore_tests.blood` covers the
+  Postgres backup/restore auth round trip.
+- Supported: refresh-token lookup on `init` backed by the shared system
+  catalog. Still unsupported: signup, magic codes, guests, OAuth, token
+  management/revocation APIs, and permission enforcement.
+- Intentional notes: `admin?` is always `false` for now, the raw
+  `refresh_token` is omitted from `auth.user` replies while unmodified
+  `@instantdb/core` clients keep working, and auth lives in upstream-compatible
+  system-catalog triples rather than Blood-specific auth tables.
 
 ### Phase 2C — ephemeral rooms and presence (done)
 
