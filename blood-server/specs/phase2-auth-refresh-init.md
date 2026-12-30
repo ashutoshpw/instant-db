@@ -1,19 +1,20 @@
 # Phase 2B — refresh-token verify on WebSocket init
 
-Implement the first auth slice from `specs/auth.md`: resolve an app-scoped refresh token during `/runtime/session` `init` and emit the compatible auth payload. Reference upstream: `server/src/instant/model/app_user_refresh_token.clj`, `app_user.clj`, `reactive/session.clj`, and checked-in migrations.
+Resolve app-scoped Instant refresh tokens during `/runtime/session` `init`, recognize Instant-created sessions, emit compatible `init-ok` auth, and preserve backup/restore compatibility.
 
-## Exact files / line ranges
-- `blood-server/auth.blood` (new): hashed-token helpers, `create_refresh_token` (test/helper), `resolve_refresh_token(storage, app_id, token) -> Option<User>`; app-scoped, missing/revoked token -> `None`, token hashed at rest.
-- `blood-server/storage_schema.blood`: bootstrap/readiness support for the auth tables needed by this slice (`app_users`, `app_user_refresh_tokens`, and/or upstream-compatible hashed token storage); fresh and upstream-migrated schemas both accepted; partial/unknown schemas still refused before DDL.
-- `blood-server/protocol.blood:5-20` (`Session` fields), `:58-84` (storage-aware init), `:206-241` (`handle_init`).
-- `blood-server/auth_tests.blood` (new) and `blood-server/protocol_tests.blood`.
+## Plan
+
+1. `storage_schema.blood`: remove custom auth tables; bootstrap/validate the system-catalog app, `$users`/`$userRefreshTokens` attrs and idents on fresh and migrated schemas; refuse partial or incompatible catalogs.
+2. Map users to `$users` triples (`id`, `email`, `type`, `imageURL`) under app isolation, and refresh tokens to `$userRefreshTokens` triples (`id`, `hashedToken`, `$user`) linked to the same app.
+3. Use the deterministic system-catalog attr/ident IDs and system-catalog triples (`ea`/`eav` lookup columns) so Instant and Blood write/read the same rows.
+4. `auth.blood`: create/resolve users and refresh tokens as system-catalog triples; store only lowercase hex SHA-256 of the 16-byte UUID token; return `None` for missing, malformed, revoked, other-app, or invalid tokens.
+5. `auth_tests.blood`: keep fresh-schema guest/user/app-isolation/revoked/invalid coverage against triples; assert hashes are stored, not raw tokens.
+6. `migrations_compat_tests.blood`: add migrated-database coverage that inserts an Instant-format refresh-token/user triple set and verifies init succeeds.
+7. `protocol_tests.blood`: remove custom-table assumptions; preserve invalid/missing token init behavior and Phase 3 rooms/presence coverage.
+8. Update `README.md`/`PROGRESS.md`; verify `blood check`, `lint`, `build`, targeted tests, and full `scripts/test.sh` with runtime env overrides only.
 
 ## Acceptance criteria
-- `init` accepts optional `refresh-token`; when present it is resolved only within `app-id`. Valid token -> `init-ok` with `auth.user` fields (`id`, optional `email`/`imageURL`, `type`, `isGuest`, `refresh_token` behavior without leaking raw token in logs), `admin?` false unless explicitly resolved later.
-- Missing token -> `init-ok` with `user: null`, `admin?` false. Invalid/revoked/other-app token -> error reply referencing `init`; session stays uninitialized and no query/transact is allowed.
-- Session records resolved user identity for future permission context; no auth leaks between connections. Hashed tokens at rest; no raw token/code logging.
-- Tests cover guest/user lookup, app isolation, revoked/unknown token, and init-ok shape. Run `BLOOD_NO_VERDICT_CACHE=1 BLOOD_CC=clang-18 blood test auth_tests.blood protocol_tests.blood --engine vm` (plus Postgres tests) and full `BLOOD_CC=clang-18 ./scripts/test.sh`.
 
-## Workflow / isolation
-- Worktree DB names: `instant_blood_p2_test`, `instant_blood_p2_mig_test`; live test port `8902`. Parameterize this worktree's test DB constants/script defaults so concurrent suites never collide.
-- Edit-first; one commit per step; never bypass hooks; never merge; open PR against `ashutoshpw/instant-db` `main` only. Keep unmodified clients working.
+- Missing token -> `init-ok` with `auth.user: null`, `admin?: false`; valid app-scoped token -> `init-ok` with `id`, optional `email`/`imageURL`, `type`, `isGuest`, `admin?: false`.
+- Invalid/revoked/other-app token -> error referencing `init`; session remains uninitialized and blocks queries/transacts; no raw token logging.
+- No `blood_app_users` or `blood_app_refresh_tokens` storage remains; fresh and upstream-migrated schemas both work; tests pass with `BLOOD_NO_VERDICT_CACHE=1 BLOOD_CC=clang-18`.
