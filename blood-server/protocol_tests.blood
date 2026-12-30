@@ -856,3 +856,77 @@ test "rooms are isolated by app and disconnect removes memberships and presence"
     assert restarted.rooms.memberships.len() == 0
     assert !restarted.rooms.in_room("app-y", "same-id", "room")
 }
+
+@tag("postgres")
+test "postgres init and queries hide system refresh token attrs and triples" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(prt_open_storage()?)
+        defer prt_close_opt(move opt)
+        let app_id = prt_new_uuid()?
+        defer prt_cleanup_app(mut opt, app_id.clone())
+        prt_create_app(mut opt, app_id.clone())?
+
+        let user_id = prt_new_uuid()?
+        let token = prt_new_uuid()?
+        prt_seed_token(
+            mut opt,
+            app_id.clone(),
+            user_id.clone(),
+            token.clone(),
+            .Some("hidden@example.com".clone()),
+            "user".clone(),
+            .None,
+        )?
+
+        let store = Store.new()
+        let session = Session.new("sess-hidden")
+        let msg = "{\"op\":\"init\",\"app-id\":\"${app_id}\",\"refresh-token\":\"${token}\",\"client-event-id\":\"e1\"}"
+        let res = handle_message_with_storage(mut store, mut session, msg, 1, mut opt)
+        assert res.replies.len() == 1
+        assert res.replies[0].contains("init-ok")
+        assert !res.replies[0].contains(token)
+        let reply = prt_json(res.replies[0].clone())
+        let attrs = json_get(reply, "attrs") ?? std.json.Value.Null
+        assert attrs.is_array()
+        assert attrs.len() == 4
+        let saw_users_email = false
+        let i: u64 = 0
+        while i < attrs.len() {
+            let item = attrs.at(i) catch { NotFound {} => std.json.Value.Null }
+            let id = json_str_field(item.clone(), "id") ?? ""
+            let catalog = json_str_field(item, "catalog") ?? ""
+            assert catalog == "system"
+            assert id != SYSTEM_USER_REFRESH_TOKENS_ID_ATTR
+            assert id != SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR
+            assert id != SYSTEM_USER_REFRESH_TOKENS_USER_ATTR
+            if id == SYSTEM_USERS_EMAIL_ATTR { saw_users_email = true }
+            i += 1
+        }
+        assert saw_users_email
+        assert !res.replies[0].contains("hashedToken")
+        assert !res.replies[0].contains(r#"$userRefreshTokens"#)
+
+        let q_users = handle_message_with_storage(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"$users":{"$userRefreshTokens":{}}}}"#, 2, mut opt)
+        assert q_users.replies.len() == 1
+        assert q_users.replies[0].contains("add-query-ok")
+        assert q_users.replies[0].contains("hidden@example.com")
+        assert !q_users.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_ID_ATTR)
+        assert !q_users.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR)
+        assert !q_users.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_USER_ATTR)
+
+        let q_tokens = handle_message_with_storage(mut store, mut session, r#"{"op":"add-query","client-event-id":"e3","q":{"$userRefreshTokens":{}}}"#, 3, mut opt)
+        assert q_tokens.replies.len() == 1
+        assert q_tokens.replies[0].contains("add-query-ok")
+        assert q_tokens.replies[0].contains("\"join-rows\":[[]]")
+        assert !q_tokens.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_ID_ATTR)
+        assert !q_tokens.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR)
+        assert !q_tokens.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_USER_ATTR)
+
+        let refresh = refresh_messages(store, session)
+        assert refresh.len() == 1
+        assert refresh[0].contains("refresh-ok")
+        assert !refresh[0].contains(SYSTEM_USER_REFRESH_TOKENS_ID_ATTR)
+        assert !refresh[0].contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR)
+        assert !refresh[0].contains(SYSTEM_USER_REFRESH_TOKENS_USER_ATTR)
+    }
+}

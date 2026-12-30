@@ -71,7 +71,17 @@ pub fn eval_query_with_page_info(db: AppDb, q: std.json.Value) -> QueryOutput fa
         }
         _ => fail .BadQuery { message: "query must be an object" }
     }
-    QueryOutput { triples: dedup_triples(triples), page_info }
+    QueryOutput { triples: hide_internal_triples(dedup_triples(triples)), page_info }
+}
+
+priv fn hide_internal_triples(triples: Vec<Triple>) -> Vec<Triple> {
+    let out: Vec<Triple> = []
+    for t in triples {
+        if !is_user_refresh_token_attr_id(t.a.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
 }
 
 pub fn eval_query(db: AppDb, q: std.json.Value) -> Vec<Triple> fails { QueryError } {

@@ -146,6 +146,22 @@ priv fn parse_inferred(v: std.json.Value) -> Vec<str> {
     out
 }
 
+pub fn is_system_catalog_attr_id(id: str) -> bool {
+    id == SYSTEM_USERS_ID_ATTR
+    || id == SYSTEM_USERS_EMAIL_ATTR
+    || id == SYSTEM_USERS_TYPE_ATTR
+    || id == SYSTEM_USERS_IMAGE_URL_ATTR
+    || id == SYSTEM_USER_REFRESH_TOKENS_ID_ATTR
+    || id == SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR
+    || id == SYSTEM_USER_REFRESH_TOKENS_USER_ATTR
+}
+
+pub fn is_user_refresh_token_attr_id(id: str) -> bool {
+    id == SYSTEM_USER_REFRESH_TOKENS_ID_ATTR
+    || id == SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR
+    || id == SYSTEM_USER_REFRESH_TOKENS_USER_ATTR
+}
+
 pub fn attr_to_json(a: Attr) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"id\":")
@@ -192,7 +208,9 @@ pub fn attr_to_json(a: Attr) -> str {
         json_escape_into(mut out, a.inferred_types[i])
         i += 1
     }
-    out.push_str("],\"catalog\":\"user\"}")
+    out.push_str("],\"catalog\":")
+    out.push_str(if is_system_catalog_attr_id(a.id.clone()) { "\"system\"" } else { "\"user\"" })
+    out.push_byte(0x7d)
     out.to_str() ?? "{}"
 }
 
@@ -201,10 +219,16 @@ pub fn attrs_json(db: AppDb) -> str {
     out.push_byte(0x5b)
     let ids = db.attrs.keys()
     let i: u64 = 0
+    let first = true
     while i < ids.len() {
-        if i > 0 { out.push_byte(0x2c) }
         match db.attrs.lookup(ids[i].clone()) {
-            .Some(a) => out.push_str(attr_to_json(a))
+            .Some(a) => {
+                if !is_user_refresh_token_attr_id(a.id.clone()) {
+                    if !first { out.push_byte(0x2c) }
+                    first = false
+                    out.push_str(attr_to_json(a))
+                }
+            }
             .None => {}
         }
         i += 1
@@ -492,9 +516,14 @@ pub fn triples_json(triples: Vec<Triple>) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte(0x5b)
     let i: u64 = 0
+    let first = true
     while i < triples.len() {
-        if i > 0 { out.push_byte(0x2c) }
-        out.push_str(triple_json(triples[i].clone()))
+        let t = triples[i].clone()
+        if !is_user_refresh_token_attr_id(t.a.clone()) {
+            if !first { out.push_byte(0x2c) }
+            first = false
+            out.push_str(triple_json(t))
+        }
         i += 1
     }
     out.push_byte(0x5d)

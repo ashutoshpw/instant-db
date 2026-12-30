@@ -158,3 +158,121 @@ test "parse_attr reads Instant attr JSON" {
         .Many => assert false
     }
 }
+
+fn catalog_test_attr(id: str, etype: str, label: str, ident_id: str) -> Attr {
+    Attr {
+        id: id.clone(),
+        value_type: .Blob,
+        cardinality: .One,
+        forward: Ident { id: ident_id.clone(), etype: etype.clone(), label: label.clone() },
+        reverse: Option.None<Ident>,
+        unique: false,
+        index: false,
+        required: false,
+        inferred_types: [],
+    }
+}
+
+test "attr_to_json emits system catalog for system attrs and user for app attrs" {
+    let user_attr = catalog_test_attr(
+        "attr-title".clone(),
+        "goals".clone(),
+        "title".clone(),
+        "ident-title".clone(),
+    )
+    let users_attr = catalog_test_attr(
+        SYSTEM_USERS_EMAIL_ATTR.clone(),
+        r#"$users"#.clone(),
+        "email".clone(),
+        SYSTEM_USERS_EMAIL_IDENT.clone(),
+    )
+    let refresh_attr = catalog_test_attr(
+        SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone(),
+        r#"$userRefreshTokens"#.clone(),
+        "hashedToken".clone(),
+        SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_IDENT.clone(),
+    )
+    assert attr_to_json(user_attr).contains("\"catalog\":\"user\"")
+    assert attr_to_json(users_attr).contains("\"catalog\":\"system\"")
+    assert attr_to_json(refresh_attr).contains("\"catalog\":\"system\"")
+}
+
+test "attrs_json hides refresh token attrs and keeps system users attrs" {
+    let db = AppDb.new("app")
+    db.put_attr(catalog_test_attr(
+        "attr-title".clone(),
+        "goals".clone(),
+        "title".clone(),
+        "ident-title".clone(),
+    ))
+    db.put_attr(catalog_test_attr(
+        SYSTEM_USERS_EMAIL_ATTR.clone(),
+        r#"$users"#.clone(),
+        "email".clone(),
+        SYSTEM_USERS_EMAIL_IDENT.clone(),
+    ))
+    db.put_attr(catalog_test_attr(
+        SYSTEM_USER_REFRESH_TOKENS_ID_ATTR.clone(),
+        r#"$userRefreshTokens"#.clone(),
+        "id".clone(),
+        SYSTEM_USER_REFRESH_TOKENS_ID_IDENT.clone(),
+    ))
+    db.put_attr(catalog_test_attr(
+        SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone(),
+        r#"$userRefreshTokens"#.clone(),
+        "hashedToken".clone(),
+        SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_IDENT.clone(),
+    ))
+    db.put_attr(catalog_test_attr(
+        SYSTEM_USER_REFRESH_TOKENS_USER_ATTR.clone(),
+        r#"$userRefreshTokens"#.clone(),
+        r#"$user"#.clone(),
+        SYSTEM_USER_REFRESH_TOKENS_USER_IDENT.clone(),
+    ))
+
+    let out = attrs_json(db)
+    let parsed = std.json.Value.parse(out.clone())?
+    assert parsed.is_array()
+    assert parsed.len() == 2
+    assert !out.contains(SYSTEM_USER_REFRESH_TOKENS_ID_ATTR.clone())
+    assert !out.contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone())
+    assert !out.contains(SYSTEM_USER_REFRESH_TOKENS_USER_ATTR.clone())
+    let saw_title = false
+    let saw_users = false
+    let i: u64 = 0
+    while i < parsed.len() {
+        let item = parsed.at(i) catch { NotFound {} => std.json.Value.Null }
+        let id = json_str_field(item.clone(), "id") ?? ""
+        let catalog = json_str_field(item, "catalog") ?? ""
+        if id == "attr-title" {
+            assert catalog == "user"
+            saw_title = true
+        } else if id == SYSTEM_USERS_EMAIL_ATTR {
+            assert catalog == "system"
+            saw_users = true
+        }
+        i += 1
+    }
+    assert saw_title
+    assert saw_users
+}
+
+test "triples_json hides refresh token triples and keeps normal triples" {
+    let triples: Vec<Triple> = [
+        Triple { e: "g1", a: "attr-title", v: json_str_val("ship"), t: 1 },
+        Triple {
+            e: "rt1",
+            a: SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone(),
+            v: json_str_val("secret-hash"),
+            t: 2,
+        },
+    ]
+    let out = triples_json(triples)
+    let parsed = std.json.Value.parse(out.clone())?
+    assert parsed.is_array()
+    assert parsed.len() == 1
+    assert out.contains("attr-title")
+    assert out.contains("ship")
+    assert !out.contains("secret-hash")
+    assert !out.contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone())
+}
