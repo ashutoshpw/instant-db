@@ -123,6 +123,219 @@ pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, 
     }
 }
 
+// ---- Perm-check routes (POST /admin/query_perms_check and
+// POST /admin/transact_perms_check) ----
+
+// Perm-check impersonation, step A: only the literal admin principal and
+// {"guest": <id>} are recognized. Anything naming the admin principal is
+// rejected with the exact upstream error.
+// TODO(step B): resolve as-token / as-email / as-guest contexts here the
+// same way the runtime ops resolve them.
+priv fn perms_as_admin(v: std.json.Value) -> bool {
+    match v.as_str() {
+        .Some(s) => return s == "admin",
+        .None => {}
+    }
+    match json_get(v, "admin") {
+        .Some(_) => return true,
+        .None => {}
+    }
+    false
+}
+
+priv fn perms_admin_rejection() -> AdminResponse {
+    AdminResponse { status: 400, body: admin_error_json("bad-request", "Cannot test perms as admin") }
+}
+
+// Entry point for POST /admin/query_perms_check. Same auth as
+// /admin/query; evaluates the InstaQL as the impersonated principal
+// against the app's permission rules. There is no rule engine yet, so
+// evaluation uses default-allow semantics (no rules => every check
+// passes) and each checked rule renders as the reduced tuple
+// ["view", <etype>, true]; rule-wheres is empty. `result` carries the
+// plain object tree.
+pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let token_v = match token {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let q = match json_get(parsed, "query") {
+        .Some(v) => v,
+        .None => return admin_param_response("The query param is missing."),
+    }
+    // TODO(step B): full as-user resolution (as-token / as-email / as-guest).
+    let as_user = match json_get(parsed, "as-user") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if perms_as_admin(as_user) {
+        return perms_admin_rejection()
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    let outcome = admin_run_perms_query(mut s, app_id_v, token_v, q)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    match outcome {
+        .Invalid => invalid,
+        .StorageFail => invalid,
+        .Bad { message } => admin_param_response(message),
+        .Ready { body } => AdminResponse { status: 200, body: body },
+    }
+}
+
+priv fn admin_run_perms_query(mut s: Storage, app_id: str, token: str, q: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
+    if !verify_admin_token(mut s, app_id.clone(), token) {
+        return .Invalid
+    }
+    let loaded = Storage.load_app(mut s, app_id) catch { _ => return .StorageFail }
+    let db = match loaded {
+        .Some(snapshot) => AppDb.from_snapshot(snapshot),
+        .None => return .Invalid,
+    }
+    let output = eval_query_with_page_info(db, q) catch {
+        e => return .Bad { message: query_error_message(e) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"check-results\":[")
+    let wrote: u64 = 0
+    match q {
+        .Object { keys, .. } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if wrote > 0 { out.push_byte(0x2c) }
+                out.push_byte(0x5b)
+                out.push_str(json_str("view"))
+                out.push_byte(0x2c)
+                out.push_str(json_str(keys[i].clone()))
+                out.push_byte(0x2c)
+                out.push_str("true")
+                out.push_byte(0x5d)
+                wrote += 1
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out.push_str("],\"result\":")
+    out.push_str(admin_object_tree_json(db, q, output))
+    out.push_str(",\"rule-wheres\":[]}")
+    .Ready { body: out.to_str() ?? "{}" }
+}
+
+// Entry point for POST /admin/transact_perms_check. Same auth as
+// /admin/transact; plans the tx through the normal TransactionPlan
+// machinery WITHOUT committing and reports whether every planned step
+// would pass the app's permission rules. No rule engine exists yet, so
+// checks use default-allow semantics and each planned program step
+// renders as a reduced tuple; committed? is always false and tx-id is
+// the prospective next transaction id.
+pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let token_v = match token {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let steps = match json_get(parsed, "steps") {
+        .Some(v) => v,
+        .None => return admin_param_response("The steps param is missing."),
+    }
+    // TODO(step B): full as-user resolution (as-token / as-email / as-guest).
+    let as_user = match json_get(parsed, "as-user") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if perms_as_admin(as_user) {
+        return perms_admin_rejection()
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    let outcome = admin_run_perms_transact(mut s, app_id_v, token_v, steps)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    match outcome {
+        .Invalid => invalid,
+        .StorageFail => invalid,
+        .Bad { message } => admin_param_response(message),
+        .Ready { body } => AdminResponse { status: 200, body: body },
+    }
+}
+
+priv fn admin_run_perms_transact(mut s: Storage, app_id: str, token: str, steps: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !verify_admin_token(mut s, app_id.clone(), token) {
+        return .Invalid
+    }
+    let base_tx: i64 = 0
+    let loaded = Storage.load_app(mut s, app_id.clone()) catch { _ => return .StorageFail }
+    let before = match loaded {
+        .Some(snapshot) => {
+            base_tx = snapshot.tx_id
+            AppDb.from_snapshot(snapshot)
+        }
+        .None => AppDb.new(app_id.clone()),
+    }
+    let next = before.clone()
+    let _local_id = apply_tx_steps(mut next, steps, admin_now_millis()) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let plan = TransactionPlan.between(before, next)
+    // Dry run: report the prospective tx id; nothing is committed.
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tx-id\":")
+    out.push_str(i64_text(base_tx + 1))
+    out.push_str(",\"all-checks-ok?\":true,\"committed?\":false,\"check-results\":[")
+    let wrote: u64 = 0
+    let i: u64 = 0
+    while i < plan.attrs_upsert.len() {
+        if wrote > 0 { out.push_byte(0x2c) }
+        out.push_byte(0x5b)
+        out.push_str(json_str("add-attr"))
+        out.push_byte(0x2c)
+        out.push_str(json_str(plan.attrs_upsert[i].id.clone()))
+        out.push_byte(0x2c)
+        out.push_str("true")
+        out.push_byte(0x5d)
+        wrote += 1
+        i += 1
+    }
+    let j: u64 = 0
+    while j < plan.triples_upsert.len() {
+        if wrote > 0 { out.push_byte(0x2c) }
+        out.push_byte(0x5b)
+        out.push_str(json_str("add-triple"))
+        out.push_byte(0x2c)
+        out.push_str(json_str(plan.triples_upsert[j].e.clone()))
+        out.push_byte(0x2c)
+        out.push_str(json_str(plan.triples_upsert[j].a.clone()))
+        out.push_byte(0x2c)
+        out.push_str("true")
+        out.push_byte(0x5d)
+        wrote += 1
+        j += 1
+    }
+    out.push_str("]}")
+    .Ready { body: out.to_str() ?? "{}" }
+}
+
 // Storage failures collapse into .StorageFail so the caller renders the
 // exact record-not-found body; malformed queries produce .Bad with a
 // human-readable message.
