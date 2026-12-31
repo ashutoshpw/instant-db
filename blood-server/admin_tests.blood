@@ -364,18 +364,19 @@ test "postgres admin perm checks plan without committing and reject admin impers
         assert n == 1
 
         // Query perms check as an anonymous guest (as-guest header, no
-        // admin token) with no rules: all three keys are present and
-        // every check is default-allow.
+        // admin token) with no rules: no rules installed means no checks
+        // are reported and the result is unfiltered (CEL task G).
         let g1 = adm_new_uuid()?
         let qp_body = "{\"query\":{\"goal\":{}}}"
         let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), qp_body)
         assert r.status == 200
-        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
+        assert r.body.contains("\"check-results\":[]")
         assert r.body.contains("\"result\":{\"goal\":[]}")
-        assert r.body.contains("\"rule-wheres\":[]}")
 
-        // Transact perms check: the dry run reports a numeric tx id, every
-        // check ok, and nothing committed.
+        // Transact perms check: the dry run reports a numeric tx id,
+        // nothing committed, and real per-step verdicts (CEL task G): the
+        // add-attr schema step denies a guest principal per task F, while
+        // the plain triple passes with no rules installed.
         let attr_id = adm_new_uuid()?
         let ident_id = adm_new_uuid()?
         let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
@@ -383,9 +384,9 @@ test "postgres admin perm checks plan without committing and reject admin impers
         assert r.status == 200
         assert r.body.contains("\"tx-id\":")
         assert !r.body.contains("\"tx-id\":\"")
-        assert r.body.contains("\"all-checks-ok?\":true")
+        assert r.body.contains("\"all-checks-ok?\":false")
         assert r.body.contains("\"committed?\":false")
-        assert r.body.contains("[\"add-attr\",\"${attr_id}\",true]")
+        assert r.body.contains("[\"add-attr\",\"${attr_id}\",false]")
         assert r.body.contains("[\"add-triple\",\"${g1}\",\"${attr_id}\",true]")
 
         // Nothing was written: the planned object is absent via admin query.
@@ -527,7 +528,7 @@ test "postgres admin schema renders catalog and as-email/as-token/as-guest heade
         assert r.body.contains("Cannot test perms as admin")
         let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"goal\":{}}}")
         assert r.status == 200
-        assert r.body.contains("\"check-results\":[[\"view\",\"goal\",true]]")
+        assert r.body.contains("\"check-results\":[]")
 
         // Unresolvable principals use the param-missing error shape.
         let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_email("nobody@example.com".clone()), "{\"query\":{\"goal\":{}}}")

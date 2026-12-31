@@ -533,12 +533,16 @@ priv fn perms_admin_rejection() -> AdminResponse {
 
 // Entry point for POST /admin/query_perms_check. Same auth as
 // /admin/query; evaluates the InstaQL as the impersonated principal
-// against the app's permission rules. There is no rule engine yet, so
-// evaluation uses default-allow semantics (no rules => every check
-// passes) and each checked rule renders as the reduced tuple
-// ["view", <etype>, true]; rule-wheres is empty. `result` carries the
-// plain object tree.
-pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+// against the app's permission rules (CEL task G). Filtering reuses the
+// websocket query path's task-E enforcement, so `result` carries the
+// permission-filtered object tree; `check-results` reports one entry per
+// (entity type, id, label) with the resolved program, the entity's
+// record map and the verdict. `rules-override` supplies rules for this
+// request only (the code document inline, as a JSON string, or wrapped
+// as {"app_id", "code"}); without it the stored rules apply. The body's
+// `ip-override`/`origin-override` (non-blank strings) ride into the
+// rules' `request` binding.
+pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
     let app_id_v = match app_id {
         .Some(v) => v,
@@ -551,6 +555,12 @@ pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Opti
         .Some(v) => v,
         .None => return admin_param_response("The query param is missing."),
     }
+    let rules_doc = match admin_rules_override_doc(json_get(parsed, "rules-override") ?? std.json.Value.Null) {
+        .Ok(doc) => doc,
+        .Err(message) => return admin_param_response(message),
+    }
+    let ip_override = admin_override_text(json_get(parsed, "ip-override") ?? std.json.Value.Null)
+    let origin_override = admin_override_text(json_get(parsed, "origin-override") ?? std.json.Value.Null)
     let s = match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => return invalid,
         .Some(v) => v,
@@ -594,7 +604,7 @@ pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Opti
             return admin_malformed_param_response(message)
         }
     }
-    let outcome = admin_run_perms_query(mut s, app_id_v, q, principal)
+    let outcome = admin_run_perms_query(mut s, app_id_v, q, rules_doc, ip_override, origin_override, principal)
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     admin_discard_storage_option(move old_storage)
     match outcome {
@@ -605,58 +615,148 @@ pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Opti
     }
 }
 
-priv fn admin_run_perms_query(mut s: Storage, app_id: str, q: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
-    // The impersonated principal rides along for rule evaluation; with no
-    // rules installed, checks stay default-allow regardless of who it is.
-    let _as_user = match principal {
-        .Admin => "admin".clone()
-        .Guest => "".clone()
-        .Bad { .. } => "".clone()
-        .Malformed { .. } => "".clone()
-        .Entity { id } => id
-    }
-    let loaded = Storage.load_app(mut s, app_id) catch { _ => return .StorageFail }
+// CEL task G: rules come from `rules-override` (synthesized as a rules
+// row over the request's app id) or the stored row; with no rules at all
+// every check passes (the ws path's no-rules convention). The query runs
+// through the task-E filter extended with per-check reporting, so the
+// filtered `result` and the reported verdicts can never disagree.
+priv fn admin_run_perms_query(mut s: Storage, app_id: str, q: std.json.Value, rules_doc: Option<std.json.Value>, ip: Option<str>, origin: Option<str>, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let loaded = Storage.load_app(mut s, app_id.clone()) catch { _ => return .StorageFail }
     let db = match loaded {
         .Some(snapshot) => AppDb.from_snapshot(snapshot),
         .None => return .Invalid,
     }
-    let output = eval_query_with_page_info(db, q) catch {
+    let rules = match rules_doc {
+        .Some(doc) => Option.Some(RulesRow { code: doc.clone(), version: 0 }),
+        .None => rules_get(mut s, app_id.clone()) catch { _ => return .StorageFail },
+    }
+    // `$$ruleParams` is metadata, not a query clause (matches the
+    // websocket path): stripped before the evaluator runs, bound through
+    // the original query.
+    let eval_q = strip_rule_params(q.clone())
+    let output = eval_query_with_page_info(db.clone(), eval_q.clone()) catch {
         e => return .Bad { message: query_error_message(e) }
     }
+    let user_id = match principal {
+        .Entity { id } => Option.Some(id.clone()),
+        _ => Option.None<str>,
+    }
+    let session_user = match user_id {
+        .Some(uid) => Option.Some(User { id: uid, email: Option.None<str>, image_url: Option.None<str>, type: "email".clone(), is_guest: false }),
+        .None => Option.None<User>,
+    }
+    let session = Session {
+        id: "".clone(),
+        app_id: app_id.clone(),
+        inited: true,
+        queries: [],
+        user: session_user,
+        admin: false,
+    }
+    let checked = enforce_query_output_checked(db.clone(), rules, session, q.clone(), admin_now_millis(), output, ip, origin) catch {
+        e => return .Bad { message: query_perm_error_message(e) }
+    }
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"check-results\":[")
-    let wrote: u64 = 0
-    match q {
-        .Object { keys, .. } => {
+    out.push_str("{\"result\":")
+    out.push_str(admin_object_tree_json(db, eval_q, checked.output))
+    out.push_str(",\"check-results\":[")
+    let i: u64 = 0
+    while i < checked.checks.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        let c = checked.checks[i].clone()
+        out.push_str("{\"id\":")
+        out.push_str(json_str(c.eid.clone()))
+        out.push_str(",\"entity\":")
+        out.push_str(json_str(c.etype.clone()))
+        out.push_str(",\"label\":")
+        out.push_str(json_str(c.label.clone()))
+        out.push_str(",\"record\":")
+        out.push_str(c.record.clone())
+        out.push_str(",\"program\":{\"code\":")
+        out.push_str(json_str(c.code.clone()))
+        out.push_str(",\"display-code\":")
+        out.push_str(json_str(c.code.clone()))
+        out.push_str(",\"etype\":")
+        out.push_str(json_str(c.etype.clone()))
+        out.push_str(",\"action\":")
+        out.push_str(json_str(c.action.clone()))
+        out.push_str("},\"check\":")
+        if c.ok {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        out.push_byte(0x7d)
+        i += 1
+    }
+    out.push_str("]}")
+    .Ready { body: out.to_str() ?? "{}" }
+}
+
+// CEL task G: the query perms-check body's `rules-override` — either the
+// stored pair shape {"app_id", "code"} or the bare rules code object.
+// Nothing is validated here: per the spec error model, compile errors in
+// an override surface at resolve time as the exact eval-failure message,
+// exactly like stored rules.
+priv fn admin_rules_override_doc(v: std.json.Value) -> Result<Option<std.json.Value>, str> {
+    match v {
+        .Null => .Ok(Option.None<std.json.Value>),
+        .Object { keys, values } => {
+            let has_app: bool = false
+            let code_slot: Option<std.json.Value> = Option.None<std.json.Value>
             let i: u64 = 0
             while i < keys.len() {
-                if wrote > 0 { out.push_byte(0x2c) }
-                out.push_byte(0x5b)
-                out.push_str(json_str("view"))
-                out.push_byte(0x2c)
-                out.push_str(json_str(keys[i].clone()))
-                out.push_byte(0x2c)
-                out.push_str("true")
-                out.push_byte(0x5d)
-                wrote += 1
+                if keys[i] == "app_id" {
+                    has_app = true
+                }
+                if keys[i] == "code" {
+                    code_slot = Option.Some(values[i].clone())
+                }
                 i += 1
             }
-        }
-        _ => {}
+            match code_slot {
+                .Some(code) => {
+                    if has_app {
+                        match code {
+                            .Object { .. } => .Ok(Option.Some(code.clone())),
+                            _ => .Err("The rules-override.code value must be a JSON object."),
+                        }
+                    } else {
+                        // A code object that merely contains a "code" key.
+                        .Ok(Option.Some(v.clone()))
+                    }
+                },
+                .None => .Ok(Option.Some(v.clone())),
+            }
+        },
+        _ => .Err("The rules-override value must be a JSON object."),
     }
-    out.push_str("],\"result\":")
-    out.push_str(admin_object_tree_json(db, q, output))
-    out.push_str(",\"rule-wheres\":[]}")
-    .Ready { body: out.to_str() ?? "{}" }
+}
+
+// CEL task G: `ip-override`/`origin-override` — a non-blank string rides
+// into the rules' request binding; anything else binds null.
+priv fn admin_override_text(v: std.json.Value) -> Option<str> {
+    match v.as_str() {
+        .Some(s) => {
+            let trimmed = std.text.trim(s.clone())
+            if trimmed.len() == 0 {
+                Option.None<str>
+            } else {
+                Option.Some(trimmed)
+            }
+        },
+        .None => Option.None<str>,
+    }
 }
 
 // Entry point for POST /admin/transact_perms_check. Same auth as
 // /admin/transact; plans the tx through the normal TransactionPlan
 // machinery WITHOUT committing and reports whether every planned step
-// would pass the app's permission rules. No rule engine exists yet, so
-// checks use default-allow semantics and each planned program step
-// renders as a reduced tuple; committed? is always false and tx-id is
-// the prospective next transaction id.
+// would pass the app's permission rules (CEL task G: the same task-F
+// checks the ws transact path runs pre-commit, evaluated as the
+// impersonated principal against the stored rules or the body's
+// `rules-override`). committed? is always false and tx-id is the
+// prospective next transaction id.
 pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
     let app_id_v = match app_id {
@@ -670,6 +770,10 @@ pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: O
         .Some(v) => v,
         .None => return admin_param_response("The steps param is missing."),
     }
+    let rules_doc = match admin_rules_override_doc(json_get(parsed, "rules-override") ?? std.json.Value.Null) {
+        .Ok(doc) => doc,
+        .Err(message) => return admin_param_response(message),
+    }
     let s = match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => return invalid,
         .Some(v) => v,
@@ -713,7 +817,7 @@ pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: O
             return admin_malformed_param_response(message)
         }
     }
-    let outcome = admin_run_perms_transact(mut s, app_id_v, steps, principal)
+    let outcome = admin_run_perms_transact(mut s, app_id_v, steps, rules_doc, principal)
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     admin_discard_storage_option(move old_storage)
     match outcome {
@@ -724,16 +828,129 @@ pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: O
     }
 }
 
-priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    // The impersonated principal rides along for rule evaluation; with no
-    // rules installed, checks stay default-allow regardless of who it is.
-    let _as_user = match principal {
-        .Admin => "admin".clone()
-        .Guest => "".clone()
-        .Bad { .. } => "".clone()
-        .Malformed { .. } => "".clone()
-        .Entity { id } => id
+// CEL task G: per-step verdicts for the transact perms-check dry run.
+// `step_ok` aligns with plan.triples_upsert (the steps the response
+// reports); `overall` is the real task-F gate: any attr-schema step
+// denies, and every triple check (upserts and deletes) must pass.
+priv struct AdminTxChecks {
+    pub step_ok: Vec<bool>,
+    pub overall: bool,
+}
+
+// CEL task G wrappers around the task-F checks: each turns a Denied
+// verdict into a false step verdict so the dry run can report per-step
+// results; evaluation failures still propagate with their exact message.
+priv fn admin_tx_entity_ok(code: std.json.Value, mut outcomes: Map<str, RuleOutcome>, mut verdicts: Map<str, bool>, before: AppDb, after: AppDb, auth: CelVal, rule_params: CelVal, now_ms: i64, eid: str, etype: str) -> bool fails { TxPermError } {
+    tx_check_entity(code, mut outcomes, mut verdicts, before, after, auth, rule_params, now_ms, eid, etype) catch {
+        e => match e {
+            .Denied => return false,
+            .Eval { message } => fail TxPermError.Eval { message: message.clone() },
+        }
     }
+    true
+}
+
+priv fn admin_tx_link_ok(code: std.json.Value, mut outcomes: Map<str, RuleOutcome>, mut verdicts: Map<str, bool>, before: AppDb, after: AppDb, auth: CelVal, rule_params: CelVal, now_ms: i64, t: Triple, attr: Attr, is_link: bool) -> bool fails { TxPermError } {
+    tx_check_link(code, mut outcomes, mut verdicts, before, after, auth, rule_params, now_ms, t, attr, is_link) catch {
+        e => match e {
+            .Denied => return false,
+            .Eval { message } => fail TxPermError.Eval { message: message.clone() },
+        }
+    }
+    true
+}
+
+priv fn admin_tx_delete_ok(code: std.json.Value, mut outcomes: Map<str, RuleOutcome>, mut verdicts: Map<str, bool>, before: AppDb, auth: CelVal, rule_params: CelVal, now_ms: i64, eid: str, etype: str) -> bool fails { TxPermError } {
+    tx_check_delete(code, mut outcomes, mut verdicts, before, auth, rule_params, now_ms, eid, etype) catch {
+        e => match e {
+            .Denied => return false,
+            .Eval { message } => fail TxPermError.Eval { message: message.clone() },
+        }
+    }
+    true
+}
+
+// Walks the plan with the task-F checks (same step order as
+// enforce_tx_permissions), collecting per-step verdicts and the overall
+// gate without ever committing.
+priv fn admin_tx_check_plan(rules: Option<RulesRow>, session: Session, plan: TransactionPlan, before: AppDb, after: AppDb, now_ms: i64) -> AdminTxChecks fails { TxPermError } {
+    // Task-F exact semantics: any attr-schema step denies the tx no
+    // matter what the rules say (the schema check precedes the rules
+    // lookup there).
+    let overall = plan.attrs_upsert.len() == 0 && plan.attrs_delete.len() == 0
+    let step_ok: Vec<bool> = []
+    let row = match rules {
+        .Some(r) => r,
+        .None => {
+            // No rules: every triple step passes (ws no-rules convention).
+            let i: u64 = 0
+            while i < plan.triples_upsert.len() {
+                step_ok.push(true)
+                i += 1
+            }
+            return AdminTxChecks { step_ok: step_ok, overall: overall }
+        },
+    }
+    let code = row.code
+    let session_user_id = match session.user {
+        .Some(user) => Option.Some(user.id.clone()),
+        .None => Option.None<str>,
+    }
+    let auth = auth_cel_map(before.clone(), session_user_id)
+    let rule_params = cel_val_map([])
+    let outcomes: Map<str, RuleOutcome> = Map.new()
+    let verdicts: Map<str, bool> = Map.new()
+    let ui: u64 = 0
+    while ui < plan.triples_upsert.len() {
+        let t = plan.triples_upsert[ui].clone()
+        match before.attrs.lookup(t.a.clone()) {
+            .Some(attr) => {
+                if attr.value_type is .Ref {
+                    let ok = admin_tx_link_ok(code.clone(), mut outcomes, mut verdicts, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, t.clone(), attr.clone(), true)?
+                    step_ok.push(ok)
+                    if !ok { overall = false }
+                } else {
+                    let ok = admin_tx_entity_ok(code.clone(), mut outcomes, mut verdicts, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, t.e.clone(), attr.forward.etype.clone())?
+                    step_ok.push(ok)
+                    if !ok { overall = false }
+                }
+            },
+            .None => {
+                step_ok.push(true)
+            },
+        }
+        ui += 1
+    }
+    let di: u64 = 0
+    while di < plan.triples_delete.len() {
+        let key = plan.triples_delete[di].clone()
+        match before.attrs.lookup(key.a.clone()) {
+            .Some(attr) => {
+                if attr.value_type is .Ref {
+                    let t = Triple { e: key.e.clone(), a: key.a.clone(), v: key.v.clone(), t: 0 }
+                    let ok = admin_tx_link_ok(code.clone(), mut outcomes, mut verdicts, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, t, attr.clone(), false)?
+                    if !ok { overall = false }
+                } else {
+                    let ok = admin_tx_delete_ok(code.clone(), mut outcomes, mut verdicts, before.clone(), auth.clone(), rule_params.clone(), now_ms, key.e.clone(), attr.forward.etype.clone())?
+                    if !ok { overall = false }
+                }
+            },
+            .None => {},
+        }
+        di += 1
+    }
+    AdminTxChecks { step_ok: step_ok, overall: overall }
+}
+
+// CEL task G: rules come from `rules-override` or the stored row (no
+// rules at all => every triple step passes); the tx is planned through
+// the normal TransactionPlan machinery, checked with the task-F
+// pre-commit checks as the impersonated principal, and NOTHING is
+// committed. The response keeps the stub's shape: prospective tx-id,
+// computed all-checks-ok?, committed? always false, per-step
+// check-results (add-attr tuples are always false: schema steps deny
+// non-admin principals per task-F).
+priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Value, rules_doc: Option<std.json.Value>, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let base_tx: i64 = 0
     let loaded = Storage.load_app(mut s, app_id.clone()) catch { _ => return .StorageFail }
     let before = match loaded {
@@ -747,12 +964,43 @@ priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Va
     let _local_id = apply_tx_steps(mut next, steps, admin_now_millis()) catch {
         e => return .Bad { message: model_error_message(e) }
     }
-    let plan = TransactionPlan.between(before, next)
-    // Dry run: report the prospective tx id; nothing is committed.
+    let plan = TransactionPlan.between(before.clone(), next.clone())
+    let rules = match rules_doc {
+        .Some(doc) => Option.Some(RulesRow { code: doc.clone(), version: 0 }),
+        .None => rules_get(mut s, app_id.clone()) catch { _ => return .StorageFail },
+    }
+    let user_id = match principal {
+        .Entity { id } => Option.Some(id.clone()),
+        .Admin => Option.None<str>,
+        .Guest => Option.None<str>,
+        .Bad { .. } => Option.None<str>,
+        .Malformed { .. } => Option.None<str>,
+    }
+    let session_user = match user_id {
+        .Some(uid) => Option.Some(User { id: uid, email: Option.None<str>, image_url: Option.None<str>, type: "email".clone(), is_guest: false }),
+        .None => Option.None<User>,
+    }
+    let session = Session {
+        id: "".clone(),
+        app_id: app_id.clone(),
+        inited: true,
+        queries: [],
+        user: session_user,
+        admin: false,
+    }
+    let checks = admin_tx_check_plan(rules, session, plan.clone(), before, next, admin_now_millis()) catch {
+        e => return .Bad { message: tx_perm_error_message(e) }
+    }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"tx-id\":")
     out.push_str(i64_text(base_tx + 1))
-    out.push_str(",\"all-checks-ok?\":true,\"committed?\":false,\"check-results\":[")
+    out.push_str(",\"all-checks-ok?\":")
+    if checks.overall {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"committed?\":false,\"check-results\":[")
     let wrote: u64 = 0
     let i: u64 = 0
     while i < plan.attrs_upsert.len() {
@@ -762,7 +1010,7 @@ priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Va
         out.push_byte(0x2c)
         out.push_str(json_str(plan.attrs_upsert[i].id.clone()))
         out.push_byte(0x2c)
-        out.push_str("true")
+        out.push_str("false")
         out.push_byte(0x5d)
         wrote += 1
         i += 1
@@ -777,7 +1025,11 @@ priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Va
         out.push_byte(0x2c)
         out.push_str(json_str(plan.triples_upsert[j].a.clone()))
         out.push_byte(0x2c)
-        out.push_str("true")
+        if checks.step_ok[j] {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
         out.push_byte(0x5d)
         wrote += 1
         j += 1

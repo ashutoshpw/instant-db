@@ -579,12 +579,46 @@ priv fn eval_rule_bool(outcome: RuleOutcome, bindings: Vec<CelBinding>) -> bool 
 
 // Enforces view/fields rules on a query result (non-admin sessions with
 // stored rules only). Any failure carries the exact upstream message.
+// One evaluated permission check reported to the perms-check route
+// (CEL task G): the entity-level `view` check (label "") or a per-field
+// check (label = the attribute's forward label). `record` is the entity's
+// attribute map as JSON — the same map the rule was evaluated against.
+pub struct QueryCheck {
+    pub etype: str,
+    pub label: str,
+    pub eid: str,
+    pub record: str,
+    pub code: str,
+    pub action: str,
+    pub ok: bool,
+}
+
+priv struct CheckedQueryOutput {
+    pub output: QueryOutput,
+    pub checks: Vec<QueryCheck>,
+}
+
+// Task-E enforcement (websocket query path): filters the evaluated output
+// through the app's permission rules. Compliance wrapper over
+// enforce_query_output_checked — no per-check entries, no request
+// ip/origin, exactly the pre-task-G behavior.
 priv fn enforce_query_output(db: AppDb, rules: Option<RulesRow>, session: Session, q: std.json.Value, now_ms: i64, output: QueryOutput) -> QueryOutput fails { QueryPermError } {
+    let checked = enforce_query_output_checked(db, rules, session, q, now_ms, output, Option.None<str>, Option.None<str>)?
+    checked.output
+}
+
+// The task-E walk, extended for CEL task G's perms-check route: threads
+// `ip`/`origin` into the request binding and reports one entry per
+// evaluated (entity type, entity id, label) check with its verdict, the
+// resolved program source and the entity map as JSON.
+priv fn enforce_query_output_checked(db: AppDb, rules: Option<RulesRow>, session: Session, q: std.json.Value, now_ms: i64, output: QueryOutput, ip: Option<str>, origin: Option<str>) -> CheckedQueryOutput fails { QueryPermError } {
     // Admin sessions bypass permission rules entirely.
-    if session.admin { return output.clone() }
+    if session.admin {
+        return CheckedQueryOutput { output: output.clone(), checks: [] }
+    }
     let row = match rules {
         .Some(r) => r,
-        .None => return output.clone(),
+        .None => return CheckedQueryOutput { output: output.clone(), checks: [] },
     }
     let code = row.code
     let rule_params = rule_params_of(q)
@@ -613,6 +647,9 @@ priv fn enforce_query_output(db: AppDb, rules: Option<RulesRow>, session: Sessio
     let auth_ready = false
     let auth_val = cel_val_map([])
     let kept: Vec<Triple> = []
+    // CEL task G: per-check entries for the perms-check route.
+    let checks: Vec<QueryCheck> = []
+    let check_seen: Map<str, bool> = Map.new()
     let ei: u64 = 0
     while ei < order.len() {
         let eid = order[ei].clone()
@@ -661,12 +698,22 @@ priv fn enforce_query_output(db: AppDb, rules: Option<RulesRow>, session: Sessio
                 auth_ready = true
             }
             let data = entity_cel_map(db.clone(), rows.clone())
-            let bindings = rule_bindings(data, auth_val.clone(), rule_params.clone(), now_ms)
+            let bindings = rule_bindings_request(data, auth_val.clone(), rule_params.clone(), now_ms, ip.clone(), origin.clone())
             let allowed = try {
-                eval_rule_bool(view_outcome, bindings)?
+                eval_rule_bool(view_outcome.clone(), bindings)?
             } catch {
                 _ => fail QueryPermError.Eval { message: perm_rule_error(etype.clone(), "view") }
             }
+            // CEL task G: report the entity-level view check.
+            checks.push(QueryCheck {
+                etype: etype.clone(),
+                label: "".clone(),
+                eid: eid.clone(),
+                record: entity_record_json(db.clone(), rows.clone()),
+                code: rule_outcome_code(view_outcome.clone()),
+                action: "view".clone(),
+                ok: allowed,
+            })
             if !allowed {
                 // Denied entity: drop every one of its triples (children of
                 // link queries prune here too). page_info stays untouched —
@@ -703,11 +750,29 @@ priv fn enforce_query_output(db: AppDb, rules: Option<RulesRow>, session: Sessio
                             auth_ready = true
                         }
                         let data = entity_cel_map(db.clone(), rows.clone())
-                        let bindings = rule_bindings(data, auth_val.clone(), rule_params.clone(), now_ms)
+                        let bindings = rule_bindings_request(data, auth_val.clone(), rule_params.clone(), now_ms, ip.clone(), origin.clone())
                         let attr_allowed = try {
-                            eval_rule_bool(f_outcome, bindings)?
+                            eval_rule_bool(f_outcome.clone(), bindings)?
                         } catch {
                             _ => fail QueryPermError.Eval { message: perm_rule_error(etype.clone(), "fields.${label}") }
+                        }
+                        // CEL task G: report the per-field view check once
+                        // per (entity type, id, label).
+                        let check_key = "${etype}|${eid}|${label}"
+                        match check_seen.lookup(check_key.clone()) {
+                            .Some(_) => {},
+                            .None => {
+                                check_seen.insert(check_key.clone(), true)
+                                checks.push(QueryCheck {
+                                    etype: etype.clone(),
+                                    label: label.clone(),
+                                    eid: eid.clone(),
+                                    record: entity_record_json(db.clone(), rows.clone()),
+                                    code: rule_outcome_code(f_outcome.clone()),
+                                    action: "fields.${label}".clone(),
+                                    ok: attr_allowed,
+                                })
+                            },
                         }
                         if !attr_allowed { drop_attr = true }
                     }
@@ -721,7 +786,77 @@ priv fn enforce_query_output(db: AppDb, rules: Option<RulesRow>, session: Sessio
         }
         ei += 1
     }
-    QueryOutput { triples: kept, page_info: output.page_info.clone() }
+    CheckedQueryOutput {
+        output: QueryOutput { triples: kept, page_info: output.page_info.clone() },
+        checks: checks,
+    }
+}
+
+// Message for a failed query-side permission check (CEL task G: the
+// perms-check route surfaces it like the ws path does).
+priv fn query_perm_error_message(e: QueryPermError) -> str {
+    match e {
+        .Eval { message } => message.clone(),
+    }
+}
+
+// The source of a resolved program (stored expression or system-etype
+// fallback); "" when no program resolved.
+priv fn rule_outcome_code(o: RuleOutcome) -> str {
+    match o {
+        .Program { code } => code.clone(),
+        .SystemFallback { code } => code.clone(),
+        .None => "".clone(),
+    }
+}
+
+// The `record` reported in perms-check entries: the entity's attribute
+// map (forward label -> value) as a JSON object, mirroring the `data`
+// binding the check was evaluated with.
+priv fn entity_record_json(db: AppDb, rows: Vec<Triple>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7b)
+    let wrote: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        match db.attrs.lookup(rows[i].a.clone()) {
+            .Some(attr) => {
+                if wrote > 0 { out.push_byte(0x2c) }
+                json_escape_into(mut out, attr.forward.label.clone())
+                out.push_byte(0x3a)
+                out.push_str(rows[i].v.encode())
+                wrote += 1
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+// Bindings for perms-check evaluation (CEL task G): the task-E set with
+// the request's `ip` and `origin` threaded in — null when the request
+// supplies no override, per the spec bindings table.
+priv fn rule_bindings_request(data: CelVal, auth: CelVal, rule_params: CelVal, now_ms: i64, ip: Option<str>, origin: Option<str>) -> Vec<CelBinding> {
+    let ip_val = match ip {
+        .Some(v) => cel_val_str(v),
+        .None => cel_val_null(),
+    }
+    let origin_val = match origin {
+        .Some(v) => cel_val_str(v),
+        .None => cel_val_null(),
+    }
+    [
+        cel_binding("data", data),
+        cel_binding("auth", auth),
+        cel_binding("ruleParams", rule_params),
+        cel_binding("request", cel_val_map([
+            cel_val_entry("time", cel_val_timestamp(now_ms)),
+            cel_val_entry("ip", ip_val),
+            cel_val_entry("origin", origin_val),
+        ])),
+    ]
 }
 
 // ---------------------------------------------------------------------------

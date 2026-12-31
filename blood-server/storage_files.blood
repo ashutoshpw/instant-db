@@ -56,20 +56,97 @@ pub struct FileDownloadResponse {
     pub body: Vec<u8>,
 }
 
-// The StoragePolicy seam. Blood ships no rules/CEL engine yet, so the default
-// policy is admin-only (phase3 spec): authenticated non-guest sessions act as
-// admins and guests/anonymous callers are denied — mirroring upstream
-// assert-storage-permission!, which denies when no program exists. Kept as a
-// plain top-level function taking (app id, action, user, path) so a rules
-// engine can replace it without touching the routes.
-pub fn storage_files_policy(app_id: str, action: str, user: Option<User>, path: str) -> bool {
-    let _ = app_id
-    let _ = action
-    let _ = path
-    match user {
-        .Some(u) => !u.is_guest,
-        .None => false,
+// The StoragePolicy seam, now backed by real `$files` permission rules
+// (CEL task G). The app's `$files.<action>` program resolves through the
+// same chain as table rules (task D): a stored code wins; with no rules row
+// the upstream system fallback applies, and `$files` falls back to "false"
+// — so apps without stored rules DENY storage operations.
+//
+// BEHAVIOR CHANGE vs PR #14: that milestone shipped this seam as
+// admin-by-default (authenticated non-guest sessions were allowed; guests
+// and anonymous callers were denied) with rules left to a later engine.
+// Real rules evaluation is stricter: every upload/view/delete now needs an
+// explicit `$files` allow rule, and an app with no rules row denies all
+// three actions. Upstream matches — its storage routes evaluate
+// get-program! over the same system fallback.
+//
+// Bindings follow the phase3 spec table: data = {"path": <path>}, auth =
+// the authenticated user's $users entity map, ruleParams = {} (storage
+// requests carry none) and request = {"time", "ip", "origin"} (Blood's HTTP
+// layer exposes no peer address, so ip is null; origin comes from the
+// Origin header). Resolution/evaluation failures FAIL the operation with
+// the exact upstream perm-rule error message — never a silent allow.
+priv fn storage_files_policy(mut storage: Storage, app_id: str, action: str, user: Option<User>, path: str, request_ip: Option<str>, origin: Option<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FileApiError } {
+    // The cores resolve a refresh-token user before calling the policy;
+    // keep a defensive deny for anonymous callers anyway.
+    let uid = match user {
+        .Some(u) => u.id.clone(),
+        .None => return false,
     }
+    // No rules row means an empty code document: `$files` still resolves —
+    // to the system fallback "false" — through rules_resolve_program.
+    let code = match try { rules_get(mut storage, app_id.clone())? } catch { e => fail FileApiError.Storage { message: std.text.show(e) } } {
+        .Some(row) => row.code,
+        .None => std.json.Value.parse("{}") ?? fail FileApiError.Storage { message: "invalid empty rules code" },
+    }
+    let outcome = try {
+        rules_resolve_program(code, "$$files", action.clone(), "")?
+    } catch { _ => fail FileApiError.Forbidden { message: perm_rule_error("$$files", action.clone()) } }
+    // $files always has a fallback program; keep the defensive deny so a
+    // None outcome can never allow.
+    if outcome_is_none(outcome) {
+        return false
+    }
+    let auth = file_auth_cel_map(mut storage, app_id, uid)?
+    let ip_val = match request_ip {
+        .Some(v) => cel_val_str(v),
+        .None => cel_val_null(),
+    }
+    let origin_val = match origin {
+        .Some(v) => cel_val_str(v),
+        .None => cel_val_null(),
+    }
+    let bindings: Vec<CelBinding> = [
+        cel_binding("data", cel_val_map([cel_val_entry("path", cel_val_str(path))])),
+        cel_binding("auth", auth),
+        cel_binding("ruleParams", cel_val_map([])),
+        cel_binding("request", cel_val_map([
+            cel_val_entry("time", cel_val_timestamp(admin_now_millis())),
+            cel_val_entry("ip", ip_val),
+            cel_val_entry("origin", origin_val),
+        ])),
+    ]
+    let allowed = try {
+        eval_rule_bool(outcome, bindings)?
+    } catch { _ => fail FileApiError.Forbidden { message: perm_rule_error("$$files", action.clone()) } }
+    allowed
+}
+
+// The `auth` binding for storage rules: the authenticated user's $users
+// entity map. Built with a targeted triples/attrs join — Storage.load_app
+// would snapshot the whole app for one entity — mirroring auth_cel_map's
+// shape: the id plus every non-id $users label.
+priv fn file_auth_cel_map(mut storage: Storage, app_id: str, user_id: str) -> CelVal needs { std.sys.Net, std.sys.Poll } fails { FileApiError } {
+    let aid = pg.decode_uuid(app_id) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let entity = pg.decode_uuid(user_id) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let triple_deletion = if sf_has_column(mut storage, "triples", "deletion") { " AND t.deletion = false" } else { "" }
+    let attr_deletion = if sf_has_column(mut storage, "attrs", "deletion_marked_at") { " AND a.deletion_marked_at IS NULL" } else { "" }
+    let sql = "SELECT a.label, t.value::text FROM triples t JOIN attrs a ON a.id=t.attr_id AND a.etype='$$users' AND a.label <> 'id'${attr_deletion} WHERE t.app_id=$1::uuid AND t.entity_id=$2::uuid${triple_deletion}"
+    let rows = storage.conn.query(sql, [pg.Param.uuid(aid), pg.Param.uuid(entity)], 745, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let entries: Vec<CelValEntry> = [cel_val_entry("id", cel_val_str(user_id.clone()))]
+    for row in rows.rows {
+        let label = sf_row_text_or_storage(row.clone(), 0)?
+        let value_text = sf_row_text_or_storage(row, 1)?
+        let v = std.json.Value.parse(value_text) ?? std.json.Value.Null
+        entries.push(cel_val_entry(label, cel_val_from_json(v)))
+    }
+    cel_val_map(entries)
+}
+
+// The HTTP Origin header, or .None when absent — the `origin` request
+// binding for storage rules (unmodified core clients don't send one).
+priv fn file_request_origin(head: str) -> Option<str> {
+    header_value(head, "origin")
 }
 
 // Upstream instant.storage.s3/location-id->bin: (mod (Math/abs (.hashCode
@@ -101,7 +178,7 @@ pub fn location_id_bin(location_id: str) -> u64 {
 // Full upload request handling: parses the request, authenticates, stores the
 // blob and transacts the $files metadata. Never fails — every failure becomes
 // an HTTP status with an upstream-compatible JSON body.
-pub fn storage_upload_response(mut storage: Storage, head: str, body: [u8]) -> FileResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn storage_upload_response(mut storage: Storage, head: str, body: [u8]) -> FileResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let outcome: Result<UploadOutcome, FileApiError> = try {
         .Ok(file_upload_core(mut storage, head, body)?)
     } catch { e => .Err(e) }
@@ -185,7 +262,7 @@ priv fn file_download_ids(target: str) -> (str, str) fails { FileApiError } {
 // "view"), and serves the stored blob bytes with their stored content
 // type/disposition. Never fails — every failure becomes an HTTP status with
 // an upstream-compatible JSON body.
-pub fn storage_download_response(mut storage: Storage, head: str, target: str) -> FileDownloadResponse needs { std.sys.Net, std.sys.Poll } {
+pub fn storage_download_response(mut storage: Storage, head: str, target: str) -> FileDownloadResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let outcome: Result<FileDownloadResponse, FileApiError> = try {
         .Ok(file_download_core(mut storage, head, target)?)
     } catch { e => .Err(e) }
@@ -198,7 +275,7 @@ pub fn storage_download_response(mut storage: Storage, head: str, target: str) -
     }
 }
 
-priv fn file_download_core(mut storage: Storage, head: str, target: str) -> FileDownloadResponse needs { std.sys.Net, std.sys.Poll } fails { FileApiError } {
+priv fn file_download_core(mut storage: Storage, head: str, target: str) -> FileDownloadResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FileApiError } {
     let (app_id, location_id) = file_download_ids(target)?
     // 1. The app must exist (upstream wrap-app-id 404, checked before auth).
     //    A malformed app id simply matches no app.
@@ -222,8 +299,10 @@ priv fn file_download_core(mut storage: Storage, head: str, target: str) -> File
         .Some(u) => u,
         .None => fail FileApiError.Unauthorized,
     }
-    // 3. Policy: deny-by-default; guests and anonymous callers are denied.
-    if !storage_files_policy(app_text, "view", Option.Some(user), location_id) {
+    // 3. Policy: real $files.view rules evaluation (CEL task G). Rule
+    //    denials and evaluation failures are 403 below.
+    let origin = file_request_origin(head)
+    if !storage_files_policy(mut storage, app_text.clone(), "view", Option.Some(user), location_id.clone(), Option.None<str>, origin)? {
         fail FileApiError.Forbidden { message: "Unauthorized" }
     }
     // 4. Resolve the $files entity by location-id and read its stored
@@ -273,7 +352,7 @@ priv fn file_download_core(mut storage: Storage, head: str, target: str) -> File
     }
 }
 
-priv fn file_upload_core(mut storage: Storage, head: str, body: [u8]) -> UploadOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { FileApiError } {
+priv fn file_upload_core(mut storage: Storage, head: str, body: [u8]) -> UploadOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { FileApiError } {
     let (method, target) = file_request_line(head)?
     if method != "PUT" {
         fail FileApiError.BadRequest { message: "method not allowed" }
@@ -304,10 +383,11 @@ priv fn file_upload_core(mut storage: Storage, head: str, body: [u8]) -> UploadO
     }
     // 4. Path: `path` header, `filename` header, then `filename` query param.
     let path = file_request_path(head, target)?
-    // 5. Policy: deny-by-default; anonymous callers are rejected. Policy
-    //    denials are 403 (matching download/delete); only missing or invalid
-    //    credentials above are 401.
-    if !storage_files_policy(app_id, "create", Option.Some(user), path) {
+    // 5. Policy: real $files.create rules evaluation (CEL task G). Rule
+    //    denials and evaluation failures are 403 below; only missing or
+    //    invalid credentials above are 401.
+    let origin = file_request_origin(head)
+    if !storage_files_policy(mut storage, app_id.clone(), "create", Option.Some(user), path.clone(), Option.None<str>, origin)? {
         fail FileApiError.Forbidden { message: "Unauthorized" }
     }
     let content_type = file_coerce_content_type(head)
@@ -611,7 +691,7 @@ priv fn sf_row_opt_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fails 
 // becomes an HTTP status with an upstream-compatible JSON body. A request
 // for a path with no file still answers 200 with id null (idempotent
 // delete).
-pub fn storage_delete_response(mut storage: Storage, head: str, body: [u8]) -> FileResponse needs { std.sys.Net, std.sys.Poll } {
+pub fn storage_delete_response(mut storage: Storage, head: str, body: [u8]) -> FileResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let outcome: Result<Option<str>, FileApiError> = try {
         .Ok(file_delete_core(mut storage, head, body)?)
     } catch { e => .Err(e) }
@@ -630,7 +710,7 @@ pub fn storage_delete_response(mut storage: Storage, head: str, body: [u8]) -> F
     }
 }
 
-priv fn file_delete_core(mut storage: Storage, head: str, body: [u8]) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { FileApiError } {
+priv fn file_delete_core(mut storage: Storage, head: str, body: [u8]) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FileApiError } {
     let (method, target) = file_request_line(head)?
     if method != "DELETE" {
         fail FileApiError.BadRequest { message: "method not allowed" }
@@ -660,9 +740,11 @@ priv fn file_delete_core(mut storage: Storage, head: str, body: [u8]) -> Option<
     }
     // 4. Path: `filename` or `path` query parameter, then JSON {"path"} body.
     let path = file_delete_path(target, body)?
-    // 5. Policy: deny-by-default; guests and anonymous callers are denied
-    //    with the same 403 the download route uses.
-    if !storage_files_policy(app_id, "delete", Option.Some(user), path) {
+    // 5. Policy: real $files.delete rules evaluation (CEL task G). Rule
+    //    denials and evaluation failures use the same 403 the download
+    //    route uses.
+    let origin = file_request_origin(head)
+    if !storage_files_policy(mut storage, app_id.clone(), "delete", Option.Some(user), path.clone(), Option.None<str>, origin)? {
         fail FileApiError.Forbidden { message: "Unauthorized" }
     }
     let triple_deletion = if sf_has_column(mut storage, "triples", "deletion") { " AND deletion = false" } else { "" }

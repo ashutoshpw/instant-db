@@ -1,0 +1,538 @@
+namespace instant_blood
+
+// CEL task G tests: the `$files` storage policy seam and the real admin
+// perms-check endpoints, exercised against postgres.
+//
+// Coverage:
+// - storage seam (a): no rules => `$files.create` denied with the system
+//   fallback "false" (deny-by-default); explicit allow rule => allowed;
+//   explicit deny rule => denied; the `auth.type` binding distinguishes
+//   user vs guest sessions;
+// - storage rule evaluation failure (b): a rule that compiles but fails at
+//   evaluation (field access on a string) fails the upload with 403 and
+//   the exact upstream perm-rule message, and writes nothing (the same
+//   path uploads fine once allow rules are installed);
+// - POST /admin/query_perms_check (c): `rules-override` (bare code object
+//   and the wrapped {"app_id","code"} shape) filters the result and emits
+//   per-entity check-results (id/entity/label/record/program/check) with
+//   `code` == `display-code`; `$$ruleParams` in the query binds into the
+//   programs; malformed override shapes are the param-missing 400s;
+// - admin query perms-check evaluation failure (b): the exact perm-rule
+//   message as a 400 param-missing body;
+// - stored rules + `ip-override` (d): the override binds into `request.ip`
+//   (null when absent), filtering with stored (not override) rules;
+// - POST /admin/transact_perms_check (e): real per-step verdicts under a
+//   rules-override (deny => `all-checks-ok?` false), `committed?` always
+//   false, and nothing written either way; evaluation failure is the exact
+//   perm-rule message as a 400;
+// - plain /admin/query and /admin/transact (f): stored deny rules do not
+//   filter admin traffic, and a `rules-override` in the body is accepted
+//   but ignored there.
+//
+// Conventions follow cel_tx_tests.blood / admin_tests.blood: seed rules
+// via `rules_put`, fresh UUID attrs/idents/entities per test, `$users`
+// rows created via `auth.create_app_user` before the handlers load their
+// app snapshots, and tx-ids asserted as numbers only (never adjacency).
+// Raw `r#"..."#` strings keep `$` literally (rules JSON with `$files`);
+// normal strings double the dollar for the wire (`$$$$ruleParams`).
+
+fn cpc_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn cpc_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn cpc_uuid(text: str) -> std.Uuid fails { StorageError } {
+    try { pg.decode_uuid(text)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+}
+
+fn cpc_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: cpc_database_url() })?
+}
+
+fn cpc_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn cpc_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "test storage slot is empty" },
+    }
+}
+
+fn cpc_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+// --- owned-Storage variants (the storage-route tests hold the handle) ---
+
+fn cpc_cleanup_storage(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { _ => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1::uuid", [pg.Param.uuid(aid)], 952, .Auto)?; true } catch { _ => false }
+}
+
+fn cpc_create_app_storage(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = cpc_uuid(app_id)?
+    let creator = cpc_uuid(SYSTEM_CREATOR.clone())?
+    let _ = storage.conn.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'cel-perms-check-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 951, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn cpc_seed_user_storage(mut storage: Storage, app_id: str, user_id: str, token: str, email: Option<str>, user_type: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    if !create_app_user(mut storage, app_id.clone(), user_id.clone(), email, user_type, .None) {
+        fail StorageError.Codec { message: "failed to create app user" }
+    }
+    match create_refresh_token(mut storage, app_id, user_id, token) {
+        .Some(_) => {}
+        .None => fail StorageError.Codec { message: "failed to create refresh token" },
+    }
+}
+
+fn cpc_put_rules_storage(mut storage: Storage, app_id: str, code_text: str) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let code = std.json.Value.parse(code_text) catch { _ => fail .Codec { message: "test rules code is not valid JSON" } }
+    rules_put(mut storage, app_id, code)?
+}
+
+// --- Option<Storage> variants (the admin-route tests pass the slot) -----
+
+fn cpc_exec(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cpc_take(mut slot)?
+    defer cpc_restore(mut slot, move s)
+    s.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn cpc_create_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = cpc_uuid(app_id)?
+    let creator = cpc_uuid(SYSTEM_CREATOR.clone())?
+    let _ = cpc_exec(mut slot, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'cel-perms-check-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 951)?
+}
+
+fn cpc_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { _ => return }
+    let _ = try { cpc_exec(mut slot, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 952)?; true } catch { _ => false }
+}
+
+fn cpc_seed_user(
+    mut slot: Option<Storage>,
+    app_id: str,
+    user_id: str,
+    token: str,
+    email: Option<str>,
+    user_type: str,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cpc_take(mut slot)?
+    defer cpc_restore(mut slot, move s)
+    let _ = cpc_seed_user_storage(mut s, app_id, user_id, token, email, user_type)?
+}
+
+fn cpc_seed_admin_token(mut slot: Option<Storage>, app_id: str, token: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cpc_take(mut slot)?
+    defer cpc_restore(mut slot, move s)
+    let token_uuid = cpc_uuid(token)?
+    let app_uuid = cpc_uuid(app_id)?
+    let n = s.conn.exec(
+        "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)",
+        [pg.Param.uuid(token_uuid), pg.Param.uuid(app_uuid)],
+        953,
+        .Auto,
+    ) catch { e => fail .Database { message: std.text.show(e) } }
+    if n != 1 {
+        fail StorageError.Codec { message: "failed to seed admin token" }
+    }
+}
+
+fn cpc_put_rules(mut slot: Option<Storage>, app_id: str, code_text: str) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cpc_take(mut slot)?
+    defer cpc_restore(mut slot, move s)
+    cpc_put_rules_storage(mut s, app_id, code_text)?
+}
+
+// Drives the PUT /storage/upload route the way storage_files_tests does.
+fn cpc_upload(mut storage: Storage, app_id: str, token: str, path: str, content: str) -> FileResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let clen = content.len()
+    let head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: ${path}\r\ncontent-type: text/plain\r\ncontent-length: ${clen}\r\n\r\n"
+    let body = std.bytes.Bytes.new()
+    body.push_str(content)
+    storage_upload_response(mut storage, head, body.view_of())
+}
+
+fn cpc_imp_none() -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.None<str>, guest: Option.None<str> }
+}
+
+fn cpc_imp_guest() -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.None<str>, guest: Option.Some("true".clone()) }
+}
+
+fn cpc_imp_token(token: str) -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.Some(token.clone()), guest: Option.None<str> }
+}
+
+// The result tree for one etype as text (check-results records include
+// denied entities too, so exclusion asserts must read this section only).
+fn cpc_result_text(body: str, etype: str) -> str {
+    let parsed = std.json.Value.parse(body) catch { _ => std.json.Value.Null }
+    let result = json_get(parsed, "result") ?? std.json.Value.Null
+    (json_get(result, etype) ?? std.json.Value.Null).encode()
+}
+
+// Finds the check-results entry for one entity id.
+fn cpc_check_entry(checks: std.json.Value, eid: str) -> std.json.Value {
+    if !checks.is_array() { return std.json.Value.Null }
+    let i: u64 = 0
+    while i < checks.len() {
+        let entry = checks.at(i) catch { NotFound {} => std.json.Value.Null }
+        let id = json_get(entry, "id") ?? std.json.Value.Null
+        if (id.as_str() ?? "") == eid { return entry }
+        i += 1
+    }
+    std.json.Value.Null
+}
+
+@tag("postgres")
+test "postgres storage files policy denies by default and honors allow and deny rules (CEL task G)" {
+    provide { std.sys.Host } {
+        let storage = cpc_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = cpc_new_uuid()?
+        defer cpc_cleanup_storage(mut storage, app_id.clone())
+        cpc_create_app_storage(mut storage, app_id.clone())?
+
+        let user_id = cpc_new_uuid()?
+        let token = cpc_new_uuid()?
+        cpc_seed_user_storage(mut storage, app_id.clone(), user_id.clone(), token.clone(), .None, "user".clone())?
+        let guest_id = cpc_new_uuid()?
+        let guest_token = cpc_new_uuid()?
+        cpc_seed_user_storage(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone(), .None, "guest".clone())?
+
+        // No rules installed: the `$files.create` program resolves to the
+        // system fallback "false" (deny-by-default), so an authenticated
+        // upload is 403, not 200.
+        let res = cpc_upload(mut storage, app_id.clone(), token.clone(), "g/no-rules.txt", "nope")
+        assert res.status == 403
+        assert res.body == "{\"error\":{\"message\":\"Unauthorized\"}}"
+
+        // An explicit allow rule opens the upload.
+        let _ = cpc_put_rules_storage(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"true"}}}"#)?
+        let res = cpc_upload(mut storage, app_id.clone(), token.clone(), "g/allow.txt", "nope")
+        assert res.status == 200
+        assert res.body.contains("\"size\":4")
+
+        // An explicit deny rule closes it again.
+        let _ = cpc_put_rules_storage(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"false"}}}"#)?
+        let res = cpc_upload(mut storage, app_id.clone(), token.clone(), "g/deny.txt", "nope")
+        assert res.status == 403
+        assert res.body == "{\"error\":{\"message\":\"Unauthorized\"}}"
+
+        // The `auth` binding is the caller's $users map: a rule keyed on
+        // `auth.type` admits the user session and denies the guest one.
+        let _ = cpc_put_rules_storage(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"auth.type == 'user'"}}}"#)?
+        let res = cpc_upload(mut storage, app_id.clone(), token.clone(), "g/user-only.txt", "nope")
+        assert res.status == 200
+        let res = cpc_upload(mut storage, app_id.clone(), guest_token.clone(), "g/guest.txt", "nope")
+        assert res.status == 403
+        assert res.body == "{\"error\":{\"message\":\"Unauthorized\"}}"
+    }
+}
+
+@tag("postgres")
+test "postgres storage files rule evaluation failure fails with the exact perm-rule message (CEL task G)" {
+    provide { std.sys.Host } {
+        let storage = cpc_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = cpc_new_uuid()?
+        defer cpc_cleanup_storage(mut storage, app_id.clone())
+        cpc_create_app_storage(mut storage, app_id.clone())?
+
+        let user_id = cpc_new_uuid()?
+        let token = cpc_new_uuid()?
+        cpc_seed_user_storage(mut storage, app_id.clone(), user_id.clone(), token.clone(), .None, "user".clone())?
+
+        // The rule must COMPILE (rules_put validates compilation) but fail
+        // at evaluation: `data` binds {"path"}, so `data.path.nope` is a
+        // field access on a string.
+        let _ = cpc_put_rules_storage(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"data.path.nope == 'x'"}}}"#)?
+        let res = cpc_upload(mut storage, app_id.clone(), token.clone(), "g/broken.txt", "nope")
+        assert res.status == 403
+        assert res.body == r#"{"error":{"message":"Could not evaluate permission rule for `$files.create`. You may have a typo. Debug this in the sandbox and then update your permission rules."}}"#
+
+        // Nothing was written by the failed attempt: once allow rules are
+        // installed, the same path uploads cleanly (a duplicate-path
+        // collision would fail here).
+        let _ = cpc_put_rules_storage(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"true"}}}"#)?
+        let res = cpc_upload(mut storage, app_id.clone(), token.clone(), "g/broken.txt", "nope")
+        assert res.status == 200
+        assert res.body.contains("\"size\":4")
+    }
+}
+
+@tag("postgres")
+test "postgres admin query perms check filters with rules-override and reports per-entity checks (CEL task G)" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(cpc_open_storage()?)
+        defer cpc_close_opt(move opt)
+        let app_id = cpc_new_uuid()?
+        defer cpc_cleanup_app(mut opt, app_id.clone())
+        cpc_create_app(mut opt, app_id.clone())?
+
+        let token = cpc_new_uuid()?
+        cpc_seed_admin_token(mut opt, app_id.clone(), token.clone())?
+
+        // u1 owns todos 1/2, u2 owns todo 3. Both rows are seeded through
+        // the auth seeder before any handler loads its snapshot.
+        let user_id = cpc_new_uuid()?
+        let user2_id = cpc_new_uuid()?
+        let u1_token = cpc_new_uuid()?
+        cpc_seed_user(mut opt, app_id.clone(), user_id.clone(), u1_token.clone(), .Some("cpc-u1@example.com".clone()), "user".clone())?
+        cpc_seed_user(mut opt, app_id.clone(), user2_id.clone(), cpc_new_uuid()?, .Some("cpc-u2@example.com".clone()), "user".clone())?
+
+        // Seed the schema and data through the plain admin transact (the
+        // admin principal bypasses rules there).
+        let title_attr = cpc_new_uuid()?
+        let title_ident = cpc_new_uuid()?
+        let owner_attr = cpc_new_uuid()?
+        let owner_ident = cpc_new_uuid()?
+        let t1 = cpc_new_uuid()?
+        let t2 = cpc_new_uuid()?
+        let t3 = cpc_new_uuid()?
+        let seed = "{\"steps\":[[\"add-attr\",{\"id\":\"${title_attr}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${title_ident}\",\"todos\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-attr\",{\"id\":\"${owner_attr}\",\"value-type\":\"ref\",\"cardinality\":\"one\",\"forward-identity\":[\"${owner_ident}\",\"todos\",\"owner\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${t1}\",\"${title_attr}\",\"alpha\"],[\"add-triple\",\"${t1}\",\"${owner_attr}\",\"${user_id}\"],[\"add-triple\",\"${t2}\",\"${title_attr}\",\"beta\"],[\"add-triple\",\"${t2}\",\"${owner_attr}\",\"${user_id}\"],[\"add-triple\",\"${t3}\",\"${title_attr}\",\"gamma\"],[\"add-triple\",\"${t3}\",\"${owner_attr}\",\"${user2_id}\"]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), seed)
+        assert r.status == 200
+
+        // Bare-code rules-override, impersonating u1 via as-token (no
+        // admin authorization needed for that header): u1 sees only their
+        // own todos, and each entity gets one view check entry.
+        let body = "{\"query\":{\"todos\":{}},\"rules-override\":{\"todos\":{\"allow\":{\"view\":\"data.owner == auth.id\"}}}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_token(u1_token.clone()), body)
+        assert r.status == 200
+        assert r.body.contains("\"result\":{\"todos\":[")
+        let rt = cpc_result_text(r.body.clone(), "todos")
+        assert rt.contains("alpha")
+        assert rt.contains("beta")
+        assert !rt.contains("gamma")
+        // The result tree carries each entity's id; asserting both of u1's
+        // ids (alpha/beta above) pins the row set without depending on how
+        // the ref `owner` field renders in the tree.
+        assert rt.contains("${t1}")
+        assert rt.contains("${t2}")
+
+        let parsed = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
+        let checks = json_get(parsed, "check-results") ?? std.json.Value.Null
+        assert checks.is_array()
+        assert checks.len() == 3
+
+        let c1 = cpc_check_entry(checks.clone(), t1.clone()).encode()
+        assert c1.contains("\"check\":true")
+        assert c1.contains("\"entity\":\"todos\"")
+        assert c1.contains("\"label\":\"\"")
+        assert c1.contains("\"action\":\"view\"")
+        assert c1.contains("\"owner\":\"${user_id}\"")
+        assert c1.contains("\"title\":\"alpha\"")
+        assert c1.contains("\"code\":\"data.owner == auth.id\"")
+        assert c1.contains("\"display-code\":\"data.owner == auth.id\"")
+        assert c1.contains("\"etype\":\"todos\"")
+        let c3 = cpc_check_entry(checks.clone(), t3.clone()).encode()
+        assert c3.contains("\"check\":false")
+        assert c3.contains("\"owner\":\"${user2_id}\"")
+
+        // The wrapped {"app_id","code"} override shape behaves the same.
+        let wrapped = "{\"query\":{\"todos\":{}},\"rules-override\":{\"app_id\":\"${app_id}\",\"code\":{\"todos\":{\"allow\":{\"view\":\"data.owner == auth.id\"}}}}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_token(u1_token.clone()), wrapped)
+        assert r.status == 200
+        let rt = cpc_result_text(r.body.clone(), "todos")
+        assert rt.contains("alpha")
+        assert !rt.contains("gamma")
+
+        // `$$ruleParams` from the query object binds into the programs: as
+        // a guest with owner == u2, only todo 3 survives.
+        let rp_body = "{\"query\":{\"$$$$ruleParams\":{\"owner\":\"${user2_id}\"},\"todos\":{}},\"rules-override\":{\"todos\":{\"allow\":{\"view\":\"data.owner == ruleParams.owner\"}}}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), rp_body)
+        assert r.status == 200
+        let rt = cpc_result_text(r.body.clone(), "todos")
+        assert rt.contains("gamma")
+        assert !rt.contains("alpha")
+
+        // An evaluation failure (the rule compiles but `data.owner.nope` is
+        // a field access on a string) is the exact upstream message in the
+        // param-missing envelope.
+        let broken = "{\"query\":{\"todos\":{}},\"rules-override\":{\"todos\":{\"allow\":{\"view\":\"data.owner.nope == 'x'\"}}}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_token(u1_token.clone()), broken)
+        assert r.status == 400
+        assert r.body == r#"{"type":"param-missing","message":"Could not evaluate permission rule for `todos.view`. You may have a typo. Debug this in the sandbox and then update your permission rules."}"#
+
+        // Malformed override shapes are param-missing 400s too.
+        let bad_code = "{\"query\":{\"todos\":{}},\"rules-override\":{\"app_id\":\"x\",\"code\":\"nope\"}}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), bad_code)
+        assert r.status == 400
+        assert r.body == "{\"type\":\"param-missing\",\"message\":\"The rules-override.code value must be a JSON object.\"}"
+        let not_object = "{\"query\":{\"todos\":{}},\"rules-override\":5}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), not_object)
+        assert r.status == 400
+        assert r.body == "{\"type\":\"param-missing\",\"message\":\"The rules-override value must be a JSON object.\"}"
+    }
+}
+
+@tag("postgres")
+test "postgres admin query perms check honors stored rules and binds ip-override into request.ip (CEL task G)" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(cpc_open_storage()?)
+        defer cpc_close_opt(move opt)
+        let app_id = cpc_new_uuid()?
+        defer cpc_cleanup_app(mut opt, app_id.clone())
+        cpc_create_app(mut opt, app_id.clone())?
+
+        let token = cpc_new_uuid()?
+        cpc_seed_admin_token(mut opt, app_id.clone(), token.clone())?
+
+        let user_id = cpc_new_uuid()?
+        let title_attr = cpc_new_uuid()?
+        let title_ident = cpc_new_uuid()?
+        let t1 = cpc_new_uuid()?
+        let seed = "{\"steps\":[[\"add-attr\",{\"id\":\"${title_attr}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${title_ident}\",\"todos\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${t1}\",\"${title_attr}\",\"alpha\"]]}"
+        let _ = user_id
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), seed)
+        assert r.status == 200
+
+        // Stored rules (not an override) drive this check: the view rule
+        // admits only one specific request ip.
+        let _ = cpc_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"request.ip == '10.9.8.7'"}}}"#)?
+
+        // Matching ip-override: allowed, with the check reported.
+        let body = "{\"query\":{\"todos\":{}},\"ip-override\":\"10.9.8.7\"}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), body)
+        assert r.status == 200
+        assert cpc_result_text(r.body.clone(), "todos").contains("alpha")
+        let parsed = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
+        let checks = json_get(parsed, "check-results") ?? std.json.Value.Null
+        assert cpc_check_entry(checks.clone(), t1.clone()).encode().contains("\"check\":true")
+
+        // Different ip-override: filtered out, check false.
+        let body = "{\"query\":{\"todos\":{}},\"ip-override\":\"10.0.0.1\"}"
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), body)
+        assert r.status == 200
+        assert cpc_result_text(r.body.clone(), "todos") == "[]"
+        let parsed = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
+        let checks = json_get(parsed, "check-results") ?? std.json.Value.Null
+        assert cpc_check_entry(checks.clone(), t1.clone()).encode().contains("\"check\":false")
+
+        // No ip-override binds request.ip as null, so a null-comparison
+        // rule admits the request.
+        let _ = cpc_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"request.ip == null"}}}"#)?
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), "{\"query\":{\"todos\":{}}}")
+        assert r.status == 200
+        assert cpc_result_text(r.body.clone(), "todos").contains("alpha")
+        let parsed = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
+        let checks = json_get(parsed, "check-results") ?? std.json.Value.Null
+        assert cpc_check_entry(checks.clone(), t1.clone()).encode().contains("\"check\":true")
+    }
+}
+
+@tag("postgres")
+test "postgres admin transact perms check plans dry-run verdicts without committing (CEL task G)" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(cpc_open_storage()?)
+        defer cpc_close_opt(move opt)
+        let app_id = cpc_new_uuid()?
+        defer cpc_cleanup_app(mut opt, app_id.clone())
+        cpc_create_app(mut opt, app_id.clone())?
+
+        let token = cpc_new_uuid()?
+        cpc_seed_admin_token(mut opt, app_id.clone(), token.clone())?
+
+        let title_attr = cpc_new_uuid()?
+        let title_ident = cpc_new_uuid()?
+        let seed = "{\"steps\":[[\"add-attr\",{\"id\":\"${title_attr}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${title_ident}\",\"todos\",\"title\"],\"unique?\":false,\"index?\":false}]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), seed)
+        assert r.status == 200
+
+        // A rules-override that denies create: the fresh entity's triple
+        // step fails, the overall gate is false, and nothing commits.
+        let e1 = cpc_new_uuid()?
+        let deny = "{\"steps\":[[\"add-triple\",\"${e1}\",\"${title_attr}\",\"ship\"]],\"rules-override\":{\"todos\":{\"allow\":{\"create\":\"false\"}}}}"
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), deny)
+        assert r.status == 200
+        assert r.body.contains("\"tx-id\":")
+        assert !r.body.contains("\"tx-id\":\"")
+        assert r.body.contains("\"all-checks-ok?\":false")
+        assert r.body.contains("\"committed?\":false")
+        assert r.body.contains("[\"add-triple\",\"${e1}\",\"${title_attr}\",false]")
+
+        // Nothing was written: the planned entity is absent via admin query.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), "{\"query\":{\"todos\":{}}}")
+        assert r.status == 200
+        assert r.body == "{\"todos\":[]}"
+
+        // Allowing create flips the step verdict and the overall gate —
+        // and the dry run still writes nothing.
+        let allow = "{\"steps\":[[\"add-triple\",\"${e1}\",\"${title_attr}\",\"ship\"]],\"rules-override\":{\"todos\":{\"allow\":{\"create\":\"true\"}}}}"
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), allow)
+        assert r.status == 200
+        assert r.body.contains("\"all-checks-ok?\":true")
+        assert r.body.contains("\"committed?\":false")
+        assert r.body.contains("[\"add-triple\",\"${e1}\",\"${title_attr}\",true]")
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), "{\"query\":{\"todos\":{}}}")
+        assert r.status == 200
+        assert r.body == "{\"todos\":[]}"
+
+        // An override rule that compiles but fails at evaluation is the
+        // exact upstream message in the param-missing envelope.
+        let broken = "{\"steps\":[[\"add-triple\",\"${e1}\",\"${title_attr}\",\"ship\"]],\"rules-override\":{\"todos\":{\"allow\":{\"create\":\"data.title.nope == 'x'\"}}}}"
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), broken)
+        assert r.status == 400
+        assert r.body == r#"{"type":"param-missing","message":"Could not evaluate permission rule for `todos.create`. You may have a typo. Debug this in the sandbox and then update your permission rules."}"#
+    }
+}
+
+@tag("postgres")
+test "postgres plain admin routes bypass rules and ignore rules-override (CEL task G)" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(cpc_open_storage()?)
+        defer cpc_close_opt(move opt)
+        let app_id = cpc_new_uuid()?
+        defer cpc_cleanup_app(mut opt, app_id.clone())
+        cpc_create_app(mut opt, app_id.clone())?
+
+        let token = cpc_new_uuid()?
+        cpc_seed_admin_token(mut opt, app_id.clone(), token.clone())?
+
+        let title_attr = cpc_new_uuid()?
+        let title_ident = cpc_new_uuid()?
+        let t1 = cpc_new_uuid()?
+        let seed = "{\"steps\":[[\"add-attr\",{\"id\":\"${title_attr}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${title_ident}\",\"todos\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${t1}\",\"${title_attr}\",\"alpha\"]]}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), seed)
+        assert r.status == 200
+
+        // Stored deny rules do not filter plain admin queries: the admin
+        // principal bypasses rule enforcement entirely.
+        let _ = cpc_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"false"}}}"#)?
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), "{\"query\":{\"todos\":{}}}")
+        assert r.status == 200
+        assert r.body.contains("alpha")
+
+        // A rules-override in the plain query body is accepted but
+        // ignored: same unfiltered answer.
+        let with_override = "{\"query\":{\"todos\":{}},\"rules-override\":{\"todos\":{\"allow\":{\"view\":\"false\"}}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), with_override)
+        assert r.status == 200
+        assert r.body.contains("alpha")
+
+        // Same for plain admin transact: the override rides along without
+        // changing behavior (admin traffic is not perms-checked).
+        let e1 = cpc_new_uuid()?
+        let tx = "{\"steps\":[[\"add-triple\",\"${e1}\",\"${title_attr}\",\"ship\"]],\"rules-override\":5}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), tx)
+        assert r.status == 200
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_none(), "{\"query\":{\"todos\":{}}}")
+        assert r.status == 200
+        assert r.body.contains(e1.clone())
+    }
+}

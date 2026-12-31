@@ -37,6 +37,15 @@ fn sft_q_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) 
     storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
 }
 
+// CEL task G: installs (replaces) the app's stored rules so the storage
+// routes below evaluate real `$files` programs instead of the
+// deny-by-default system fallback ("false") that an app without a rules
+// row gets.
+fn sft_put_rules(mut storage: Storage, app_id: str, code_text: str) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let code = std.json.Value.parse(code_text) catch { _ => fail .Codec { message: "test rules code is not valid JSON" } }
+    rules_put(mut storage, app_id, code)?
+}
+
 fn sft_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
     let aid = pg.decode_uuid(app_id) catch { e => return }
     let _ = sft_q_exec(mut storage, "DELETE FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 708) catch { _ => 0 }
@@ -59,6 +68,13 @@ test "postgres storage upload persists blob bytes and files metadata with upstre
         assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
         let token = "46799aab-1111-4222-8333-444444444444"
         assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+
+        // RETUNED (CEL task G): uploads now need an explicit `$files.create`
+        // allow rule — an app with no rules row resolves the system fallback
+        // "false" and denies by default — so the happy paths below install
+        // an allow-all code first. The error paths below are unaffected:
+        // 404/401/400 all fail before the policy runs.
+        let _ = sft_put_rules(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"true"}}}"#)?
 
         // location-id->bin vectors (Java String.hashCode, then Math/abs and
         // Clojure mod): "hello" hashes to 99162322 (bin 2); "aaaaaa" to
@@ -159,6 +175,12 @@ test "postgres storage download serves blob bytes with upstream error contract" 
         let guest_token = "46799aab-9999-4aaa-bbbb-cccccccccccc"
         assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
 
+        // RETUNED (CEL task G): the upload and both downloads below need
+        // `$files` allow rules now — deny-by-default without a rules row —
+        // so an allow code keyed on `auth.type` is installed first, which
+        // also keeps the guest download at the bottom denied 403.
+        let _ = sft_put_rules(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"auth.type == 'user'","view":"auth.type == 'user'"}}}"#)?
+
         // Upload a non-UTF8 body with stored headers to prove the route is
         // binary-safe end to end.
         let body = std.bytes.Bytes.new()
@@ -246,6 +268,12 @@ test "postgres storage delete removes file entity and blob with idempotent missi
         assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
         let guest_token = "46799aab-dddd-4eee-8fff-000000000002"
         assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
+
+        // RETUNED (CEL task G): the uploads and deletes below need
+        // `$files` allow rules now — deny-by-default without a rules row —
+        // so an allow code keyed on `auth.type` is installed first, which
+        // also keeps the guest delete at the bottom denied 403.
+        let _ = sft_put_rules(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"auth.type == 'user'","delete":"auth.type == 'user'"}}}"#)?
 
         // Upload the file to delete (no content-type/disposition headers, so
         // the entity carries exactly the id/path/size/location-id/key-version
@@ -347,15 +375,22 @@ test "postgres storage rejects CR-LF-NUL stored headers at upload and strips the
         let guest_token = "46799aab-7777-4888-9ddd-eeeeeeee0002"
         assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
 
-        // Guest session: authenticated but denied by the storage policy
-        // (403, matching the guest download/delete denials; only the
-        // missing/invalid-token path stays 401).
+        // Guest session: authenticated but denied by the storage policy —
+        // with no rules row installed yet, `$files.create` resolves to the
+        // system fallback "false" (deny-by-default), so this is a 403 with
+        // only the missing/invalid-token paths staying 401.
         let guest_body = std.bytes.Bytes.new()
         guest_body.push_str("nope")
         let guest_up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${guest_token}\r\npath: test/guest-upload.txt\r\ncontent-length: 4\r\n\r\n"
         let guest_up = storage_upload_response(mut storage, guest_up_head, guest_body.view_of())
         assert guest_up.status == 403
         assert guest_up.body == "{\"error\":{\"message\":\"Unauthorized\"}}"
+
+        // RETUNED (CEL task G): the user-driven uploads and the download
+        // below need `$files` allow rules (deny-by-default without them) —
+        // notably the poisoned-header upload asserts a 400 that only
+        // happens AFTER the policy allows the upload through.
+        let _ = sft_put_rules(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"true","view":"true"}}}"#)?
 
         // A stored Content-Disposition with an interior bare LF would forge
         // an extra header line on every download: the upload is rejected
