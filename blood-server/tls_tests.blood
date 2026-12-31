@@ -1,0 +1,269 @@
+/// Hermetic TLS tests (spec phase3-tls): the `testdata/tls` PEM fixture and the
+/// tls package's sans-I/O TLS 1.3 roles — no sockets, no database, no wall
+/// clock. The socket half of the listener (accept, handshake gating, WS
+/// upgrade over TLS) is covered by `integration/tls.mjs`.
+namespace instant_blood
+
+/// The client's fixed verification clock, inside the fixture certificate's
+/// validity (notBefore 2026-12-31, notAfter 2126-12-07) regardless of the real
+/// date, so the test never ages out.
+priv fn tls_t_now() -> std.time.Timestamp {
+    std.time.Timestamp { ns: 1813060800000000000 }
+}
+
+/// 32 fresh bytes for a handshake role (R4: a fresh seed per accept; the test
+/// mirrors what serve() does per connection).
+priv fn tls_t_seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let seed: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32u64 {
+        seed[i] = raw[i]
+        i += 1
+    }
+    seed
+}
+
+/// A listener over the fixture identity with the exact ServerConfig serve()
+/// uses: SNI-less (IP-literal) clients fall back to the first identity (R4),
+/// `http/1.1` is the offered protocol (R5).
+priv fn tls_t_server(chain: [u8], key: [u8]) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let identity = tls.ServerIdentity.from_pem(chain, key, ["localhost"])?
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [identity],
+        fallback: .Some(0),
+        alpn: ["http/1.1"],
+        suites: [],
+        groups: [],
+    })?
+}
+
+/// One client role: still stepping, or established with its negotiated ALPN.
+priv enum tls_t_c {
+    Pending(tls.TlsHandshake)
+    Ready(tls.Session, Option<str>)
+}
+
+/// One server role: still stepping, or established with its negotiated ALPN.
+priv enum tls_t_s {
+    Pending(tls.ServerHandshake)
+    Ready(tls.Session, Option<str>)
+}
+
+priv struct tls_t_link {
+    pub client: tls.Session
+    pub server: tls.Session
+    pub client_alpn: Option<str>
+    pub server_alpn: Option<str>
+}
+
+/// Consumes a client role on a path where the handshake did not finish.
+priv fn tls_t_abort_c(move c: tls_t_c) {
+    match move c {
+        tls_t_c.Pending(hs) => { let _ = hs.abort() }
+        tls_t_c.Ready(session, _) => { session.abort() }
+    }
+}
+
+/// Consumes a server role on a path where the handshake did not finish.
+priv fn tls_t_abort_s(move s: tls_t_s) {
+    match move s {
+        tls_t_s.Pending(hs) => { let _ = hs.abort() }
+        tls_t_s.Ready(session, _) => { session.abort() }
+    }
+}
+
+/// True when no protocol was negotiated — the no-ALPN case (R5: accepted,
+/// recorded, never rejected).
+priv fn tls_t_alpn_absent(alpn: Option<str>) -> bool {
+    match alpn {
+        .None => true
+        _ => false
+    }
+}
+
+/// Steps the client, then the server, each round against what the other wrote
+/// last round, until both establish or `rounds` runs out — the record exchange
+/// of one handshake, without sockets. Every failure path aborts the role that
+/// is still holding a handshake.
+priv fn tls_t_drive(move c: tls_t_c, move s: tls_t_s, mut rx_c: std.bytes.Bytes, rounds: u64) -> tls_t_link fails { tls.Error } {
+    if rounds == 0 {
+        tls_t_abort_c(move c)
+        tls_t_abort_s(move s)
+        fail tls.Error.Truncated { at: tls.Phase.Connected }
+    }
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let c_next = match move c {
+        tls_t_c.Pending(hs) => {
+            let progress = try { hs.step(mut rx_c, mut tx_c)? } catch {
+                e => {
+                    tls_t_abort_s(move s)
+                    fail e
+                }
+            }
+            match progress {
+                .NeedMore { hs } => tls_t_c.Pending(hs)
+                .Established { session, peer } => tls_t_c.Ready(session, peer.alpn)
+            }
+        }
+        tls_t_c.Ready(session, alpn) => tls_t_c.Ready(session, alpn)
+    }
+    let s_next = match move s {
+        tls_t_s.Pending(hs) => {
+            let progress = try { hs.step(mut tx_c, mut tx_s)? } catch {
+                e => {
+                    tls_t_abort_c(move c_next)
+                    fail e
+                }
+            }
+            match progress {
+                .NeedMore { hs } => tls_t_s.Pending(hs)
+                .Established { session, peer } => tls_t_s.Ready(session, peer.alpn)
+            }
+        }
+        tls_t_s.Ready(session, alpn) => tls_t_s.Ready(session, alpn)
+    }
+    rx_c.push_bytes(tx_s.view_of())
+    match c_next {
+        tls_t_c.Ready(cs, ca) => match s_next {
+            tls_t_s.Ready(ss, sa) => tls_t_link { client: cs, server: ss, client_alpn: ca, server_alpn: sa }
+            tls_t_s.Pending(hs) => tls_t_drive(tls_t_c.Ready(cs, ca), tls_t_s.Pending(hs), mut rx_c, rounds - 1)?
+        }
+        tls_t_c.Pending(chs) => match s_next {
+            tls_t_s.Ready(ss, sa) => tls_t_drive(tls_t_c.Pending(chs), tls_t_s.Ready(ss, sa), mut rx_c, rounds - 1)?
+            tls_t_s.Pending(hs) => tls_t_drive(tls_t_c.Pending(chs), tls_t_s.Pending(hs), mut rx_c, rounds - 1)?
+        }
+    }
+}
+
+/// Seals a ping one way and a pong back over an established pair, asserting
+/// the plaintexts — the app-data traffic the listener's Stream write/read path
+/// carries (R3, R6). Consumes both sessions on every path, wiping their keys.
+priv fn tls_t_round_trip(move client: tls.Session, move server: tls.Session) -> bool fails { tls.Error } {
+    try {
+        // seal is @budget(max_heap_allocs: 0) and requires the caller to have
+        // reserved sealed_len(plain.len) bytes of room in tx beforehand.
+        let out_c = std.bytes.Bytes.with_capacity(tls.sealed_len(4))
+        client.seal("ping", mut out_c)?
+        let s_rx = std.bytes.Bytes.new()
+        s_rx.push_bytes(out_c.view_of())
+        let in_s = std.bytes.Bytes.new()
+        let s_tx = std.bytes.Bytes.new()
+        assert server.open(mut s_rx, mut in_s, mut s_tx)? == tls.Opened.Data
+        assert in_s.view_of().eq("ping")
+        let out_s = std.bytes.Bytes.with_capacity(tls.sealed_len(4))
+        server.seal("pong", mut out_s)?
+        let c_rx = std.bytes.Bytes.new()
+        c_rx.push_bytes(out_s.view_of())
+        let in_c = std.bytes.Bytes.new()
+        let c_tx = std.bytes.Bytes.new()
+        assert client.open(mut c_rx, mut in_c, mut c_tx)? == tls.Opened.Data
+        client.abort()
+        server.abort()
+        in_c.view_of().eq("pong")
+    } catch {
+        e => {
+            client.abort()
+            server.abort()
+            fail e
+        }
+    }
+}
+
+test "tls fixture identity handshakes with alpn agreement and round trips" {
+    provide { std.sys.Host } {
+        let chain = std.sys.Fs.read("testdata/tls/cert.pem")?
+        let key = std.sys.Fs.read("testdata/tls/key.pem")?
+        // The client anchors at the fixture itself (self-signed dev cert) and
+        // reaches an IP literal: verification must match the certificate's
+        // iPAddress SAN 127.0.0.1 (RFC 9525 §3), which the fixture carries.
+        let roots = tls.TrustStore.from_pem(chain.view_of())?
+        let seed_c = tls_t_seed()?
+        let seed_s = tls_t_seed()?
+        let listener = tls_t_server(chain.view_of(), key.view_of())?
+        let client = tls.TlsHandshake.client(
+            tls.ClientConfig {
+                server_name: tls.ServerName.Ip4 { addr: 2130706433 },
+                roots,
+                alpn: ["http/1.1"],
+                sig_schemes: [],
+            },
+            seed_c,
+            tls_t_now(),
+        )
+        // Every fallible step below runs with `listener` alive, so the catch
+        // is what consumes it on the failure path. The link is consumed
+        // immediately by destructuring; its sessions are linear and travel by
+        // move into the round trip, which wipes them on every path.
+        let agreed = try {
+            let link = tls_t_drive(tls_t_c.Pending(client), tls_t_s.Pending(listener.handshake(seed_s)), mut std.bytes.Bytes.new(), 8)?
+            let tls_t_link { client: cs, server: ss, client_alpn: ca, server_alpn: sa } = link
+            // R5: both roles agree that http/1.1 was negotiated.
+            let both = ca == Option.Some("http/1.1") && sa == Option.Some("http/1.1")
+            let tripped = tls_t_round_trip(move cs, move ss)?
+            tls.TlsServer.close(listener)
+            both && tripped
+        } catch {
+            e => {
+                tls.TlsServer.close(listener)
+                fail e
+            }
+        }
+        assert agreed
+    }
+}
+
+test "tls identity accepts a client that offers no alpn" {
+    provide { std.sys.Host } {
+        let chain = std.sys.Fs.read("testdata/tls/cert.pem")?
+        let key = std.sys.Fs.read("testdata/tls/key.pem")?
+        // No ALPN offered (R5: accepted, HTTP/1.1 assumed) and a DNS name this
+        // time, so the fixture's dNSName SAN is matched too.
+        let roots = tls.TrustStore.from_pem(chain.view_of())?
+        let seed_c = tls_t_seed()?
+        let seed_s = tls_t_seed()?
+        let listener = tls_t_server(chain.view_of(), key.view_of())?
+        let client = tls.TlsHandshake.client(
+            tls.ClientConfig {
+                server_name: tls.ServerName.Dns { name: "localhost" },
+                roots,
+                alpn: [],
+                sig_schemes: [],
+            },
+            seed_c,
+            tls_t_now(),
+        )
+        let silent = try {
+            let link = tls_t_drive(tls_t_c.Pending(client), tls_t_s.Pending(listener.handshake(seed_s)), mut std.bytes.Bytes.new(), 8)?
+            let tls_t_link { client: cs, server: ss, client_alpn: ca, server_alpn: sa } = link
+            // No protocol was negotiated on either side: recorded, never rejected.
+            let ok = tls_t_alpn_absent(ca) && tls_t_alpn_absent(sa)
+            cs.abort()
+            ss.abort()
+            tls.TlsServer.close(listener)
+            ok
+        } catch {
+            e => {
+                tls.TlsServer.close(listener)
+                fail e
+            }
+        }
+        assert silent
+    }
+}
+
+test "tls identity refuses a pem that is not the private key" {
+    provide { std.sys.Host } {
+        let chain = std.sys.Fs.read("testdata/tls/cert.pem")?
+        // A well-formed PEM that is not the key: exactly the configured-but-
+        // broken case spec phase3-tls fails startup on (ServerConfigError,
+        // surfaced as the spec's `unable to load TLS identity` line in serve).
+        let refused = try {
+            let s = tls_t_server(chain.view_of(), chain.view_of())?
+            tls.TlsServer.close(s)
+            false
+        } catch { _ => true }
+        assert refused
+    }
+}

@@ -16,6 +16,7 @@ blood test
 blood build --release -o "$root/instant-blood"
 
 port=${INSTANT_BLOOD_PORT:-8899}
+ssl_port=$((port + 1))
 pids=""
 cleanup() {
   for pid in $pids; do
@@ -27,7 +28,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
-INSTANT_BLOOD_PORT=$port INSTANT_BLOOD_IN_MEMORY=1 "$root/instant-blood" &
+# TLS envs are inline on this start only (spec phase3-tls): exported vars would
+# leak into restart.mjs's spawned servers and make them collide on $ssl_port.
+INSTANT_BLOOD_PORT=$port SSL_PORT=$ssl_port \
+  INSTANT_BLOOD_TLS_CERT="$root/testdata/tls/cert.pem" \
+  INSTANT_BLOOD_TLS_KEY="$root/testdata/tls/key.pem" \
+  INSTANT_BLOOD_IN_MEMORY=1 "$root/instant-blood" &
 live_pid=$!
 pids="$pids $live_pid"
 
@@ -53,6 +59,7 @@ if [ ! -d node_modules/@instantdb/core ]; then
   npm install
 fi
 INSTANT_BLOOD_PORT=$port node live.mjs
+SSL_PORT=$ssl_port node tls.mjs
 
 kill "$live_pid" 2>/dev/null || true
 wait "$live_pid" 2>/dev/null || true
