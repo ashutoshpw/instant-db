@@ -161,6 +161,9 @@ test "postgres server transact persists durable tx id and reloads in fresh sessi
         let init_msg = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"e1\"}"
         let init_res = handle_message_with_storage(mut store, mut session, init_msg, 1, mut opt)
         assert init_res.replies[0].contains("init-ok")
+        // attrs writes are admin-only on the ws transact path (task F); the
+        // fixture transacts as an admin session to exercise the storage path.
+        session.admin = true
 
         let attr_id = srv_new_uuid()?
         let ident_id = srv_new_uuid()?
@@ -222,6 +225,10 @@ test "postgres server storage failure leaves store cache and database untouched"
         let session = Session.new("srv-sess-fail")
         let init_msg = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"e1\"}"
         handle_message_with_storage(mut store, mut session, init_msg, 1, mut opt)
+        // attrs writes are admin-only on the ws transact path (task F); the
+        // fixture transacts as an admin session to reach the storage-level
+        // unique-conflict failure this test targets.
+        session.admin = true
 
         let attr_ok = srv_new_uuid()?
         let ident_ok = srv_new_uuid()?

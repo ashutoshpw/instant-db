@@ -3,7 +3,7 @@
 // process against the same Postgres database, and verifies the goal survived.
 
 import 'fake-indexeddb/auto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
@@ -220,6 +220,69 @@ async function startServer(port, apiURI, label) {
   throw lastError;
 }
 
+// Schema (attrs) ops are admin-only on non-admin WebSocket sessions since the
+// CEL permission enforcement (phase3-cel-permissions.md, "WebSocket
+// transactions": "Schema ops ... admin-only; non-admin -> permission denied").
+// An unmodified @instantdb/core client would bootstrap a fresh app's schema by
+// pushing add-attr steps with its first mutation, which the server now denies,
+// so the fixture seeds the schema the way the admin SDK does: POST
+// /admin/transact with an admin token. The app row and the admin token are
+// seeded over psql exactly like the server's own test fixtures do (Blood only
+// materializes an apps row on the first committed transaction, so a fresh app
+// has no row yet). The plain clients then receive the seeded attrs in their
+// init handshakes, keeping them schema-bootstrap free.
+async function bootstrapAppSchema(appId, apiURI, dbUrl) {
+  // SYSTEM_CREATOR, matching Storage.commit_plan's lazy app-row insert.
+  const systemCreator = 'e1111111-1111-1111-1111-111111111ca7';
+  const psql = (sql) =>
+    execFileSync('psql', [dbUrl, '-v', 'ON_ERROR_STOP=1', '-q', '-c', sql], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  psql(`INSERT INTO apps(id, creator_id, title) VALUES ('${appId}', '${systemCreator}', 'Blood app') ON CONFLICT (id) DO NOTHING`);
+  // Admin tokens are plain uuid rows in app_admin_tokens; created_at has a
+  // DEFAULT NOW().
+  const token = randomUUID();
+  psql(`INSERT INTO app_admin_tokens(token, app_id) VALUES ('${token}', '${appId}') ON CONFLICT (token) DO NOTHING`);
+
+  // Same attr shape @instantdb/core's createObjectAttr generates for
+  // `tx.goals[id].update({title})` on a fresh app.
+  const attr = (etype, label, extra) => ({
+    id: randomUUID(),
+    'forward-identity': [randomUUID(), etype, label],
+    'value-type': 'blob',
+    cardinality: 'one',
+    'unique?': false,
+    'index?': false,
+    ...extra,
+  });
+  const steps = [
+    ['add-attr', attr('goals', 'id', { 'unique?': true })],
+    ['add-attr', attr('goals', 'title')],
+  ];
+  const res = await fetch(`${apiURI}/admin/transact`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'app-id': appId,
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ steps }),
+  });
+  const bodyText = await res.text();
+  if (!res.ok) {
+    throw new Error(`admin schema push failed (${res.status}): ${bodyText}`);
+  }
+  let txId;
+  try {
+    txId = JSON.parse(bodyText)['tx-id'];
+  } catch {
+    txId = undefined;
+  }
+  if (typeof txId !== 'number') {
+    throw new Error(`admin schema push returned no tx-id: ${bodyText}`);
+  }
+}
+
 async function main() {
   const port = Number(process.env.INSTANT_BLOOD_RESTART_PORT) || (await freePort());
   const appId = randomUUID();
@@ -231,6 +294,7 @@ async function main() {
   try {
     // Phase 1: write to a fresh server process, then terminate it completely.
     const server1 = await startServer(port, apiURI, 'server #1');
+    await bootstrapAppSchema(appId, apiURI, dbUrl);
     const writer = openClient(appId, apiURI, websocketURI, 'restart-writer-1');
     const reader = openClient(appId, apiURI, websocketURI, 'restart-reader-1');
     try {

@@ -261,11 +261,41 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
             peer_messages: [],
         }
     }
+    // Upstream order is load -> pre-checks -> transact -> post-create-checks.
+    // Blood collapses this to plan-based pre-checks: every permission check
+    // runs against the plan built from (before, next) BEFORE
+    // Storage.commit_plan, so a denial leaves the DB completely untouched
+    // (equivalent semantics; multiple failing steps fail on the first).
+    let rules = try {
+        resolve_session_rules(mut storage, session.app_id.clone())?
+    } catch {
+        e => return HandleResult {
+            replies: [error_json(event_id, "transact", storage_error_message(e))],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
     let tx_id: i64 = 0
     match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => { tx_id = next.tx_id }
         .Some(s) => {
-            let plan = TransactionPlan.between(before, next.clone())
+            let plan = TransactionPlan.between(before.clone(), next.clone())
+            let perm_res: Result<bool, TxPermError> = try {
+                enforce_tx_permissions(rules, session.clone(), plan.clone(), before, next.clone(), now_ms)?
+                .Ok(true)
+            } catch { e => .Err(e) }
+            match perm_res {
+                .Ok(_) => {},
+                .Err(e) => {
+                    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+                    discard_storage_option(move old_storage)
+                    return HandleResult {
+                        replies: [error_json(event_id, "transact", tx_perm_error_message(e))],
+                        refresh_app: Option.None<str>,
+                        peer_messages: [],
+                    }
+                },
+            }
             let res: Result<CommitResult, StorageError> = try {
                 .Ok(Storage.commit_plan(mut s, session.app_id.clone(), plan)?)
             } catch { e => .Err(e) }
@@ -692,6 +722,294 @@ priv fn enforce_query_output(db: AppDb, rules: Option<RulesRow>, session: Sessio
         ei += 1
     }
     QueryOutput { triples: kept, page_info: output.page_info.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket transaction permission enforcement (spec task F, "Where rules
+// hook in" -> "WebSocket transactions", non-admin sessions). The hook runs
+// inside handle_transact_with_storage after TransactionPlan.between built
+// the plan and BEFORE Storage.commit_plan, so every check evaluates against
+// (before, next) and a denial leaves the stored database completely
+// untouched. Upstream's order (load -> pre-checks -> transact ->
+// post-create-checks) collapses to these plan-based pre-checks with
+// equivalent semantics; the first failing check denies the whole tx.
+// ---------------------------------------------------------------------------
+
+priv enum TxPermError {
+    Denied,
+    Eval { message: str },
+}
+
+// Exact upstream failure strings (spec error contracts): a denied check is
+// "Permission denied: not perms-pass?"; a compile/evaluation failure is the
+// fixed "You may have a typo" variant naming <etype>.<action>.
+priv fn tx_perm_error_message(e: TxPermError) -> str {
+    match e {
+        .Denied => "Permission denied: not perms-pass?",
+        .Eval { message } => message.clone(),
+    }
+}
+
+// An entity's etype from its own triples' attrs (forward identity); ""
+// when no triple has a known attr.
+priv fn tx_entity_etype(db: AppDb, eid: str) -> str {
+    let rows = db.triples_for_entity(eid.clone())
+    let etype = ""
+    let i: u64 = 0
+    while i < rows.len() {
+        if etype.len() == 0 {
+            match db.attrs.lookup(rows[i].a.clone()) {
+                .Some(attr) => { etype = attr.forward.etype.clone() }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    etype
+}
+
+// The entity map binding for one entity id (its full attribute map).
+priv fn tx_entity_map(db: AppDb, eid: str) -> CelVal {
+    entity_cel_map(db.clone(), db.triples_for_entity(eid))
+}
+
+// Base tx bindings (spec bindings table): data, auth, ruleParams ({};
+// tx rule-params ops are out of scope) and request ({time}).
+priv fn tx_base_bindings(data: CelVal, auth: CelVal, rule_params: CelVal, now_ms: i64) -> Vec<CelBinding> {
+    [
+        cel_binding("data", data),
+        cel_binding("auth", auth),
+        cel_binding("ruleParams", rule_params),
+        cel_binding("request", cel_val_map([cel_val_entry("time", cel_val_timestamp(now_ms))])),
+    ]
+}
+
+// Link/unlink bindings add newData, linkedData, linkedEtype and (link
+// only) actions on top of the base set.
+priv fn tx_link_bindings(data: CelVal, new_data: CelVal, linked_data: CelVal, actions: CelVal, linked_etype: str, bind_actions: bool, auth: CelVal, rule_params: CelVal, now_ms: i64) -> Vec<CelBinding> {
+    let bindings = tx_base_bindings(data, auth.clone(), rule_params.clone(), now_ms)
+    bindings.push(cel_binding("newData", new_data))
+    bindings.push(cel_binding("linkedData", linked_data))
+    bindings.push(cel_binding("linkedEtype", cel_val_str(linked_etype)))
+    if bind_actions {
+        bindings.push(cel_binding("actions", actions))
+    }
+    bindings
+}
+
+// Resolves one program through the upstream chain, cached per
+// etype|action|label for the whole plan. Any resolution failure (e.g.
+// invalid stored rules) maps to the exact eval-failure message.
+priv fn tx_resolve_program(code: std.json.Value, mut outcomes: Map<str, RuleOutcome>, etype: str, action: str, ref_label: str) -> RuleOutcome fails { TxPermError } {
+    let key = "${etype}|${action}|${ref_label}"
+    match outcomes.lookup(key.clone()) {
+        .Some(o) => return o,
+        .None => {},
+    }
+    let o = try {
+        rules_resolve_program(code.clone(), etype.clone(), action.clone(), ref_label.clone())?
+    } catch {
+        _ => fail TxPermError.Eval { message: perm_rule_error(etype.clone(), action.clone()) }
+    }
+    outcomes.insert(key.clone(), o.clone())
+    o
+}
+
+// Evaluates one resolved program to its verdict; failures map to the exact
+// eval-failure message for <etype>.<action>.
+priv fn tx_eval_allowed(outcome: RuleOutcome, bindings: Vec<CelBinding>, etype: str, action: str) -> bool fails { TxPermError } {
+    let allowed = try {
+        eval_rule_bool(outcome, bindings)?
+    } catch {
+        _ => fail TxPermError.Eval { message: perm_rule_error(etype.clone(), action.clone()) }
+    }
+    allowed
+}
+
+// One entity-level check: `create` when the entity does not exist before
+// the transaction (bindings: data = newData = planned map), `update` when
+// it does (data = current, newData = planned). No program => allow.
+// Verdicts are cached per action|etype|eid (same inputs, same verdict).
+priv fn tx_check_entity(code: std.json.Value, mut outcomes: Map<str, RuleOutcome>, mut verdicts: Map<str, bool>, before: AppDb, after: AppDb, auth: CelVal, rule_params: CelVal, now_ms: i64, eid: str, etype: str) fails { TxPermError } {
+    let exists = before.entity_exists(eid.clone())
+    let action = "create"
+    if exists { action = "update" }
+    let cache_key = "${action}|${etype}|${eid}"
+    match verdicts.lookup(cache_key.clone()) {
+        .Some(_) => return,
+        .None => {},
+    }
+    let outcome = tx_resolve_program(code.clone(), mut outcomes, etype.clone(), action.clone(), "")?
+    if outcome_is_none(outcome.clone()) { return }
+    let current = tx_entity_map(before.clone(), eid.clone())
+    let planned = tx_entity_map(after.clone(), eid.clone())
+    let data = planned.clone()
+    if exists { data = current }
+    let bindings = tx_base_bindings(data, auth.clone(), rule_params.clone(), now_ms)
+    bindings.push(cel_binding("newData", planned))
+    let allowed = tx_eval_allowed(outcome, bindings, etype.clone(), action.clone())?
+    verdicts.insert(cache_key.clone(), allowed)
+    if !allowed {
+        fail TxPermError.Denied
+    }
+}
+
+// One delete check: the entity existed and lost a non-ref triple in this
+// transaction. Bindings: data = current map (no newData for delete).
+priv fn tx_check_delete(code: std.json.Value, mut outcomes: Map<str, RuleOutcome>, mut verdicts: Map<str, bool>, before: AppDb, auth: CelVal, rule_params: CelVal, now_ms: i64, eid: str, etype: str) fails { TxPermError } {
+    let cache_key = "delete|${etype}|${eid}"
+    match verdicts.lookup(cache_key.clone()) {
+        .Some(_) => return,
+        .None => {},
+    }
+    let outcome = tx_resolve_program(code.clone(), mut outcomes, etype.clone(), "delete", "")?
+    if outcome_is_none(outcome.clone()) { return }
+    let data = tx_entity_map(before.clone(), eid.clone())
+    let bindings = tx_base_bindings(data, auth.clone(), rule_params.clone(), now_ms)
+    let allowed = tx_eval_allowed(outcome, bindings, etype.clone(), "delete")?
+    verdicts.insert(cache_key.clone(), allowed)
+    if !allowed {
+        fail TxPermError.Denied
+    }
+}
+
+// One side of a link/unlink (entity `eid` of `etype`, ref label `label`,
+// counterpart `cp_id` of `cp_etype`). Returns true when a side program
+// existed and allowed the step (a denial fails before this returns), false
+// when no program resolves (side unchecked).
+priv fn tx_check_link_side(code: std.json.Value, mut outcomes: Map<str, RuleOutcome>, before: AppDb, after: AppDb, auth: CelVal, rule_params: CelVal, now_ms: i64, eid: str, etype: str, label: str, cp_id: str, cp_etype: str, action: str, is_link: bool) -> bool fails { TxPermError } {
+    let outcome = tx_resolve_program(code.clone(), mut outcomes, etype.clone(), action.clone(), label.clone())?
+    if outcome_is_none(outcome.clone()) { return false }
+    let current = tx_entity_map(before.clone(), eid.clone())
+    let planned = tx_entity_map(after.clone(), eid.clone())
+    let data = planned.clone()
+    if before.entity_exists(eid.clone()) { data = current }
+    let linked = tx_entity_map(before.clone(), cp_id.clone())
+    // actions classifies both sides' existence semantics (spec bindings).
+    let data_state = "create"
+    if before.entity_exists(eid.clone()) { data_state = "update" }
+    let linked_state = "none"
+    if after.entity_exists(cp_id.clone()) { linked_state = "create" }
+    if before.entity_exists(cp_id.clone()) { linked_state = "update" }
+    let actions = cel_val_map([
+        cel_val_entry("data", cel_val_str(data_state)),
+        cel_val_entry("linkedData", cel_val_str(linked_state)),
+    ])
+    let bindings = tx_link_bindings(data, planned, linked, actions, cp_etype.clone(), is_link, auth.clone(), rule_params.clone(), now_ms)
+    let allowed = tx_eval_allowed(outcome, bindings, etype.clone(), action.clone())?
+    if !allowed {
+        fail TxPermError.Denied
+    }
+    true
+}
+
+// One link (ref upsert) or unlink (ref delete) step: the program resolves
+// per label on both sides — forward [E, action, <fwd-label>], reverse
+// [R, action, <rev-label>] (each with its "$default" catch-all inside the
+// resolver). A side is checked only when its program exists ("if link is
+// defined on at least one side"); when NEITHER side defines one, the plain
+// entity checks run on both entities instead.
+priv fn tx_check_link(code: std.json.Value, mut outcomes: Map<str, RuleOutcome>, mut verdicts: Map<str, bool>, before: AppDb, after: AppDb, auth: CelVal, rule_params: CelVal, now_ms: i64, t: Triple, attr: Attr, is_link: bool) fails { TxPermError } {
+    let action = "unlink"
+    if is_link { action = "link" }
+    // Ref values are resolved string entity ids; a non-string value has no
+    // counterpart to check.
+    let cp = match t.v.as_str() {
+        .Some(s) => s,
+        .None => return,
+    }
+    let fwd_cp_etype = match attr.reverse {
+        .Some(rev) => rev.etype.clone(),
+        .None => tx_entity_etype(before.clone(), cp.clone()),
+    }
+    let checked_any = false
+    // Forward side: subject t.e with the attr's forward identity.
+    let fwd_checked = tx_check_link_side(code.clone(), mut outcomes, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, t.e.clone(), attr.forward.etype.clone(), attr.forward.label.clone(), cp.clone(), fwd_cp_etype, action.clone(), is_link)?
+    if fwd_checked { checked_any = true }
+    // Reverse side: counterpart entity with the attr's reverse identity
+    // (skipped when the attr has no reverse identity).
+    match attr.reverse {
+        .Some(rev) => {
+            let rev_checked = tx_check_link_side(code.clone(), mut outcomes, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, cp.clone(), rev.etype.clone(), rev.label.clone(), t.e.clone(), attr.forward.etype.clone(), action.clone(), is_link)?
+            if rev_checked { checked_any = true }
+        },
+        .None => {},
+    }
+    if !checked_any {
+        // Neither side defines the program: fall through to the plain
+        // entity checks on both entities (update-or-create per existence).
+        tx_check_entity(code.clone(), mut outcomes, mut verdicts, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, t.e.clone(), attr.forward.etype.clone())?
+        let cp_etype = tx_entity_etype(before.clone(), cp.clone())
+        if cp_etype.len() > 0 {
+            tx_check_entity(code.clone(), mut outcomes, mut verdicts, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, cp.clone(), cp_etype)?
+        }
+    }
+}
+
+// Enforces the plan's permission checks (non-admin sessions with stored
+// rules). Schema (attrs) ops are admin-only regardless of stored rules;
+// with no rules row every entity write is allowed (matching the query
+// path's no-rules convention). Fails TxPermError on the first denial or
+// evaluation failure — the caller replies with the error and nothing is
+// committed.
+priv fn enforce_tx_permissions(rules: Option<RulesRow>, session: Session, plan: TransactionPlan, before: AppDb, after: AppDb, now_ms: i64) fails { TxPermError } {
+    // Admin sessions bypass permission rules entirely (zero evaluation).
+    if session.admin { return }
+    // Schema ops (add/update/delete attr) are admin-only for ws sessions per
+    // the task-F spec ("Schema ops ... admin-only; non-admin -> permission
+    // denied"). Upstream nuance, recorded here so nobody "fixes" this away:
+    // upstream pins only update/delete/restore-attr to {result admin?} while
+    // add-attr evaluates attrs.create with a default-allow fallback, which is
+    // how unmodified clients bootstrap schema on fresh apps. The spec chooses
+    // the stricter admin-only rule, so fresh-app schema must instead arrive
+    // through the admin API (integration fixtures use POST /admin/transact).
+    if plan.attrs_upsert.len() > 0 || plan.attrs_delete.len() > 0 {
+        fail TxPermError.Denied
+    }
+    let row = match rules {
+        .Some(r) => r,
+        .None => return,
+    }
+    let code = row.code
+    let session_user_id = match session.user {
+        .Some(user) => Option.Some(user.id.clone()),
+        .None => Option.None<str>,
+    }
+    let auth = auth_cel_map(before.clone(), session_user_id)
+    let rule_params = cel_val_map([])
+    let outcomes: Map<str, RuleOutcome> = Map.new()
+    let verdicts: Map<str, bool> = Map.new()
+    let ui: u64 = 0
+    while ui < plan.triples_upsert.len() {
+        let t = plan.triples_upsert[ui].clone()
+        match before.attrs.lookup(t.a.clone()) {
+            .Some(attr) => {
+                if attr.value_type is .Ref {
+                    tx_check_link(code.clone(), mut outcomes, mut verdicts, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, t.clone(), attr.clone(), true)?
+                } else {
+                    tx_check_entity(code.clone(), mut outcomes, mut verdicts, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, t.e.clone(), attr.forward.etype.clone())?
+                }
+            },
+            .None => {},
+        }
+        ui += 1
+    }
+    let di: u64 = 0
+    while di < plan.triples_delete.len() {
+        let key = plan.triples_delete[di].clone()
+        match before.attrs.lookup(key.a.clone()) {
+            .Some(attr) => {
+                if attr.value_type is .Ref {
+                    let t = Triple { e: key.e.clone(), a: key.a.clone(), v: key.v.clone(), t: 0 }
+                    tx_check_link(code.clone(), mut outcomes, mut verdicts, before.clone(), after.clone(), auth.clone(), rule_params.clone(), now_ms, t, attr.clone(), false)?
+                } else {
+                    tx_check_delete(code.clone(), mut outcomes, mut verdicts, before.clone(), auth.clone(), rule_params.clone(), now_ms, key.e.clone(), attr.forward.etype.clone())?
+                }
+            },
+            .None => {},
+        }
+        di += 1
+    }
 }
 
 priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value, event_id: str, now_ms: i64, rules: Option<RulesRow>) -> HandleResult {

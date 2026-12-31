@@ -1,0 +1,377 @@
+namespace instant_blood
+
+// CEL task F: websocket transaction permission enforcement, exercised end to
+// end over the storage wire path (init -> transact) against postgres. One
+// test covers the spec matrix:
+//   (a) no rules => entity writes allowed; attrs writes still denied for
+//       non-admin sessions (schema ops are admin-only regardless of rules)
+//   (b) create deny => exact upstream error, and the database is untouched
+//   (c) update sees `data` (current state) vs `newData` (planned state)
+//   (d) delete deny => exact upstream error; allowed delete via delete-entity
+//   (e) link: forward-only allow, both sides with data/newData/linkedData/
+//       actions/auth bindings, per-label + "$default" resolution, and the
+//       neither-side fall-through to plain update checks on both entities
+//   (f) unlink per-label deny/allow
+//   (g) attrs denial (covered in (a), unconditional for non-admin)
+//   (h) rule evaluation failure => exact upstream error; the same broken
+//       rules are invisible to an admin session (zero evaluation)
+
+fn txp_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn txp_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn txp_uuid(text: str) -> std.Uuid fails { StorageError } {
+    try { pg.decode_uuid(text)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+}
+
+fn txp_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: txp_database_url() })?
+}
+
+fn txp_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn txp_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "test storage slot is empty" },
+    }
+}
+
+fn txp_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn txp_exec(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = txp_take(mut slot)?
+    defer txp_restore(mut slot, move s)
+    s.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn txp_create_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = txp_uuid(app_id)?
+    let creator = txp_uuid(SYSTEM_CREATOR.clone())?
+    let _ = txp_exec(mut slot, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'cel-tx-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 901)?
+}
+
+fn txp_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { _ => return }
+    let _ = try { txp_exec(mut slot, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 902)?; true } catch { _ => false }
+}
+
+fn txp_seed_token(
+    mut slot: Option<Storage>,
+    app_id: str,
+    user_id: str,
+    token: str,
+    email: Option<str>,
+    user_type: str,
+    image_url: Option<str>,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = txp_take(mut slot)?
+    defer txp_restore(mut slot, move s)
+    if !create_app_user(mut s, app_id.clone(), user_id.clone(), email, user_type, image_url) {
+        fail StorageError.Codec { message: "failed to create app user" }
+    }
+    match create_refresh_token(mut s, app_id, user_id, token) {
+        .Some(_) => {}
+        .None => fail StorageError.Codec { message: "failed to create refresh token" },
+    }
+}
+
+fn txp_put_rules(mut slot: Option<Storage>, app_id: str, code_text: str) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = txp_take(mut slot)?
+    defer txp_restore(mut slot, move s)
+    let code = std.json.Value.parse(code_text) catch { _ => fail .Codec { message: "test rules code is not valid JSON" } }
+    rules_put(mut s, app_id, code)?
+}
+
+fn txp_init(mut store: Store, mut session: Session, app_id: str, event_id: str, token: Option<str>, mut opt: Option<Storage>) -> HandleResult needs { std.sys.Net, std.sys.Poll } {
+    let token_part = match token {
+        .Some(t) => ",\"refresh-token\":\"${t}\"",
+        .None => "",
+    }
+    let msg = "{\"op\":\"init\",\"app-id\":\"${app_id}\"${token_part},\"client-event-id\":\"${event_id}\"}"
+    handle_message_with_storage(mut store, mut session, msg, 1, mut opt)
+}
+
+fn txp_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+// Counts the triples one entity id holds in the in-memory snapshot. Denials
+// never commit, so a denied create leaves the entity at zero triples.
+fn txp_store_entity_triples(store: Store, app_id: str, eid: str) -> u64 {
+    let n: u64 = 0
+    match store.apps.lookup(app_id) {
+        .Some(db) => {
+            for t in db.triples {
+                if t.e == eid { n += 1 }
+            }
+        },
+        .None => {},
+    }
+    n
+}
+
+@tag("postgres")
+test "postgres ws transact permission enforcement (CEL task F)" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(txp_open_storage()?)
+        defer txp_close_opt(move opt)
+        let app_id = txp_new_uuid()?
+        defer txp_cleanup_app(mut opt, app_id.clone())
+        txp_create_app(mut opt, app_id.clone())?
+
+        // u1 is the authenticated caller for the link-binding phase. The
+        // `$users` row must exist before any init loads the app snapshot.
+        let user_id = txp_new_uuid()?
+        let token = txp_new_uuid()?
+        txp_seed_token(mut opt, app_id.clone(), user_id.clone(), token.clone(), .None, "user".clone(), .None)?
+
+        let store = Store.new()
+        // Seeding runs over the wire path too, and attrs writes are
+        // admin-only on the ws transact path (task F), so the fixture seeds
+        // through a dedicated admin session.
+        let seeder = Session.new("tx-seed-admin")
+        let si = txp_init(mut store, mut seeder, app_id.clone(), "i0", Option.None<str>, mut opt)
+        assert si.replies[0].contains("init-ok")
+        seeder.admin = true
+
+        // Postgres commits decode attr, ident, and entity ids as UUIDs, so
+        // the fixture uses fresh UUIDs everywhere. `comments/post` is a
+        // many-cardinality ref with a reverse identity so both sides of a
+        // link resolve their per-label programs.
+        let tid = txp_new_uuid()?
+        let ttitle = txp_new_uuid()?
+        let pid = txp_new_uuid()?
+        let cid = txp_new_uuid()?
+        let cpost = txp_new_uuid()?
+        let si1 = txp_new_uuid()?
+        let si2 = txp_new_uuid()?
+        let si3 = txp_new_uuid()?
+        let si4 = txp_new_uuid()?
+        let si5 = txp_new_uuid()?
+        let si6 = txp_new_uuid()?
+        let todo1 = txp_new_uuid()?
+        let post1 = txp_new_uuid()?
+        let post2 = txp_new_uuid()?
+        let comment1 = txp_new_uuid()?
+        let comment2 = txp_new_uuid()?
+        let comment3 = txp_new_uuid()?
+        let seed = "{\"op\":\"transact\",\"client-event-id\":\"s1\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${tid}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${si1}\",\"todos\",\"id\"],\"unique?\":true,\"index?\":false}],[\"add-attr\",{\"id\":\"${ttitle}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${si2}\",\"todos\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-attr\",{\"id\":\"${pid}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${si3}\",\"posts\",\"id\"],\"unique?\":true,\"index?\":false}],[\"add-attr\",{\"id\":\"${cid}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${si4}\",\"comments\",\"id\"],\"unique?\":true,\"index?\":false}],[\"add-attr\",{\"id\":\"${cpost}\",\"value-type\":\"ref\",\"cardinality\":\"many\",\"forward-identity\":[\"${si5}\",\"comments\",\"post\"],\"unique?\":false,\"index?\":false,\"reverse-identity\":[\"${si6}\",\"posts\",\"comments\"]}],[\"add-triple\",\"${todo1}\",\"${tid}\",\"todo-1\"],[\"add-triple\",\"${todo1}\",\"${ttitle}\",\"old\"],[\"add-triple\",\"${post1}\",\"${pid}\",\"post-1\"],[\"add-triple\",\"${post2}\",\"${pid}\",\"post-2\"],[\"add-triple\",\"${comment1}\",\"${cid}\",\"comment-1\"],[\"add-triple\",\"${comment2}\",\"${cid}\",\"comment-2\"],[\"add-triple\",\"${comment3}\",\"${cid}\",\"comment-3\"]]}"
+        let seed_res = handle_message_with_storage(mut store, mut seeder, seed, 2, mut opt)
+        assert seed_res.replies[0].contains("transact-ok")
+
+        let denied = "Permission denied: not perms-pass?"
+
+        // --- (a) no rules => entity writes allowed ------------------------
+        let guest_a = Session.new("tx-guest-a")
+        let ia = txp_init(mut store, mut guest_a, app_id.clone(), "ia", Option.None<str>, mut opt)
+        assert ia.replies[0].contains("init-ok")
+        let todo_x = txp_new_uuid()?
+        let create_x = "{\"op\":\"transact\",\"client-event-id\":\"ax\",\"tx-steps\":[[\"add-triple\",\"${todo_x}\",\"${tid}\",\"todo-x\"],[\"add-triple\",\"${todo_x}\",\"${ttitle}\",\"fresh\"]]}"
+        let ax = handle_message_with_storage(mut store, mut guest_a, create_x, 3, mut opt)
+        assert ax.replies[0].contains("transact-ok")
+        assert txp_store_entity_triples(store, app_id.clone(), todo_x.clone()) == 2
+
+        // --- (g) attrs writes are admin-only even with no rules -----------
+        let attr_guest = txp_new_uuid()?
+        let ident_guest = txp_new_uuid()?
+        let add_attr = "{\"op\":\"transact\",\"client-event-id\":\"ag\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${attr_guest}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_guest}\",\"todos\",\"flag\"],\"unique?\":false,\"index?\":false}]]}"
+        let ag = handle_message_with_storage(mut store, mut guest_a, add_attr, 4, mut opt)
+        assert ag.replies.len() == 1
+        let ag_frame = txp_json(ag.replies[0].clone())
+        assert json_str_field(ag_frame.clone(), "op") == .Some("error".clone())
+        assert json_str_field(ag_frame.clone(), "client-event-id") == .Some("ag".clone())
+        assert json_str_field(ag_frame.clone(), "message") == .Some(denied.clone())
+        let ag_original = json_get(ag_frame, "original-event") ?? std.json.Value.Null
+        assert json_str_field(ag_original, "op") == .Some("transact".clone())
+        // The denied tx left no attr behind.
+        assert txp_store_entity_triples(store, app_id.clone(), todo_x.clone()) == 2
+
+        // --- (b) create deny => exact error, database untouched -----------
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"create":"false"}}}"#)?
+        let guest_b = Session.new("tx-guest-b")
+        let ib = txp_init(mut store, mut guest_b, app_id.clone(), "ib", Option.None<str>, mut opt)
+        assert ib.replies[0].contains("init-ok")
+        let todo_b = txp_new_uuid()?
+        let create_b = "{\"op\":\"transact\",\"client-event-id\":\"bx\",\"tx-steps\":[[\"add-triple\",\"${todo_b}\",\"${tid}\",\"todo-b\"],[\"add-triple\",\"${todo_b}\",\"${ttitle}\",\"bee\"]]}"
+        let bx = handle_message_with_storage(mut store, mut guest_b, create_b, 5, mut opt)
+        assert bx.replies.len() == 1
+        let bx_frame = txp_json(bx.replies[0].clone())
+        assert json_str_field(bx_frame.clone(), "op") == .Some("error".clone())
+        assert json_str_field(bx_frame.clone(), "client-event-id") == .Some("bx".clone())
+        assert json_str_field(bx_frame.clone(), "message") == .Some(denied.clone())
+        let bx_original = json_get(bx_frame, "original-event") ?? std.json.Value.Null
+        assert json_str_field(bx_original, "op") == .Some("transact".clone())
+        // Nothing committed: the entity has no triples in the snapshot.
+        assert txp_store_entity_triples(store, app_id.clone(), todo_b.clone()) == 0
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"create":"true"}}}"#)?
+        let bx2 = handle_message_with_storage(mut store, mut guest_b, create_b, 6, mut opt)
+        assert bx2.replies[0].contains("transact-ok")
+        assert txp_store_entity_triples(store, app_id.clone(), todo_b.clone()) == 2
+
+        // --- (c) update: data (current) vs newData (planned) ---------------
+        // The current title is "old"; a rule on data.title == 'new' must
+        // deny even though the planned title is "new".
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"update":"data.title == 'new'"}}}"#)?
+        let guest_c = Session.new("tx-guest-c")
+        let ic = txp_init(mut store, mut guest_c, app_id.clone(), "ic", Option.None<str>, mut opt)
+        assert ic.replies[0].contains("init-ok")
+        let update_c = "{\"op\":\"transact\",\"client-event-id\":\"cx\",\"tx-steps\":[[\"add-triple\",\"${todo1}\",\"${ttitle}\",\"new\"]]}"
+        let cx = handle_message_with_storage(mut store, mut guest_c, update_c, 7, mut opt)
+        assert cx.replies.len() == 1
+        assert json_str_field(txp_json(cx.replies[0].clone()), "message") == .Some(denied.clone())
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"update":"newData.title == 'new' && data.title == 'old'"}}}"#)?
+        let cx2 = handle_message_with_storage(mut store, mut guest_c, update_c, 8, mut opt)
+        assert cx2.replies[0].contains("transact-ok")
+
+        // --- (d) delete deny, then an allowed delete-entity ---------------
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"delete":"false"}}}"#)?
+        let guest_d = Session.new("tx-guest-d")
+        let id_ = txp_init(mut store, mut guest_d, app_id.clone(), "id", Option.None<str>, mut opt)
+        assert id_.replies[0].contains("init-ok")
+        let retract_d = "{\"op\":\"transact\",\"client-event-id\":\"dx\",\"tx-steps\":[[\"retract-triple\",\"${todo1}\",\"${ttitle}\",\"new\"]]}"
+        let dx = handle_message_with_storage(mut store, mut guest_d, retract_d, 9, mut opt)
+        assert dx.replies.len() == 1
+        assert json_str_field(txp_json(dx.replies[0].clone()), "message") == .Some(denied.clone())
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"delete":"true"}}}"#)?
+        let delete_d = "{\"op\":\"transact\",\"client-event-id\":\"dx2\",\"tx-steps\":[[\"delete-entity\",\"${todo1}\"]]}"
+        let dx2 = handle_message_with_storage(mut store, mut guest_d, delete_d, 10, mut opt)
+        assert dx2.replies[0].contains("transact-ok")
+        assert txp_store_entity_triples(store, app_id.clone(), todo1.clone()) == 0
+
+        // --- (e1) link: forward-only program allows the step ---------------
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"comments":{"allow":{"link":{"post":"true"}}}}"#)?
+        let guest_e1 = Session.new("tx-guest-e1")
+        let ie1 = txp_init(mut store, mut guest_e1, app_id.clone(), "ie1", Option.None<str>, mut opt)
+        assert ie1.replies[0].contains("init-ok")
+        let link_1_1 = "{\"op\":\"transact\",\"client-event-id\":\"ex1\",\"tx-steps\":[[\"add-triple\",\"${comment1}\",\"${cpost}\",\"${post1}\"]]}"
+        let ex1 = handle_message_with_storage(mut store, mut guest_e1, link_1_1, 11, mut opt)
+        assert ex1.replies[0].contains("transact-ok")
+
+        // --- (e2) link bindings on both sides ------------------------------
+        // data/newData (subject), linkedData/actions (both sides), and the
+        // auth binding (guest auth.id is null).
+        let _ = txp_put_rules(
+            mut opt,
+            app_id.clone(),
+            r#"{"comments":{"allow":{"link":{"post":"newData.id != null && linkedData.id != null && actions.data == 'update' && actions.linkedData == 'update' && auth.id != null"}}},"posts":{"allow":{"link":{"comments":"linkedData.id != null && actions.linkedData == 'update' && auth.id != null"}}}}"#,
+        )?
+        let guest_e2 = Session.new("tx-guest-e2")
+        let ie2 = txp_init(mut store, mut guest_e2, app_id.clone(), "ie2", Option.None<str>, mut opt)
+        assert ie2.replies[0].contains("init-ok")
+        let link_2_2 = "{\"op\":\"transact\",\"client-event-id\":\"ex2\",\"tx-steps\":[[\"add-triple\",\"${comment2}\",\"${cpost}\",\"${post2}\"]]}"
+        let ex2 = handle_message_with_storage(mut store, mut guest_e2, link_2_2, 12, mut opt)
+        assert ex2.replies.len() == 1
+        assert json_str_field(txp_json(ex2.replies[0].clone()), "message") == .Some(denied.clone())
+        // The same link succeeds for the authenticated owner of the rules'
+        // expectations: both sides' programs evaluate true.
+        let authed_e2 = Session.new("tx-authed-e2")
+        let ie2b = txp_init(mut store, mut authed_e2, app_id.clone(), "ie2b", Option.Some(token.clone()), mut opt)
+        assert ie2b.replies[0].contains("init-ok")
+        let ex2b = handle_message_with_storage(mut store, mut authed_e2, link_2_2, 13, mut opt)
+        assert ex2b.replies[0].contains("transact-ok")
+
+        // --- (e3) per-label resolution with the "$default" catch-all ------
+        // The forward side falls back to comments.link["$default"] (true);
+        // the reverse side is label-bound and denied.
+        let _ = txp_put_rules(
+            mut opt,
+            app_id.clone(),
+            r#"{"comments":{"allow":{"link":{"$default":"true"}}},"posts":{"allow":{"link":{"comments":"false"}}}}"#,
+        )?
+        let guest_e3 = Session.new("tx-guest-e3")
+        let ie3 = txp_init(mut store, mut guest_e3, app_id.clone(), "ie3", Option.None<str>, mut opt)
+        assert ie3.replies[0].contains("init-ok")
+        let link_2_1 = "{\"op\":\"transact\",\"client-event-id\":\"ex3\",\"tx-steps\":[[\"add-triple\",\"${comment2}\",\"${cpost}\",\"${post1}\"]]}"
+        let ex3 = handle_message_with_storage(mut store, mut guest_e3, link_2_1, 14, mut opt)
+        assert ex3.replies.len() == 1
+        assert json_str_field(txp_json(ex3.replies[0].clone()), "message") == .Some(denied.clone())
+        let _ = txp_put_rules(
+            mut opt,
+            app_id.clone(),
+            r#"{"comments":{"allow":{"link":{"$default":"true"}}},"posts":{"allow":{"link":{"comments":"true"}}}}"#,
+        )?
+        let ex3b = handle_message_with_storage(mut store, mut guest_e3, link_2_1, 15, mut opt)
+        assert ex3b.replies[0].contains("transact-ok")
+
+        // --- (e4) neither side defines link => plain update checks --------
+        // No link program on either side: the step falls through to the
+        // entities' update rules (comment2 allowed, post1 denied).
+        let _ = txp_put_rules(
+            mut opt,
+            app_id.clone(),
+            r#"{"comments":{"allow":{"update":"true"}},"posts":{"allow":{"update":"false"}}}"#,
+        )?
+        let guest_e4 = Session.new("tx-guest-e4")
+        let ie4 = txp_init(mut store, mut guest_e4, app_id.clone(), "ie4", Option.None<str>, mut opt)
+        assert ie4.replies[0].contains("init-ok")
+        let link_3_1 = "{\"op\":\"transact\",\"client-event-id\":\"ex4\",\"tx-steps\":[[\"add-triple\",\"${comment3}\",\"${cpost}\",\"${post1}\"]]}"
+        let ex4 = handle_message_with_storage(mut store, mut guest_e4, link_3_1, 16, mut opt)
+        assert ex4.replies.len() == 1
+        assert json_str_field(txp_json(ex4.replies[0].clone()), "message") == .Some(denied.clone())
+        let _ = txp_put_rules(
+            mut opt,
+            app_id.clone(),
+            r#"{"comments":{"allow":{"update":"true"}},"posts":{"allow":{"update":"true"}}}"#,
+        )?
+        let ex4b = handle_message_with_storage(mut store, mut guest_e4, link_3_1, 17, mut opt)
+        assert ex4b.replies[0].contains("transact-ok")
+
+        // --- (f) unlink per-label deny/allow --------------------------------
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"comments":{"allow":{"unlink":{"post":"false"}}}}"#)?
+        let guest_f = Session.new("tx-guest-f")
+        let if_ = txp_init(mut store, mut guest_f, app_id.clone(), "if", Option.None<str>, mut opt)
+        assert if_.replies[0].contains("init-ok")
+        let unlink_1_1 = "{\"op\":\"transact\",\"client-event-id\":\"fx\",\"tx-steps\":[[\"retract-triple\",\"${comment1}\",\"${cpost}\",\"${post1}\"]]}"
+        let fx = handle_message_with_storage(mut store, mut guest_f, unlink_1_1, 18, mut opt)
+        assert fx.replies.len() == 1
+        assert json_str_field(txp_json(fx.replies[0].clone()), "message") == .Some(denied.clone())
+        let _ = txp_put_rules(mut opt, app_id.clone(), r#"{"comments":{"allow":{"unlink":{"post":"true"}}}}"#)?
+        let fx2 = handle_message_with_storage(mut store, mut guest_f, unlink_1_1, 19, mut opt)
+        assert fx2.replies[0].contains("transact-ok")
+
+        // --- (h) evaluation failure => exact error; admin bypass ----------
+        // `timestamp` over a plain string compiles but fails at eval time.
+        let update_err = "Could not evaluate permission rule for `todos.update`. You may have a typo. Debug this in the sandbox and then update your permission rules."
+        let _ = txp_put_rules(
+            mut opt,
+            app_id.clone(),
+            r#"{"todos":{"allow":{"create":"true","update":"timestamp(data.title)","delete":"true"}}}"#,
+        )?
+        let guest_h = Session.new("tx-guest-h")
+        let ih = txp_init(mut store, mut guest_h, app_id.clone(), "ih", Option.None<str>, mut opt)
+        assert ih.replies[0].contains("init-ok")
+        let update_h = "{\"op\":\"transact\",\"client-event-id\":\"hx\",\"tx-steps\":[[\"add-triple\",\"${todo_x}\",\"${ttitle}\",\"fresh2\"]]}"
+        let hx = handle_message_with_storage(mut store, mut guest_h, update_h, 20, mut opt)
+        assert hx.replies.len() == 1
+        let hx_frame = txp_json(hx.replies[0].clone())
+        assert json_str_field(hx_frame.clone(), "op") == .Some("error".clone())
+        assert json_str_field(hx_frame.clone(), "client-event-id") == .Some("hx".clone())
+        assert json_str_field(hx_frame.clone(), "message") == .Some(update_err.clone())
+        let hx_original = json_get(hx_frame, "original-event") ?? std.json.Value.Null
+        assert json_str_field(hx_original, "op") == .Some("transact".clone())
+        // The same broken rules never reach an admin session: the attr add
+        // and the triple write both succeed with zero rule evaluation.
+        let attr_admin = txp_new_uuid()?
+        let ident_admin = txp_new_uuid()?
+        let admin_tx = "{\"op\":\"transact\",\"client-event-id\":\"ha\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${attr_admin}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_admin}\",\"todos\",\"flag\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${todo_x}\",\"${attr_admin}\",\"on\"]]}"
+        let ha = handle_message_with_storage(mut store, mut seeder, admin_tx, 21, mut opt)
+        assert ha.replies[0].contains("transact-ok")
+        assert txp_store_entity_triples(store, app_id.clone(), todo_x.clone()) == 3
+    }
+}
