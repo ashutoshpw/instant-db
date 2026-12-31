@@ -61,7 +61,7 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
         }
     }
     if op == "add-query" {
-        return handle_add_query(store, mut session, parsed, event_id)
+        return handle_add_query(store, mut session, parsed, event_id, now_ms, Option.None<RulesRow>)
     }
     if op == "remove-query" {
         return handle_remove_query(mut session, parsed, event_id)
@@ -143,7 +143,16 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
                 peer_messages: [],
             }
         }
-        return handle_add_query(store, mut session, parsed, event_id)
+        let rules = try {
+            resolve_session_rules(mut storage, session.app_id.clone())?
+        } catch {
+            e => return HandleResult {
+                replies: [error_json(event_id, "add-query", storage_error_message(e))],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+        return handle_add_query(store, mut session, parsed, event_id, now_ms, rules)
     }
     if op == "remove-query" {
         return handle_remove_query(mut session, parsed, event_id)
@@ -190,6 +199,26 @@ priv fn resolve_init_user(mut storage: Option<Storage>, app_id: str, token: str)
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     discard_storage_option(move old_storage)
     resolved
+}
+
+// Loads the app's stored permission rules through the caller's optional
+// storage slot (take/put, same pattern as resolve_init_user). No storage
+// (in-memory sessions) or no stored rules => Option.None, which the query
+// enforcement treats as "everything allowed".
+pub fn resolve_session_rules(mut storage: Option<Storage>, app_id: str) -> Option<RulesRow> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return Option.None<RulesRow>,
+        .Some(s) => s,
+    }
+    let res: Result<Option<RulesRow>, StorageError> = try {
+        .Ok(rules_get(mut s, app_id.clone())?)
+    } catch { e => .Err(e) }
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    discard_storage_option(move old_storage)
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
 }
 
 priv fn ensure_app_loaded(mut storage: Option<Storage>, mut store: Store, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
@@ -323,7 +352,349 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
     }
 }
 
-priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+// ---------------------------------------------------------------------------
+// CEL permissions task E: WebSocket query permission enforcement (spec
+// phase3-cel-permissions, "Where rules hook in" -> "WebSocket queries"),
+// non-admin sessions only (`init` always sets session.admin = false; the
+// bypass below still guards that flag).
+//
+// Per query: the top-level `$$ruleParams` key is stripped before normal
+// evaluation and bound as the `ruleParams` CEL variable. The query is then
+// evaluated unchanged, and the flat result triple list is filtered per
+// returned entity: the etype's `view` program decides the entity (no
+// program => allowed), and `code[E].fields[L]` programs decide individual
+// attributes of kept entities. Link queries keep child rows in the same
+// flat list, so dropping an entity's triples prunes denied children too.
+// page_info is computed by the UNfiltered query and left untouched — a
+// denied row can leave start/end cursors pointing at a pruned entity, and
+// has-next-page?/has-previous-page? stay as computed pre-filter (upstream
+// documents the same caveat). Any rule evaluation failure fails the whole
+// query with the upstream message via the private error path below —
+// results are never silently dropped or allowed.
+// ---------------------------------------------------------------------------
+
+priv enum QueryPermError {
+    Eval { message: str },
+}
+
+// Blood string interpolation turns `$$name` into the literal `$name`, so the
+// two-dollar query key is assembled from an escaped dollar literal.
+priv fn rule_params_key() -> str {
+    let dollar = "$$"
+    "${dollar}${dollar}ruleParams"
+}
+
+// Exact upstream failure message for an <etype>.<action> rule (spec task E).
+priv fn perm_rule_error(etype: str, action: str) -> str {
+    "Could not evaluate permission rule for `${etype}.${action}`. You may have a typo. Debug this in the sandbox and then update your permission rules."
+}
+
+// Converts a JSON value (ruleParams payload, triple values, auth fields)
+// into a CEL value. Objects map to CEL maps, arrays to CEL lists.
+priv fn cel_val_from_json(v: std.json.Value) -> CelVal {
+    if v.is_null() { return cel_val_null() }
+    match v.as_str() {
+        .Some(s) => return cel_val_str(s),
+        .None => {}
+    }
+    if v.is_bool() { return cel_val_bool(v.as_bool() ?? false) }
+    match v.as_i64() {
+        .Some(n) => return cel_val_int(n),
+        .None => {}
+    }
+    match v.as_f64() {
+        .Some(f) => return cel_val_double(f),
+        .None => {}
+    }
+    if v.is_array() {
+        let items: Vec<CelVal> = []
+        let i: u64 = 0
+        while i < v.len() {
+            let item = v.at(i) catch { NotFound {} => std.json.Value.Null }
+            items.push(cel_val_from_json(item))
+            i += 1
+        }
+        return cel_val_list(items)
+    }
+    match v {
+        .Object { keys, values } => {
+            let entries: Vec<CelValEntry> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                entries.push(cel_val_entry(keys[i].clone(), cel_val_from_json(values[i].clone())))
+                i += 1
+            }
+            cel_val_map(entries)
+        },
+        _ => cel_val_null(),
+    }
+}
+
+// Returns the query with its top-level `$$ruleParams` key removed, so the
+// normal evaluator never sees it. The original query (key included) stays
+// on the session and in add-query-ok echoes.
+priv fn strip_rule_params(q: std.json.Value) -> std.json.Value {
+    // Fast path: no `$$ruleParams` key => the query passes through as-is.
+    if json_get(q.clone(), rule_params_key()).is_none() { return q.clone() }
+    let rp = rule_params_key()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7b)
+    match q {
+        .Object { keys, values } => {
+            let wrote: u64 = 0
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] != rp {
+                    if wrote > 0 { out.push_byte(0x2c) }
+                    json_escape_into(mut out, keys[i].clone())
+                    out.push_byte(0x3a)
+                    out.push_str(values[i].encode())
+                    wrote += 1
+                }
+                i += 1
+            }
+        },
+        _ => {}
+    }
+    out.push_byte(0x7d)
+    let text = out.to_str() ?? "{}"
+    std.json.Value.parse(text) catch { _ => q.clone() }
+}
+
+// The `ruleParams` binding for a query: its stripped `$$ruleParams` object,
+// or an empty map when the query omits it.
+priv fn rule_params_of(q: std.json.Value) -> CelVal {
+    match json_get(q, rule_params_key()) {
+        .Some(v) => cel_val_from_json(v),
+        .None => cel_val_map([]),
+    }
+}
+
+// Materializes the `auth` binding: the caller's `$users` entity map, built
+// lazily from stored triples. Guests (no session user) get an empty map —
+// `auth.id` is then null while `auth != null` still holds (spec bindings).
+priv fn auth_cel_map(db: AppDb, user_id: Option<str>) -> CelVal {
+    let uid = match user_id {
+        .Some(id) => id,
+        .None => return cel_val_map([]),
+    }
+    let entries: Vec<CelValEntry> = [cel_val_entry("id", cel_val_str(uid.clone()))]
+    let i: u64 = 0
+    while i < db.triples.len() {
+        let t = db.triples[i].clone()
+        if t.e == uid {
+            match db.attrs.lookup(t.a.clone()) {
+                .Some(attr) => {
+                    if attr.forward.etype == "$$users" && attr.forward.label != "id" {
+                        entries.push(cel_val_entry(attr.forward.label.clone(), cel_val_from_json(t.v.clone())))
+                    }
+                },
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    cel_val_map(entries)
+}
+
+// The `data` binding for one returned entity: its full attribute map
+// (forward label -> value) built from the result's own triples.
+priv fn entity_cel_map(db: AppDb, rows: Vec<Triple>) -> CelVal {
+    let entries: Vec<CelValEntry> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let t = rows[i].clone()
+        match db.attrs.lookup(t.a.clone()) {
+            .Some(attr) => entries.push(cel_val_entry(attr.forward.label.clone(), cel_val_from_json(t.v.clone()))),
+            .None => {}
+        }
+        i += 1
+    }
+    cel_val_map(entries)
+}
+
+// Bindings for view/fields evaluation (spec bindings table): data, auth,
+// ruleParams and request ({"time": <now_ms> as a timestamp}).
+priv fn rule_bindings(data: CelVal, auth: CelVal, rule_params: CelVal, now_ms: i64) -> Vec<CelBinding> {
+    [
+        cel_binding("data", data),
+        cel_binding("auth", auth),
+        cel_binding("ruleParams", rule_params),
+        cel_binding("request", cel_val_map([cel_val_entry("time", cel_val_timestamp(now_ms))])),
+    ]
+}
+
+priv fn outcome_is_none(o: RuleOutcome) -> bool {
+    match o {
+        .None => true,
+        _ => false,
+    }
+}
+
+// Evaluates a resolved program to its boolean verdict. No program => allow.
+// Non-boolean verdicts and evaluation errors fail with CelError; the caller
+// maps every failure to the exact upstream message.
+priv fn eval_rule_bool(outcome: RuleOutcome, bindings: Vec<CelBinding>) -> bool fails { CelError } {
+    let expr = match outcome {
+        .Program { expr } => expr,
+        .SystemFallback { expr } => expr,
+        .None => return true,
+    }
+    let verdict = cel_eval_expr(expr, bindings)?
+    match verdict {
+        .Bool { value } => value,
+        _ => fail .Eval { message: "permission rule did not evaluate to a boolean" },
+    }
+}
+
+// Enforces view/fields rules on a query result (non-admin sessions with
+// stored rules only). Any failure carries the exact upstream message.
+priv fn enforce_query_output(db: AppDb, rules: Option<RulesRow>, session: Session, q: std.json.Value, now_ms: i64, output: QueryOutput) -> QueryOutput fails { QueryPermError } {
+    // Admin sessions bypass permission rules entirely.
+    if session.admin { return output.clone() }
+    let row = match rules {
+        .Some(r) => r,
+        .None => return output.clone(),
+    }
+    let code = row.code
+    let rule_params = rule_params_of(q)
+    let session_user_id = match session.user {
+        .Some(user) => Option.Some(user.id.clone()),
+        .None => Option.None<str>,
+    }
+    // Ordered unique entity ids from the flat result list. Link queries
+    // keep child rows in this same list, so per-entity pruning below
+    // removes denied children without touching parent rows.
+    let order: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let ti: u64 = 0
+    while ti < output.triples.len() {
+        let t = output.triples[ti].clone()
+        if seen.lookup(t.e.clone()).is_none() {
+            seen.insert(t.e.clone(), true)
+            order.push(t.e.clone())
+        }
+        ti += 1
+    }
+    // Programs resolve once per etype / etype+label and are cached.
+    let view_cache: Map<str, RuleOutcome> = Map.new()
+    let fields_cache: Map<str, RuleOutcome> = Map.new()
+    // The `auth` binding is materialized on the first rule evaluation.
+    let auth_ready = false
+    let auth_val = cel_val_map([])
+    let kept: Vec<Triple> = []
+    let ei: u64 = 0
+    while ei < order.len() {
+        let eid = order[ei].clone()
+        let rows: Vec<Triple> = []
+        let ci: u64 = 0
+        while ci < output.triples.len() {
+            let t = output.triples[ci].clone()
+            if t.e == eid { rows.push(t) }
+            ci += 1
+        }
+        // The entity's etype comes from its attrs' forward identity; rows
+        // with unknown attrs have no resolvable etype and stay allowed.
+        let etype = ""
+        let ri: u64 = 0
+        while ri < rows.len() {
+            if etype.len() == 0 {
+                match db.attrs.lookup(rows[ri].a.clone()) {
+                    .Some(attr) => { etype = attr.forward.etype.clone() }
+                    .None => {}
+                }
+            }
+            ri += 1
+        }
+        if etype.len() == 0 {
+            for t in rows {
+                kept.push(t.clone())
+            }
+            ei += 1
+            continue
+        }
+        let view_outcome = match view_cache.lookup(etype.clone()) {
+            .Some(o) => o,
+            .None => {
+                let o = try {
+                    rules_resolve_program(code.clone(), etype.clone(), "view", "")?
+                } catch {
+                    _ => fail QueryPermError.Eval { message: perm_rule_error(etype.clone(), "view") }
+                }
+                view_cache.insert(etype.clone(), o.clone())
+                o
+            },
+        }
+        if !outcome_is_none(view_outcome) {
+            if !auth_ready {
+                auth_val = auth_cel_map(db.clone(), session_user_id.clone())
+                auth_ready = true
+            }
+            let data = entity_cel_map(db.clone(), rows.clone())
+            let bindings = rule_bindings(data, auth_val.clone(), rule_params.clone(), now_ms)
+            let allowed = try {
+                eval_rule_bool(view_outcome, bindings)?
+            } catch {
+                _ => fail QueryPermError.Eval { message: perm_rule_error(etype.clone(), "view") }
+            }
+            if !allowed {
+                // Denied entity: drop every one of its triples (children of
+                // link queries prune here too). page_info stays untouched —
+                // it was computed from the unfiltered result above.
+                ei += 1
+                continue
+            }
+        }
+        // Entity kept: apply per-attribute `fields` programs. A fields
+        // evaluation failure fails the whole query as well.
+        let fi: u64 = 0
+        while fi < rows.len() {
+            let t = rows[fi].clone()
+            let drop_attr = false
+            match db.attrs.lookup(t.a.clone()) {
+                .Some(attr) => {
+                    let label = attr.forward.label.clone()
+                    let cache_key = "${etype}.${label}"
+                    let f_outcome = match fields_cache.lookup(cache_key.clone()) {
+                        .Some(o) => o,
+                        .None => {
+                            let o = try {
+                                rules_resolve_fields_program(code.clone(), etype.clone(), label.clone())?
+                            } catch {
+                                _ => fail QueryPermError.Eval { message: perm_rule_error(etype.clone(), "fields.${label}") }
+                            }
+                            fields_cache.insert(cache_key.clone(), o.clone())
+                            o
+                        },
+                    }
+                    if !outcome_is_none(f_outcome) {
+                        if !auth_ready {
+                            auth_val = auth_cel_map(db.clone(), session_user_id.clone())
+                            auth_ready = true
+                        }
+                        let data = entity_cel_map(db.clone(), rows.clone())
+                        let bindings = rule_bindings(data, auth_val.clone(), rule_params.clone(), now_ms)
+                        let attr_allowed = try {
+                            eval_rule_bool(f_outcome, bindings)?
+                        } catch {
+                            _ => fail QueryPermError.Eval { message: perm_rule_error(etype.clone(), "fields.${label}") }
+                        }
+                        if !attr_allowed { drop_attr = true }
+                    }
+                },
+                .None => {}
+            }
+            if !drop_attr {
+                kept.push(t.clone())
+            }
+            fi += 1
+        }
+        ei += 1
+    }
+    QueryOutput { triples: kept, page_info: output.page_info.clone() }
+}
+
+priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value, event_id: str, now_ms: i64, rules: Option<RulesRow>) -> HandleResult {
     let q = json_get(msg, "q") ?? std.json.Value.Null
     if q.is_null() {
         return HandleResult {
@@ -345,8 +716,22 @@ priv fn handle_add_query(store: Store, mut session: Session, msg: std.json.Value
         .Some(app) => app
         .None => AppDb.new(session.app_id.clone())
     }
-    let output = eval_query_with_page_info(db.clone(), q.clone()) catch {
+    // `$$ruleParams` is metadata, not a query clause: strip it before the
+    // evaluator runs (it stays on the stored/echoed subscription).
+    let eval_q = strip_rule_params(q.clone())
+    let raw_output = eval_query_with_page_info(db.clone(), eval_q) catch {
         QueryError.BadQuery { message } => {
+            return HandleResult {
+                replies: [error_json(event_id, "add-query", message)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let output = try {
+        enforce_query_output(db.clone(), rules, session.clone(), q.clone(), now_ms, raw_output)?
+    } catch {
+        QueryPermError.Eval { message } => {
             return HandleResult {
                 replies: [error_json(event_id, "add-query", message)],
                 refresh_app: Option.None<str>,
@@ -422,7 +807,7 @@ priv fn handle_transact(mut store: Store, session: Session, msg: std.json.Value,
     }
 }
 
-pub fn refresh_messages(store: Store, session: Session) -> Vec<str> {
+pub fn refresh_messages(store: Store, session: Session, now_ms: i64, rules: Option<RulesRow>) -> Vec<str> {
     if !session.inited || session.queries.len() == 0 { return [] }
     let db = match store.apps.lookup(session.app_id.clone()) {
         .Some(app) => app
@@ -434,22 +819,50 @@ pub fn refresh_messages(store: Store, session: Session) -> Vec<str> {
     out.push_str(",\"attrs\":")
     out.push_str(attrs_json(db.clone()))
     out.push_str(",\"computations\":[")
+    // The refresh path has no client-event-id to key errors to. A query
+    // whose permission rules fail is left out of the refresh-ok
+    // computations and its exact failure message is emitted as a separate
+    // error frame after the refresh-ok — a rule failure is never silently
+    // dropped or allowed.
+    let errors: Vec<str> = []
+    let first = true
     let i: u64 = 0
     while i < session.queries.len() {
-        if i > 0 { out.push_byte(0x2c) }
         let q = session.queries[i].clone()
-        let output = eval_query_with_page_info(db.clone(), q.clone()) catch {
+        let eval_q = strip_rule_params(q.clone())
+        let raw_output = eval_query_with_page_info(db.clone(), eval_q) catch {
             QueryError.BadQuery { .. } => QueryOutput { triples: [], page_info: [] }
         }
-        out.push_str("{\"instaql-query\":")
-        out.push_str(q.encode())
-        out.push_str(",\"instaql-result\":")
-        out.push_str(query_result_json(output))
-        out.push_byte(0x7d)
+        let failed = false
+        let failure_message = ""
+        let output = try {
+            enforce_query_output(db.clone(), rules.clone(), session.clone(), q.clone(), now_ms, raw_output)?
+        } catch {
+            QueryPermError.Eval { message } => {
+                failed = true
+                failure_message = message
+                QueryOutput { triples: [], page_info: [] }
+            }
+        }
+        if failed {
+            errors.push(error_json("", "refresh", failure_message))
+        } else {
+            if !first { out.push_byte(0x2c) }
+            first = false
+            out.push_str("{\"instaql-query\":")
+            out.push_str(q.encode())
+            out.push_str(",\"instaql-result\":")
+            out.push_str(query_result_json(output))
+            out.push_byte(0x7d)
+        }
         i += 1
     }
     out.push_str("]}")
-    [out.to_str() ?? "{}"]
+    let msgs = [out.to_str() ?? "{}"]
+    for e in errors {
+        msgs.push(e.clone())
+    }
+    msgs
 }
 
 priv fn query_subscribed(session: Session, q: std.json.Value) -> bool {

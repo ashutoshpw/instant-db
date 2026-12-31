@@ -1,0 +1,414 @@
+namespace instant_blood
+
+// CEL task E: websocket query permission enforcement, exercised end to end
+// over the storage wire path (init -> transact -> add-query / refresh)
+// against postgres. One test covers the spec matrix:
+//   (a) no rules => allowed
+//   (b) view filters, including the guest `{}` auth binding
+//   (c) `$$ruleParams` accepted on the wire, echoed raw, and usable in rules
+//   (d) admin bypass (session.admin skips rule enforcement entirely)
+//   (e) rule evaluation failure => exact upstream error reply on the
+//       add-query path and a standalone error frame on the refresh path
+//   (f) link queries prune denied child rows
+//   (g) `fields` programs drop denied attrs; fields eval failure fails the
+//       query with the same upstream-style message
+//   (h) cursor pagination over a filtered set: page_info is untouched by
+//       pruning (has-next-page is computed from the unfiltered result — the
+//       known task-E caveat)
+
+fn cq_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn cq_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn cq_uuid(text: str) -> std.Uuid fails { StorageError } {
+    try { pg.decode_uuid(text)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+}
+
+fn cq_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: cq_database_url() })?
+}
+
+fn cq_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn cq_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "test storage slot is empty" },
+    }
+}
+
+fn cq_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn cq_exec(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cq_take(mut slot)?
+    defer cq_restore(mut slot, move s)
+    s.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn cq_create_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = cq_uuid(app_id)?
+    let creator = cq_uuid(SYSTEM_CREATOR.clone())?
+    let _ = cq_exec(mut slot, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'cel-query-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 801)?
+}
+
+fn cq_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { _ => return }
+    let _ = try { cq_exec(mut slot, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 802)?; true } catch { _ => false }
+}
+
+fn cq_seed_token(
+    mut slot: Option<Storage>,
+    app_id: str,
+    user_id: str,
+    token: str,
+    email: Option<str>,
+    user_type: str,
+    image_url: Option<str>,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cq_take(mut slot)?
+    defer cq_restore(mut slot, move s)
+    if !create_app_user(mut s, app_id.clone(), user_id.clone(), email, user_type, image_url) {
+        fail StorageError.Codec { message: "failed to create app user" }
+    }
+    match create_refresh_token(mut s, app_id, user_id, token) {
+        .Some(_) => {}
+        .None => fail StorageError.Codec { message: "failed to create refresh token" },
+    }
+}
+
+fn cq_put_rules(mut slot: Option<Storage>, app_id: str, code_text: str) -> RulesRow needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = cq_take(mut slot)?
+    defer cq_restore(mut slot, move s)
+    let code = std.json.Value.parse(code_text) catch { _ => fail .Codec { message: "test rules code is not valid JSON" } }
+    rules_put(mut s, app_id, code)?
+}
+
+// A rules row for refresh_messages without a storage round-trip.
+fn cq_parse_rules(code_text: str) -> RulesRow {
+    let code = std.json.Value.parse(code_text) catch { _ => std.json.Value.Null }
+    RulesRow { code, version: 1 }
+}
+
+fn cq_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn cq_join_rows(reply_text: str) -> std.json.Value {
+    let reply = cq_json(reply_text)
+    let result = json_get(reply, "result") ?? std.json.Value.Null
+    let first = result.at(0) catch { NotFound {} => std.json.Value.Null }
+    let data = json_get(first, "data") ?? std.json.Value.Null
+    let datalog = json_get(data, "datalog-result") ?? std.json.Value.Null
+    json_get(datalog, "join-rows") ?? std.json.Value.Null
+}
+
+// Counts how many result triples belong to one entity id (join-rows holds
+// one row per entity, each row a list of that entity's triples).
+fn cq_entity_count(reply_text: str, eid: str) -> u64 {
+    let rows = cq_join_rows(reply_text)
+    let n: u64 = 0
+    if rows.is_array() {
+        let i: u64 = 0
+        while i < rows.len() {
+            let row = rows.at(i) catch { NotFound {} => std.json.Value.Null }
+            let j: u64 = 0
+            while j < row.len() {
+                let triple = row.at(j) catch { NotFound {} => std.json.Value.Null }
+                let first = triple.at(0) catch { NotFound {} => std.json.Value.Null }
+                if (first.as_str() ?? "") == eid { n += 1 }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    n
+}
+
+fn cq_page_info(reply_text: str, etype: str) -> std.json.Value {
+    let reply = cq_json(reply_text)
+    let result = json_get(reply, "result") ?? std.json.Value.Null
+    let first = result.at(0) catch { NotFound {} => std.json.Value.Null }
+    let data = json_get(first, "data") ?? std.json.Value.Null
+    let page_info = json_get(data, "page-info") ?? std.json.Value.Null
+    json_get(page_info, etype) ?? std.json.Value.Null
+}
+
+fn cq_init(mut store: Store, mut session: Session, app_id: str, event_id: str, token: Option<str>, mut opt: Option<Storage>) -> HandleResult needs { std.sys.Net, std.sys.Poll } {
+    let token_part = match token {
+        .Some(t) => ",\"refresh-token\":\"${t}\"",
+        .None => "",
+    }
+    let msg = "{\"op\":\"init\",\"app-id\":\"${app_id}\"${token_part},\"client-event-id\":\"${event_id}\"}"
+    handle_message_with_storage(mut store, mut session, msg, 1, mut opt)
+}
+
+@tag("postgres")
+test "postgres ws query permission enforcement (CEL task E)" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(cq_open_storage()?)
+        defer cq_close_opt(move opt)
+        let app_id = cq_new_uuid()?
+        defer cq_cleanup_app(mut opt, app_id.clone())
+        cq_create_app(mut opt, app_id.clone())?
+
+        // u1 is the authenticated caller; u2 owns a todo that must stay
+        // hidden from u1 and pruned as a link child.
+        let user_id = cq_new_uuid()?
+        let user2_id = cq_new_uuid()?
+        let token = cq_new_uuid()?
+        cq_seed_token(mut opt, app_id.clone(), user_id.clone(), token.clone(), .Some("owner@example.com".clone()), "user".clone(), .None)?
+
+        // u2 is seeded through the same auth path so its `$users` rows exist
+        // before the app snapshot loads and can be observed pruned.
+        let user2_token = cq_new_uuid()?
+        cq_seed_token(mut opt, app_id.clone(), user2_id.clone(), user2_token.clone(), .Some("second@example.com".clone()), "user".clone(), .None)?
+
+        let store = Store.new()
+        let guest_a = Session.new("cq-guest-a")
+        let gi = cq_init(mut store, mut guest_a, app_id.clone(), "i1", Option.None<str>, mut opt)
+        assert gi.replies[0].contains("init-ok")
+        assert guest_a.inited
+        assert guest_a.user.is_none()
+
+        // Seed: todos 1/2 owned by u1, todo 3 by u2. Postgres commits decode
+        // attr, ident, and entity ids as UUIDs, so the fixture uses fresh
+        // UUIDs everywhere and seeds both `$users` rows through the auth
+        // seeder (a plain add-triple cannot target catalog attrs). The owner
+        // ref carries a reverse identity so the child query resolves the
+        // `$users` etype.
+        let tid = cq_new_uuid()?
+        let ttitle = cq_new_uuid()?
+        let towner = cq_new_uuid()?
+        let si1 = cq_new_uuid()?
+        let si2 = cq_new_uuid()?
+        let si3 = cq_new_uuid()?
+        let si4 = cq_new_uuid()?
+        let todo1 = cq_new_uuid()?
+        let todo2 = cq_new_uuid()?
+        let todo3 = cq_new_uuid()?
+        let seed = "{\"op\":\"transact\",\"client-event-id\":\"s1\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${tid}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${si1}\",\"todos\",\"id\"],\"unique?\":true,\"index?\":false}],[\"add-attr\",{\"id\":\"${ttitle}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${si2}\",\"todos\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-attr\",{\"id\":\"${towner}\",\"value-type\":\"ref\",\"cardinality\":\"one\",\"forward-identity\":[\"${si3}\",\"todos\",\"owner\"],\"unique?\":false,\"index?\":false,\"reverse-identity\":[\"${si4}\",\"$$users\",\"todos\"]}],[\"add-triple\",\"${todo1}\",\"${tid}\",\"todo-1\"],[\"add-triple\",\"${todo1}\",\"${ttitle}\",\"alpha\"],[\"add-triple\",\"${todo1}\",\"${towner}\",\"${user_id}\"],[\"add-triple\",\"${todo2}\",\"${tid}\",\"todo-2\"],[\"add-triple\",\"${todo2}\",\"${ttitle}\",\"beta\"],[\"add-triple\",\"${todo2}\",\"${towner}\",\"${user_id}\"],[\"add-triple\",\"${todo3}\",\"${tid}\",\"todo-3\"],[\"add-triple\",\"${todo3}\",\"${ttitle}\",\"gamma\"],[\"add-triple\",\"${todo3}\",\"${towner}\",\"${user2_id}\"]]}"
+        let seed_res = handle_message_with_storage(mut store, mut guest_a, seed, 2, mut opt)
+        assert seed_res.replies[0].contains("transact-ok")
+
+        // --- (a) no rules => allowed -------------------------------------
+        let qa = handle_message_with_storage(mut store, mut guest_a, r#"{"op":"add-query","client-event-id":"qa","q":{"todos":{}}}"#, 3, mut opt)
+        assert qa.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qa.replies[0].clone(), todo1.clone()) == 3
+        assert cq_entity_count(qa.replies[0].clone(), todo2.clone()) == 3
+        assert cq_entity_count(qa.replies[0].clone(), todo3.clone()) == 3
+        assert qa.replies[0].contains("alpha")
+        assert qa.replies[0].contains("gamma")
+
+        // --- (c) $$ruleParams: accepted, echoed raw, usable --------------
+        let _ = cq_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"data.owner == ruleParams.owner"}}}"#)?
+        let guest_c = Session.new("cq-guest-c")
+        let ci = cq_init(mut store, mut guest_c, app_id.clone(), "i2", Option.None<str>, mut opt)
+        assert ci.replies[0].contains("init-ok")
+        let qc1_msg = "{\"op\":\"add-query\",\"client-event-id\":\"qc1\",\"q\":{\"$$$$ruleParams\":{\"owner\":\"${user_id}\"},\"todos\":{}}}"
+        let qc1 = handle_message_with_storage(mut store, mut guest_c, qc1_msg, 4, mut opt)
+        assert qc1.replies[0].contains("add-query-ok")
+        assert qc1.replies[0].contains("$$ruleParams")
+        assert cq_entity_count(qc1.replies[0].clone(), todo1.clone()) == 3
+        assert cq_entity_count(qc1.replies[0].clone(), todo2.clone()) == 3
+        assert cq_entity_count(qc1.replies[0].clone(), todo3.clone()) == 0
+        assert !qc1.replies[0].contains("gamma")
+        let qc2_msg = "{\"op\":\"add-query\",\"client-event-id\":\"qc2\",\"q\":{\"$$$$ruleParams\":{\"owner\":\"${user2_id}\"},\"todos\":{}}}"
+        let qc2 = handle_message_with_storage(mut store, mut guest_c, qc2_msg, 5, mut opt)
+        assert qc2.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qc2.replies[0].clone(), todo3.clone()) == 3
+        assert cq_entity_count(qc2.replies[0].clone(), todo1.clone()) == 0
+        assert !qc2.replies[0].contains("alpha")
+        // Absent `$$ruleParams` binds {} => the rule denies every row.
+        let qc3 = handle_message_with_storage(mut store, mut guest_c, r#"{"op":"add-query","client-event-id":"qc3","q":{"todos":{}}}"#, 6, mut opt)
+        assert qc3.replies[0].contains("add-query-ok")
+        let qc3_rows = cq_join_rows(qc3.replies[0].clone())
+        assert qc3_rows.is_array()
+        // The all-denied shape is one empty row.
+        assert qc3.replies[0].contains("\"join-rows\":[[]]")
+
+        // --- (b) view filters with the guest `{}` auth binding -----------
+        let _ = cq_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"data.owner == auth.id"}}}"#)?
+        let guest_b = Session.new("cq-guest-b")
+        let bi = cq_init(mut store, mut guest_b, app_id.clone(), "i3", Option.None<str>, mut opt)
+        assert bi.replies[0].contains("init-ok")
+        let qb_guest = handle_message_with_storage(mut store, mut guest_b, r#"{"op":"add-query","client-event-id":"qb1","q":{"todos":{}}}"#, 7, mut opt)
+        assert qb_guest.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qb_guest.replies[0].clone(), todo1.clone()) == 0
+        assert !qb_guest.replies[0].contains("alpha")
+
+        let user_bf = Session.new("cq-user-bf")
+        let ui = cq_init(mut store, mut user_bf, app_id.clone(), "i4", Option.Some(token.clone()), mut opt)
+        assert ui.replies[0].contains("init-ok")
+        assert user_bf.user.is_some()
+        let qb = handle_message_with_storage(mut store, mut user_bf, r#"{"op":"add-query","client-event-id":"qb2","q":{"todos":{}}}"#, 8, mut opt)
+        assert qb.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qb.replies[0].clone(), todo1.clone()) == 3
+        assert cq_entity_count(qb.replies[0].clone(), todo2.clone()) == 3
+        assert cq_entity_count(qb.replies[0].clone(), todo3.clone()) == 0
+        assert qb.replies[0].contains("alpha")
+        assert !qb.replies[0].contains("gamma")
+
+        // --- (f) denied child rows prune out of link queries -------------
+        // u2's rows ride along as `$users` children of todo-3; todo-3 is
+        // denied, so its child rows vanish while u1's children stay.
+        let qf = handle_message_with_storage(mut store, mut user_bf, r#"{"op":"add-query","client-event-id":"qf","q":{"todos":{"owner":{}}}}"#, 9, mut opt)
+        assert qf.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qf.replies[0].clone(), todo1.clone()) == 3
+        assert cq_entity_count(qf.replies[0].clone(), user_id.clone()) == 3
+        assert qf.replies[0].contains("owner@example.com")
+        assert !qf.replies[0].contains("second@example.com")
+        assert cq_entity_count(qf.replies[0].clone(), user2_id.clone()) == 0
+        assert !qf.replies[0].contains("page-info")
+        // Children are checked against their OWN etype's rule too: denying
+        // `$users` prunes every child row while allowed parents survive.
+        let _ = cq_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"data.owner == auth.id"}},"$users":{"allow":{"view":"false"}}}"#)?
+        let user_f2 = Session.new("cq-user-f2")
+        let fi0 = cq_init(mut store, mut user_f2, app_id.clone(), "i10", Option.Some(token.clone()), mut opt)
+        assert fi0.replies[0].contains("init-ok")
+        let qf2 = handle_message_with_storage(mut store, mut user_f2, r#"{"op":"add-query","client-event-id":"qf3","q":{"todos":{"owner":{}}}}"#, 91, mut opt)
+        assert qf2.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qf2.replies[0].clone(), todo1.clone()) == 3
+        assert cq_entity_count(qf2.replies[0].clone(), user_id.clone()) == 0
+        assert !qf2.replies[0].contains("owner@example.com")
+        assert !qf2.replies[0].contains("second@example.com")
+
+        // --- (d) admin bypass + refresh-path row filtering ----------------
+        let deny_row = cq_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"false"}}}"#)?
+        let non_admin = Session.new("cq-non-admin")
+        let di1 = cq_init(mut store, mut non_admin, app_id.clone(), "i5", Option.Some(token.clone()), mut opt)
+        assert di1.replies[0].contains("init-ok")
+        assert !non_admin.admin
+        let qd1 = handle_message_with_storage(mut store, mut non_admin, r#"{"op":"add-query","client-event-id":"qd1","q":{"todos":{}}}"#, 10, mut opt)
+        assert qd1.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qd1.replies[0].clone(), todo1.clone()) == 0
+        // Refresh with the same deny rules: rows filtered, no error frame.
+        let refresh_ok = refresh_messages(store, non_admin, 11, Option.Some(deny_row))
+        assert refresh_ok.len() == 1
+        assert refresh_ok[0].contains("refresh-ok")
+        assert refresh_ok[0].contains(r#""computations":[{"#)
+        assert !refresh_ok[0].contains("alpha")
+
+        let admin = Session.new("cq-admin")
+        let di2 = cq_init(mut store, mut admin, app_id.clone(), "i6", Option.Some(token.clone()), mut opt)
+        assert di2.replies[0].contains("init-ok")
+        assert !admin.admin
+        admin.admin = true
+        let qd2 = handle_message_with_storage(mut store, mut admin, r#"{"op":"add-query","client-event-id":"qd2","q":{"todos":{}}}"#, 12, mut opt)
+        assert qd2.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qd2.replies[0].clone(), todo1.clone()) == 3
+        assert cq_entity_count(qd2.replies[0].clone(), todo3.clone()) == 3
+        assert qd2.replies[0].contains("gamma")
+
+        // --- (e) rule evaluation failure ---------------------------------
+        // `timestamp` over a plain string compiles but fails at eval time.
+        let view_err = "Could not evaluate permission rule for `todos.view`. You may have a typo. Debug this in the sandbox and then update your permission rules."
+        let fields_err = "Could not evaluate permission rule for `todos.fields.title`. You may have a typo. Debug this in the sandbox and then update your permission rules."
+        let ts_code = r#"{"todos":{"allow":{"view":"timestamp(data.title)"}}}"#
+        let ts_row = cq_parse_rules(ts_code)
+        // Refresh path: the failing query is dropped from refresh-ok and
+        // its message is emitted as a standalone error frame keyed "".
+        let refresh_bad = refresh_messages(store, non_admin, 13, Option.Some(ts_row))
+        assert refresh_bad.len() == 2
+        assert refresh_bad[0].contains("refresh-ok")
+        assert refresh_bad[0].contains(r#""computations":[]"#)
+        let bad_frame = cq_json(refresh_bad[1].clone())
+        assert json_str_field(bad_frame.clone(), "op") == .Some("error".clone())
+        assert json_str_field(bad_frame.clone(), "client-event-id") == .Some("".clone())
+        assert json_str_field(bad_frame.clone(), "message") == .Some(view_err.clone())
+        let bad_original = json_get(bad_frame, "original-event") ?? std.json.Value.Null
+        assert json_str_field(bad_original, "op") == .Some("refresh".clone())
+        // Add-query path: the failure is an error reply keyed by the event.
+        // The add-query path resolves rules from storage, so persist the
+        // failing code first (the refresh path above used the parsed row).
+        let _ = cq_put_rules(mut opt, app_id.clone(), ts_code.clone())?
+        let fail_session = Session.new("cq-fail")
+        let ei = cq_init(mut store, mut fail_session, app_id.clone(), "i7", Option.Some(token.clone()), mut opt)
+        assert ei.replies[0].contains("init-ok")
+        let qe = handle_message_with_storage(mut store, mut fail_session, ts_code_with_query(), 14, mut opt)
+        let e_frame = cq_json(qe.replies[0].clone())
+        assert json_str_field(e_frame.clone(), "op") == .Some("error".clone())
+        assert json_str_field(e_frame.clone(), "client-event-id") == .Some("qe".clone())
+        assert json_str_field(e_frame.clone(), "message") == .Some(view_err.clone())
+        let e_original = json_get(e_frame, "original-event") ?? std.json.Value.Null
+        assert json_str_field(e_original, "op") == .Some("add-query".clone())
+        assert fail_session.queries.len() == 0
+
+        // --- (g) `fields` programs drop denied attrs ---------------------
+        let _ = cq_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"true"},"fields":{"title":"data.owner == auth.id"}}}"#)?
+        let guest_g = Session.new("cq-guest-g")
+        let gi2 = cq_init(mut store, mut guest_g, app_id.clone(), "i8", Option.None<str>, mut opt)
+        assert gi2.replies[0].contains("init-ok")
+        let qg = handle_message_with_storage(mut store, mut guest_g, r#"{"op":"add-query","client-event-id":"qg","q":{"todos":{}}}"#, 15, mut opt)
+        assert qg.replies[0].contains("add-query-ok")
+        // Title is denied for guests (auth.id is null): the id and owner
+        // triples survive, the title triples are pruned.
+        assert cq_entity_count(qg.replies[0].clone(), todo1.clone()) == 2
+        assert !qg.replies[0].contains("alpha")
+        assert !qg.replies[0].contains("beta")
+        assert !qg.replies[0].contains("gamma")
+        // The owner still sees their own titles.
+        let owner_g = Session.new("cq-owner-g")
+        let gi3 = cq_init(mut store, mut owner_g, app_id.clone(), "i9", Option.Some(token.clone()), mut opt)
+        assert gi3.replies[0].contains("init-ok")
+        let qg_own = handle_message_with_storage(mut store, mut owner_g, r#"{"op":"add-query","client-event-id":"qg-own","q":{"todos":{}}}"#, 16, mut opt)
+        assert qg_own.replies[0].contains("add-query-ok")
+        assert cq_entity_count(qg_own.replies[0].clone(), todo1.clone()) == 3
+        assert qg_own.replies[0].contains("alpha")
+        // Fields eval failure fails the whole query, keyed per attr label.
+        let _ = cq_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"true"},"fields":{"title":"timestamp(data.owner)"}}}"#)?
+        let qg2 = handle_message_with_storage(mut store, mut guest_g, r#"{"op":"add-query","client-event-id":"qg2","q":{"todos":{"$":{"fields":["id","title"]}}}}"#, 16, mut opt)
+        let g_frame = cq_json(qg2.replies[0].clone())
+        assert json_str_field(g_frame.clone(), "op") == .Some("error".clone())
+        assert json_str_field(g_frame.clone(), "message") == .Some(fields_err.clone())
+        let g_original = json_get(g_frame, "original-event") ?? std.json.Value.Null
+        assert json_str_field(g_original, "op") == .Some("add-query".clone())
+
+        // --- (h) cursor pagination over the filtered set -----------------
+        let _ = cq_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"data.owner == auth.id"}}}"#)?
+        let pager = Session.new("cq-pager")
+        let hi = cq_init(mut store, mut pager, app_id.clone(), "i9", Option.Some(token.clone()), mut opt)
+        assert hi.replies[0].contains("init-ok")
+        let qh1 = handle_message_with_storage(mut store, mut pager, r#"{"op":"add-query","client-event-id":"qh1","q":{"todos":{"$":{"order":{"title":"asc"},"limit":1}}}}"#, 17, mut opt)
+        assert qh1.replies[0].contains("add-query-ok")
+        assert qh1.replies[0].contains("alpha")
+        assert !qh1.replies[0].contains("beta")
+        assert !qh1.replies[0].contains("gamma")
+        let pi1 = cq_page_info(qh1.replies[0].clone(), "todos")
+        assert json_bool_field(pi1.clone(), "has-next-page?", false) == true
+        let end_cursor = json_get(pi1, "end-cursor") ?? std.json.Value.Null
+        let end_cursor_text = end_cursor.encode()
+        let qh2_text = "{\"op\":\"add-query\",\"client-event-id\":\"qh2\",\"q\":{\"todos\":{\"$\":{\"order\":{\"title\":\"asc\"},\"limit\":1,\"after\":${end_cursor_text}}}}}"
+        let qh2 = handle_message_with_storage(mut store, mut pager, qh2_text, 18, mut opt)
+        assert qh2.replies[0].contains("add-query-ok")
+        // The echoed `after` cursor embeds the order value "alpha", so
+        // assert on result triples rather than substrings.
+        assert cq_entity_count(qh2.replies[0].clone(), todo2.clone()) == 3
+        assert cq_entity_count(qh2.replies[0].clone(), todo1.clone()) == 0
+        assert cq_entity_count(qh2.replies[0].clone(), todo3.clone()) == 0
+        // Caveat: page_info is computed from the unfiltered result, so
+        // has-next-page? stays true while unfiltered rows remain ahead —
+        // denied todo-3 still counts toward the next page.
+        let pi2 = cq_page_info(qh2.replies[0].clone(), "todos")
+        assert json_bool_field(pi2.clone(), "has-next-page?", false) == true
+    }
+}
+
+// Query message for the view-failure case, kept near its rules for clarity.
+fn ts_code_with_query() -> str {
+    r#"{"op":"add-query","client-event-id":"qe","q":{"todos":{}}}"#
+}

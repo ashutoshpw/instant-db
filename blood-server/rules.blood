@@ -458,6 +458,18 @@ priv fn rule_program(code: std.json.Value, etype: str, v: std.json.Value, path: 
     RuleOutcome.Program { code: src, expr: expr }
 }
 
+// Resolves the `fields` program for etype E / label L (`code[E].fields[L]`).
+// Field expressions share the etype's binds and compile exactly like allow
+// expressions; a missing entry means "no program" (=> the attribute is
+// allowed downstream). Put-time validation (task D) rejects a fields entry
+// for `id` and non-string values; storage keeps what the caller sent.
+pub fn rules_resolve_fields_program(code: std.json.Value, etype: str, label: str) -> RuleOutcome fails { StorageError } {
+    match rule_get_path(code, etype, "fields", label) {
+        .Some(v) => rule_program(code, etype, v, "${etype}.fields.${label}")?,
+        .None => RuleOutcome.None,
+    }
+}
+
 // The resolution chain (upstream rule-model/get-program!, exact order):
 // 1. code[E].allow[A] — for link/unlink, per-label first then the label
 //    map's "$default" catch-all;

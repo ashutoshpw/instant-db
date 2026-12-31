@@ -599,7 +599,7 @@ priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: ht
         pi += 1
     }
     match result.refresh_app {
-        .Some(app_id) => broadcast_refresh(store, mut conns, app_id, idx)
+        .Some(app_id) => broadcast_refresh(store, mut conns, app_id, idx, mut storage, now_ms)
         .None => {}
     }
 }
@@ -617,11 +617,23 @@ priv fn deliver_peer_message(mut conns: Vec<Conn>, sender_idx: u64, msg: PeerMes
     }
 }
 
-priv fn broadcast_refresh(store: Store, mut conns: Vec<Conn>, app_id: str, writer_idx: u64) {
+priv fn broadcast_refresh(store: Store, mut conns: Vec<Conn>, app_id: str, writer_idx: u64, mut storage: Option<Storage>, now_ms: i64) needs { std.sys.Net, std.sys.Poll } {
+    // Rules are loaded once per broadcast and shared by every refreshed
+    // session. If they cannot be read, the refresh is skipped entirely —
+    // pushing the unfiltered result to subscribed sessions would leak
+    // rows the rules deny.
+    let rules = try {
+        resolve_session_rules(mut storage, app_id.clone())?
+    } catch {
+        _ => {
+            let _ = writer_idx
+            return
+        }
+    }
     let i: u64 = 0
     while i < conns.len() {
         if conns[i].upgraded && !conns[i].closed && conns[i].session.app_id == app_id {
-            let msgs = refresh_messages(store, conns[i].session.clone())
+            let msgs = refresh_messages(store, conns[i].session.clone(), now_ms, rules.clone())
             for msg in msgs {
                 queue_text(mut conns, i, msg)
             }

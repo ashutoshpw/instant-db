@@ -144,7 +144,7 @@ test "refresh-ok includes subscribed query results" {
     handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"goals":{}}}"#, 2)
     let tx = r#"{"op":"transact","client-event-id":"e3","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","live"]]}"#
     handle_message(mut store, mut session, tx, 3)
-    let refresh = refresh_messages(store, session)
+    let refresh = refresh_messages(store, session, 1, Option.None<RulesRow>)
     assert refresh.len() == 1
     assert refresh[0].contains("refresh-ok")
     assert refresh[0].contains("live")
@@ -563,7 +563,7 @@ test "query replies carry page-info inside data only when paginating" {
     let paged = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e6","q":{"goals":{"$":{"limit":1,"offset":1}}}}"#, 32)
     assert paged.replies[0].contains(r#"{"data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}},"child-nodes":[]}]"#)
 
-    let refresh = refresh_messages(store, session)
+    let refresh = refresh_messages(store, session, 1, Option.None<RulesRow>)
     assert refresh.len() == 1
     assert refresh[0].contains(r#""data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}}"#)
 }
@@ -924,7 +924,7 @@ test "postgres init and queries hide system refresh token attrs and triples" {
         assert !q_tokens.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR)
         assert !q_tokens.replies[0].contains(SYSTEM_USER_REFRESH_TOKENS_USER_ATTR)
 
-        let refresh = refresh_messages(store, session)
+        let refresh = refresh_messages(store, session, 1, Option.None<RulesRow>)
         assert refresh.len() == 1
         assert refresh[0].contains("refresh-ok")
         assert !refresh[0].contains(SYSTEM_USER_REFRESH_TOKENS_ID_ATTR)
