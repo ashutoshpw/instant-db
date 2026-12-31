@@ -11,9 +11,68 @@ pub struct Conn {
     pub session: Session,
     pub closed: bool,
     pub cleaned: bool,
+    /// Conn came from the TLS listener: plaintext rides a TlsSide, not the raw socket.
+    pub tls: bool,
+    /// TLS ciphertext still awaiting a writable socket; mirrors poll interest (R6).
+    pub tls_pending: bool,
+    /// Peer sent close_notify (TLS half-close): answer buffered plaintext first,
+    /// then reap like a plain-conn EOF (R6).
+    pub peer_ended: bool,
 }
 
-pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+// Poll token for the TLS listener (R2). The plain listener is token 0 and per-conn
+// tokens start at 1, so u64.MAX cannot collide with any live conn token.
+priv const TLS_LISTEN_TOKEN: u64 = 18446744073709551615
+// TLS 1.3 handshakes must complete within 10 s of accept (spec phase3-tls). The
+// main loop wakes at least every 250 ms, which is the deadline granularity.
+priv const TLS_HANDSHAKE_TIMEOUT_MS: u64 = 10000
+
+// Side slot for one conn's TLS state. Linear handshake/stream state cannot live in
+// Conn (flush_and_reap clones Conns wholesale), so it is kept in a parallel
+// Vec<TlsSide> and taken/put back with std.mem.replace — the same pattern the http
+// package uses for its TLS peers. Off covers plain conns and torn-down TLS state.
+priv enum TlsSide {
+    Off
+    Hs { hs: tls.io.Handshake }
+    Open { stream: tls.io.Stream }
+}
+
+/// Swap helper mirroring the http package's TLS transport: the displaced slot
+/// value is bound (never discarded) so the linear Stream/Handshake stays
+/// accounted for on every path.
+priv fn tls_swap_side(mut place: TlsSide, move next: TlsSide) -> TlsSide {
+    std.mem.replace<TlsSide>(mut place, move next)
+}
+
+/// Puts `next` back into the slot at `idx`. The caller just took the slot, so
+/// the displaced value is always `.Off`; anything else is torn down
+/// defensively rather than leaked.
+priv fn tls_put_side(mut sides: Vec<TlsSide>, idx: u64, move next: TlsSide) needs { std.sys.Net } {
+    let old = tls_swap_side(mut sides[idx], move next)
+    match move old {
+        TlsSide.Off => {}
+        other => tls_teardown_side(move other)
+    }
+}
+
+/// Best-effort disposal of a slot's TLS state: the fd belongs to the
+/// Handshake/Stream, which close the socket themselves.
+priv fn tls_teardown_side(move side: TlsSide) needs { std.sys.Net } {
+    match move side {
+        TlsSide.Off => {}
+        TlsSide.Hs { hs } => tls.io.Handshake.close(move hs)
+        TlsSide.Open { stream } => tls_teardown_stream(move stream)
+    }
+}
+
+pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    // TLS identity (spec phase3-tls): with both envs unset the server starts
+    // plain-only, byte-identical to before (R1). A *set* env whose file is
+    // missing, unreadable, or invalid fails startup (mirrors the storage-open
+    // failure style below); the TLS listener itself enables only when both the
+    // cert and the key are configured and load.
+    let tls_server = tls_identity(std.sys.Env.var("INSTANT_BLOOD_TLS_CERT"), std.sys.Env.var("INSTANT_BLOOD_TLS_KEY"))?
+    defer tls_close_server(move tls_server)
     // Postgres is the default runtime. Tests and deliberate local demos can opt
     // out explicitly; an accidentally missing URL is a startup error rather
     // than silently losing data in an in-memory process.
@@ -36,8 +95,23 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
 
     let store = Store.new()
     let conns: Vec<Conn> = []
+    let sides: Vec<TlsSide> = []
+    defer tls_drop_sides(move sides)
     let next_token: u64 = 1
     let events: Vec<std.sys.PollEvent> = []
+
+    // Second listener (R2): registered in the SAME poller under TLS_LISTEN_TOKEN
+    // (u64.MAX — cannot collide with listener 0 or conn tokens ≥ 1) and drained by
+    // the same event loop. Only present when TLS is enabled.
+    let ssl_port = tls_ssl_port()
+    // `is .Some(_)` borrows: matching `.Some(_)` outright would discard the
+    // linear TlsServer, which stays alive for the whole accept loop below.
+    let tls_listener: Option<std.os.Fd> = if tls_server is .Some(_) {
+        Option.Some(tls_open_listener(mut poller, ssl_port)?)
+    } else {
+        Option.None<std.os.Fd>
+    }
+    defer close_tls_listener(move tls_listener)
 
     loop {
         std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000))?
@@ -45,13 +119,18 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
         while ei < events.len() {
             let ev = events[ei]
             if ev.token.raw == 0 {
-                accept_ready(mut poller, listener, mut conns, mut next_token)?
+                accept_ready(mut poller, listener, mut conns, mut sides, mut next_token)?
+            } else if ev.token.raw == TLS_LISTEN_TOKEN {
+                tls_accept_event(mut poller, tls_listener, tls_server, mut conns, mut sides, mut next_token)?
             } else {
-                handle_conn_event(mut poller, mut store, mut conns, ev, mut storage)?
+                handle_conn_event(mut poller, mut store, mut conns, mut sides, ev, mut storage)?
             }
             ei += 1
         }
-        flush_and_reap(mut poller, mut store, mut conns)?
+        // Deadline sweep (R4): the loop wakes at least every 250 ms, so re-driving
+        // pending handshakes enforces the 10 s timeout without socket activity.
+        tls_sweep(mut store, mut conns, mut sides, mut storage)?
+        flush_and_reap(mut poller, mut store, mut conns, mut sides)?
     }
 }
 
@@ -62,7 +141,103 @@ priv fn close_storage(move storage: Option<Storage>) needs { std.sys.Net, std.sy
     }
 }
 
-priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns: Vec<Conn>, mut next_token: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+priv fn close_tls_listener(move fd: Option<std.os.Fd>) needs { std.os.Libc } {
+    match move fd {
+        .Some(f) => std.os.close_quiet(move f),
+        .None => {}
+    }
+}
+
+/// Binds the second listener (R2) and registers it in the shared poller under
+/// TLS_LISTEN_TOKEN. `errdefer` closes the socket if any later setup step
+/// fails; on success the fd transfers to the caller, which owns it for the
+/// process lifetime (serve reaps it through close_tls_listener).
+priv fn tls_open_listener(mut poller: std.sys.Poller, ssl_port: u16) -> std.os.Fd needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let fd = http.listen_on(http.ANY_ADDR, ssl_port)?
+    errdefer std.os.close_quiet(move fd)
+    std.os.set_nonblocking(fd)?
+    let tls_raw = fd.borrow().raw_fd()
+    std.sys.Poll.register(mut poller, tls_raw, std.sys.Token { raw: TLS_LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.write_out("instant-blood listening on 0.0.0.0:$ssl_port (tls)\n")?
+    fd
+}
+
+/// Releases the TLS server context on any serve exit path — wipes its
+/// long-term private keys once the last handle drops. TlsServer is linear:
+/// the defer keeps every early return from leaking it.
+priv fn tls_close_server(move s: Option<tls.TlsServer>) {
+    match move s {
+        .Some(s) => tls.TlsServer.close(move s),
+        .None => {}
+    }
+}
+
+/// Loads the env-gated TLS identity. Each *set* env must point at a readable
+/// file or startup fails with the spec message; the TLS listener enables only
+/// when both the cert and the key are configured and parse (spec phase3-tls).
+priv fn tls_identity(cert_path: Option<str>, key_path: Option<str>) -> Option<tls.TlsServer> needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let cert = match cert_path {
+        .Some(path) => Option.Some(tls_read_file(path)?),
+        .None => Option.None<std.bytes.Bytes>
+    }
+    let key = match key_path {
+        .Some(path) => Option.Some(tls_read_file(path)?),
+        .None => Option.None<std.bytes.Bytes>
+    }
+    let cert_bytes = match cert { .Some(b) => b, .None => return Option.None<tls.TlsServer> }
+    let key_bytes = match key { .Some(b) => b, .None => return Option.None<tls.TlsServer> }
+    let anchor = match cert_path { .Some(p) => p.clone(), .None => "" }
+    let chain = cert_bytes.view_of()
+    let key = key_bytes.view_of()
+    try {
+        let identity = tls.ServerIdentity.from_pem(chain, key, ["localhost"])?
+        let cfg = tls.ServerConfig {
+            identities: [identity],
+            // SNI-less (IP-literal) clients still need a served identity.
+            fallback: .Some(0),
+            // R5: offer/select http/1.1; no-ALPN clients are accepted, and any
+            // negotiated value is recorded on the Stream — HTTP/1.1 semantics hold.
+            alpn: ["http/1.1"],
+            suites: [],
+            groups: [],
+        }
+        Option.Some(tls.TlsServer.from_config(move cfg)?)
+    } catch {
+        e => {
+            std.sys.Stdio.write_err_bytes("unable to load TLS identity from $anchor: ${std.text.show(e)}\n")?
+            std.os.exit(1)
+            Option.None<tls.TlsServer>
+        }
+    }
+}
+
+/// Reads one PEM file for the TLS identity; unreadable files fail startup with
+/// the spec message (the path is echoed verbatim, no padding).
+priv fn tls_read_file(path: str) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        std.os.read_file(path, mut bytes)?
+    } catch {
+        e => {
+            std.sys.Stdio.write_err_bytes("unable to load TLS identity from $path: ${std.text.show(e)}\n")?
+            std.os.exit(1)
+            return std.bytes.Bytes.new()
+        }
+    }
+    bytes
+}
+
+/// `SSL_PORT` when TLS is enabled, default 8889 (spec phase3-tls). Mirrors
+/// `parse_port` in main.blood: unparseable or out-of-range falls back to the
+/// default rather than failing startup.
+priv fn tls_ssl_port() -> u16 needs { std.sys.Env } {
+    match std.sys.Env.var("SSL_PORT") {
+        .Some(text) => try { std.num.parse_u16(text.trim())? } catch { _ => 8889u16 },
+        .None => 8889u16
+    }
+}
+
+priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, mut next_token: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
     loop {
         let accepted = try {
             Option.Some(std.os.accept_nonblocking(listener)?)
@@ -103,20 +278,369 @@ priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns:
                     session: Session.new(sid.text()),
                     closed: false,
                     cleaned: false,
+                    tls: false,
+                    tls_pending: false,
+                    peer_ended: false,
                 })
+                sides.push(TlsSide.Off)
             }
         }
     }
 }
 
-priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+/// Accepts from the TLS listener. Each accepted socket enters the SAME conn
+/// table (R7) as a handshake-gated conn: no HTTP bytes are parsed until the
+/// TLS 1.3 handshake establishes (R4). A fresh 32-byte Random seed per accept.
+priv fn tls_accept_ready(mut poller: std.sys.Poller, tls_listener: std.os.Fd, server: tls.TlsServer, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, mut next_token: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    loop {
+        let accepted = try {
+            Option.Some(std.os.accept_nonblocking(tls_listener)?)
+        } catch {
+            std.os.Errno { .. } => Option.None<std.os.Fd>
+        }
+        let fd = match accepted {
+            .None => break,
+            .Some(fd) => fd
+        }
+        // R4: the seed is 32 fresh Random bytes per accepted connection. An
+        // entropy failure drops the conn with no HTTP response, like any other
+        // handshake failure.
+        let seed = try {
+            Option.Some(tls_seed32()?)
+        } catch {
+            std.os.Errno { .. } => Option.None<[u8; 32]>
+        }
+        match seed {
+            .None => {
+                std.os.close_quiet(move fd)
+                continue
+            }
+            .Some(seed) => {
+                let now_ms = std.i64.unsigned_abs(now_millis())
+                let hs = tls.io.Handshake.server(server, move fd, seed, now_ms, TLS_HANDSHAKE_TIMEOUT_MS)
+                let raw = hs.borrow_fd().raw_fd()
+                let token = next_token
+                next_token += 1
+                try {
+                    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable).with(.Writable))?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        // The handshake owns the fd; closing it closes the socket.
+                        tls.io.Handshake.close(move hs)
+                        continue
+                    }
+                }
+                let sid = std.Uuid.v4() catch {
+                    std.os.Errno { .. } => std.Uuid.nil()
+                }
+                conns.push(Conn {
+                    raw,
+                    token,
+                    inbuf: std.bytes.Bytes.new(),
+                    outbuf: std.bytes.Bytes.new(),
+                    upgraded: false,
+                    session: Session.new(sid.text()),
+                    closed: false,
+                    cleaned: false,
+                    tls: true,
+                    tls_pending: false,
+                    peer_ended: false,
+                })
+                sides.push(TlsSide.Hs { hs })
+            }
+        }
+    }
+}
+
+/// Consumes a side-slot vec while tearing down any state left in its slots.
+/// The reap loop swaps every live side out before rebuilding, so this is a
+/// formality — but it keeps the linear slots accounted for on every path.
+priv fn tls_drop_sides(move sides: Vec<TlsSide>) needs { std.sys.Net } {
+    for side in move sides {
+        tls_teardown_side(move side)
+    }
+}
+
+/// Dispatches a TLS-listener event: drains every pending accept from the
+/// second listener (R2 — same poller, non-colliding token).
+priv fn tls_accept_event(mut poller: std.sys.Poller, tls_listener: Option<std.os.Fd>, server: Option<tls.TlsServer>, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, mut next_token: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    match tls_listener {
+        .Some(lfd) => match server {
+            .Some(s) => tls_accept_ready(mut poller, lfd, s, mut conns, mut sides, mut next_token)?,
+            .None => {}
+        },
+        .None => {}
+    }
+}
+
+/// Fresh 32-byte handshake seed (R4).
+priv fn tls_seed32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let seed: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32u64 {
+        seed[i] = raw[i]
+        i += 1
+    }
+    seed
+}
+
+priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let idx = find_conn(conns, ev.token.raw)
     if idx >= conns.len() { return }
+    if conns[idx].tls {
+        tls_ready(mut poller, mut store, mut conns, mut sides, idx, ev.readable || ev.hangup || ev.error, ev.writable, mut storage)?
+        return
+    }
     if ev.readable || ev.hangup || ev.error {
         read_conn(mut store, mut conns, idx, mut storage)?
     }
     if ev.writable {
         write_conn(mut conns, idx)?
+    }
+}
+
+/// Drives one TLS conn after a poll event (or the deadline sweep): advances the
+/// handshake until established (R4), pulls decrypted plaintext into the conn's
+/// inbuf for the shared HTTP/WS path (R3), flushes pending ciphertext, and
+/// tears down on any failure with no HTTP response.
+priv fn tls_ready(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64, readable: bool, writable: bool, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+    if conns[idx].closed { return }
+    let side = std.mem.replace(mut sides[idx], TlsSide.Off)
+    match side {
+        .Off => {
+            // Handshake already failed this batch (fd closed by drive); the conn
+            // is reaped at the end of the loop iteration.
+        }
+        .Hs { hs } => {
+            // R4: the handshake completes before any HTTP bytes are processed.
+            // Any error, alert, timeout, or SNI miss already closed the socket
+            // inside drive — mark the conn closed, never write HTTP.
+            let now_ms = std.i64.unsigned_abs(now_millis())
+            let outcome = try {
+                Option.Some(tls.io.Handshake.drive(move hs, now_ms)?)
+            } catch {
+                _ => Option.None<tls.io.Drive>
+            }
+            match outcome {
+                .None => {
+                    conns[idx].closed = true
+                }
+                .Some(tls.io.Drive.Waiting { hs }) => {
+                    tls_put_side(mut sides, idx, TlsSide.Hs { hs })
+                }
+                .Some(tls.io.Drive.Open { stream }) => {
+                    // R3: established — the conn now behaves exactly like a
+                    // plain connection. The negotiated ALPN stays recorded on
+                    // the Stream (Stream.alpn); HTTP/1.1 semantics hold (R5).
+                    tls_put_side(mut sides, idx, TlsSide.Open { stream })
+                    tls_pull_plaintext(mut conns, mut sides, idx)?
+                    tls_process_plaintext(mut store, mut conns, mut sides, idx, mut storage)?
+                }
+            }
+        }
+        .Open { stream } => {
+            tls_put_side(mut sides, idx, TlsSide.Open { stream })
+            if readable {
+                tls_pull_plaintext(mut conns, mut sides, idx)?
+                tls_process_plaintext(mut store, mut conns, mut sides, idx, mut storage)?
+            }
+            if writable && !conns[idx].closed {
+                tls_flush_stream(mut conns, mut sides, idx)?
+            }
+        }
+    }
+}
+
+/// Shared tail of the TLS read path: hand decrypted bytes to the same HTTP/WS
+/// handling the plain path uses (R3 — same routing, limits, WS upgrade).
+priv fn tls_process_plaintext(mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if conns[idx].closed {
+        return
+    }
+    if !conns[idx].upgraded {
+        try_http(mut conns, idx)?
+    }
+    if conns[idx].upgraded && !conns[idx].closed {
+        drain_ws(mut store, mut conns, idx, mut storage)?
+    }
+    // R6: a peer half-close reaps like a plain-conn EOF once anything the
+    // close_notify delivered has been answered.
+    if conns[idx].peer_ended {
+        conns[idx].closed = true
+    }
+    let _ = sides
+}
+
+/// Moves decrypted plaintext from the stream into conn.inbuf until the socket
+/// blocks, the peer half-closes, or the session fails.
+priv fn tls_pull_plaintext(mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64) needs { std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    loop {
+        if conns[idx].closed { break }
+        let side = std.mem.replace(mut sides[idx], TlsSide.Off)
+        match side {
+            .Open { stream } => {
+                let plain = std.bytes.Bytes.new()
+                let (stream, flow) = stream.read(mut plain)
+                match flow {
+                    tls.io.Flow.Moved { n } => {
+                        if n == 0 {
+                            tls_put_side(mut sides, idx, TlsSide.Open { stream })
+                            break
+                        }
+                        conns[idx].inbuf.push_bytes(plain.view_of())
+                        tls_put_side(mut sides, idx, TlsSide.Open { stream })
+                    }
+                    tls.io.Flow.Blocked => {
+                        tls_put_side(mut sides, idx, TlsSide.Open { stream })
+                        break
+                    }
+                    tls.io.Flow.Ended => {
+                        // Peer sent close_notify (RFC 8446 §6.1 half-close):
+                        // stop pulling, but keep what already landed in inbuf —
+                        // writes stay legal after a peer half-close, so the
+                        // processing step can still answer it. Marking the conn
+                        // closed for the reap pass happens after processing (R6).
+                        tls_put_side(mut sides, idx, TlsSide.Open { stream })
+                        conns[idx].peer_ended = true
+                        break
+                    }
+                    tls.io.Flow.Failed { .. } => {
+                        // Failed session: attempt best-effort close_notify and
+                        // drop the conn without any HTTP response. Clearing the
+                        // outbuf lets the reap pass retire the conn.
+                        tls_teardown_stream(move stream)
+                        conns[idx].outbuf.clear()
+                        conns[idx].closed = true
+                        break
+                    }
+                }
+            }
+            other => {
+                tls_put_side(mut sides, idx, move other)
+                break
+            }
+        }
+    }
+}
+
+/// Flushes queued ciphertext for one conn: writes outbuf plaintext through the
+/// stream (all-or-nothing), then drains buffered records. Backpressure sets
+/// conn.tls_pending, which poll interest mirrors (R6).
+priv fn tls_write_conn(mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64) needs { std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    // No `closed` bail: like the plain path (`write_conn`), `closed` set by
+    // try_http means "respond then close" — the queued response must still be
+    // sealed and flushed before the retire pass tears the conn down (R6).
+    let side = std.mem.replace(mut sides[idx], TlsSide.Off)
+    match side {
+        .Open { stream } => {
+            if conns[idx].outbuf.len() > 0 {
+                let (next, flow) = stream.write(conns[idx].outbuf.view_of())
+                stream = next
+                match flow {
+                    tls.io.Flow.Moved { n } => {
+                        drop_prefix(mut conns[idx].outbuf, n)
+                    }
+                    tls.io.Flow.Blocked => {},
+                    tls.io.Flow.Ended => {},
+                    tls.io.Flow.Failed { error } => {
+                        tls_teardown_stream(move stream)
+                        conns[idx].outbuf.clear()
+                        conns[idx].closed = true
+                        return
+                    }
+                }
+            }
+            tls_flush_stream_side(mut conns, mut sides, idx, move stream)?
+        }
+        other => {
+            tls_put_side(mut sides, idx, move other)
+        }
+    }
+}
+
+/// Drains the stream's buffered ciphertext to the socket. `Pending` leaves the
+/// conn marked for writable interest; `Failed` tears down with no response.
+priv fn tls_flush_stream(mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64) needs { std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let side = std.mem.replace(mut sides[idx], TlsSide.Off)
+    match side {
+        .Open { stream } => {
+            tls_flush_stream_side(mut conns, mut sides, idx, move stream)?
+        }
+        other => {
+            tls_put_side(mut sides, idx, move other)
+        }
+    }
+}
+
+priv fn tls_flush_stream_side(mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64, move stream: tls.io.Stream) needs { std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let flushed = stream.flush()
+    match flushed {
+        tls.io.Flush.Done => {
+            conns[idx].tls_pending = false
+            tls_put_side(mut sides, idx, TlsSide.Open { stream })
+        }
+        tls.io.Flush.Pending => {
+            conns[idx].tls_pending = true
+            tls_put_side(mut sides, idx, TlsSide.Open { stream })
+        }
+        tls.io.Flush.Failed { .. } => {
+            tls_teardown_stream(move stream)
+            conns[idx].outbuf.clear()
+            conns[idx].closed = true
+        }
+    }
+}
+
+/// Best-effort `close_notify` and socket close (R6). `Stream.shutdown_write`
+/// wipes the session and `Shutdown.close` closes the socket in every arm.
+priv fn tls_teardown_stream(move stream: tls.io.Stream) needs { std.sys.Net } {
+    let closing = stream.shutdown_write()
+    let _ = tls.io.Shutdown.close(move closing)
+}
+
+/// Deadline sweep: re-drive every pending handshake so the 10 s timeout fires
+/// even with no socket events (R4), and finish any handshake that completed
+/// here by pulling and processing what its final read already decrypted.
+priv fn tls_sweep(mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, mut storage: Option<Storage>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+    let i: u64 = 0
+    while i < conns.len() {
+        if !conns[i].tls { i += 1; continue }
+        if conns[i].closed { i += 1; continue }
+        let side = std.mem.replace(mut sides[i], TlsSide.Off)
+        match side {
+            .Hs { hs } => {
+                let now_ms = std.i64.unsigned_abs(now_millis())
+                let outcome = try {
+                    Option.Some(tls.io.Handshake.drive(move hs, now_ms)?)
+                } catch {
+                    _ => Option.None<tls.io.Drive>
+                }
+                match outcome {
+                    .None => {
+                        conns[i].closed = true
+                    }
+                    .Some(tls.io.Drive.Waiting { hs }) => {
+                        tls_put_side(mut sides, i, TlsSide.Hs { hs })
+                    }
+                    .Some(tls.io.Drive.Open { stream }) => {
+                        // The handshake's final read can already hold records the
+                        // peer sent right after its Finished (a request in the
+                        // same segment). Pull and process here — with the kernel
+                        // queue empty no readable event will ever announce them
+                        // (R3/R4).
+                        tls_put_side(mut sides, i, TlsSide.Open { stream })
+                        tls_pull_plaintext(mut conns, mut sides, i)?
+                        tls_process_plaintext(mut store, mut conns, mut sides, i, mut storage)?
+                    }
+                }
+            }
+            .Open { stream } => {
+                tls_put_side(mut sides, i, TlsSide.Open { stream })
+            }
+            .Off => {}
+        }
+        i += 1
     }
 }
 
@@ -352,7 +876,7 @@ priv fn cleanup_closed_rooms(mut store: Store, mut conns: Vec<Conn>, idx: u64) {
     }
 }
 
-priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>) needs { std.os.Libc, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>) needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
     let c: u64 = 0
     while c < conns.len() {
         if conns[c].closed && !conns[c].cleaned {
@@ -362,24 +886,80 @@ priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: 
     }
     let i: u64 = 0
     while i < conns.len() {
-        if conns[i].outbuf.len() > 0 {
+        if conns[i].tls {
+            // R6: TLS writes go through the Stream, never the raw socket.
+            if conns[i].outbuf.len() > 0 || conns[i].tls_pending {
+                tls_write_conn(mut conns, mut sides, i)?
+            }
+        } else if conns[i].outbuf.len() > 0 {
             write_conn(mut conns, i)?
         }
         i += 1
     }
-    let kept: Vec<Conn> = []
+    // Retire pass (fallible): the deregister `?` must run before any linear
+    // slot vec is bound, so a poller failure cannot leak TLS state. TLS fds are
+    // owned by the Stream/Handshake — Handshake.close and every Shutdown arm
+    // close the socket themselves, so only plain conns are closed here.
+    let kept_flags: Vec<bool> = []
     let j: u64 = 0
     while j < conns.len() {
-        if conns[j].closed && conns[j].outbuf.len() == 0 {
-            std.sys.Poll.deregister(mut poller, conns[j].raw)?
-            let fd = std.os.from_raw(conns[j].raw)
-            std.os.close_quiet(move fd)
-        } else {
+        // A closed TLS conn whose ciphertext is still awaiting a writable
+        // socket must not retire yet: its outbuf is already drained into the
+        // Stream, so an empty outbuf does not mean "all bytes handed to the
+        // kernel". `tls_pending` clears once the Stream flushes (Done).
+        let retire = conns[j].closed
+            && conns[j].outbuf.len() == 0
+            && (!conns[j].tls || !conns[j].tls_pending)
+        if retire {
+            // TLS fds are owned by the Stream/Handshake: every teardown path
+            // (drive failure, pull/write/flush Failed, close_notify, retire
+            // close below) closes the socket itself, and the kernel
+            // auto-deregisters closed fds — no deregister is needed. Explicitly
+            // deregistering here is dangerous: a Failed teardown may have
+            // closed the fd *before* retire, and if the freed fd number was
+            // reused by a newer accept, deregistering it would unregister the
+            // *new* connection and permanently deafen it to epoll. Plain fds
+            // are always open until the close below, so deregister first.
+            if !conns[j].tls {
+                std.sys.Poll.deregister(mut poller, conns[j].raw)?
+            }
+            if conns[j].tls {
+                let side = std.mem.replace(mut sides[j], TlsSide.Off)
+                match side {
+                    .Hs { hs } => {
+                        tls.io.Handshake.close(move hs)
+                    }
+                    .Open { stream } => {
+                        tls_teardown_stream(move stream)
+                    }
+                    .Off => {}
+                }
+            } else {
+                let fd = std.os.from_raw(conns[j].raw)
+                std.os.close_quiet(move fd)
+            }
+        }
+        kept_flags.push(!retire)
+        j += 1
+    }
+    // Rebuild pass (infallible): both tables stay index-parallel.
+    let kept: Vec<Conn> = []
+    let kept_sides: Vec<TlsSide> = []
+    let j: u64 = 0
+    while j < conns.len() {
+        if kept_flags[j] {
             kept.push(conns[j].clone())
+            kept_sides.push(std.mem.replace(mut sides[j], TlsSide.Off))
         }
         j += 1
     }
+    // Every slot of the old `sides` is `.Off` by now (live sides were swapped
+    // into `kept_sides`, closed ones dropped above), so move it out before
+    // overwriting the linear vec and retire it through the teardown helper.
+    let old_sides = move sides
     conns = kept
+    sides = kept_sides
+    tls_drop_sides(move old_sides)
 }
 
 priv fn queue_http(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
