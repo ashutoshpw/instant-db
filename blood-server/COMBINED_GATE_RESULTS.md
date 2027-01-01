@@ -583,3 +583,11 @@ migrations + seeded app/token, port 8940):
     value (stricter); persistent: 400 shape vs upstream param-malformed, no
     verify rate-limit, upstream re-points prior link while blood keeps first
     (`ON CONFLICT DO NOTHING`, documented).
+- Stock fixture scope note: PR #28 (`feat/blood-auth-parity`) is based on
+  `main` `788e7963` and adds only the magic-code catalog attrs/routes; it does
+  not carry `/admin/schema`, `/admin/query`, or `/admin/transact` (those arrive
+  with #13/#14). Running the stock harness standalone against
+  `/tmp/opencode/instant-blood-auth-311346a8` therefore yields 404 on all
+  admin-CRUD rows (`/tmp/opencode/stock-compare-auth-311346a8.json`, exit 1) —
+  expected standalone scope, not a regression; the harness is gated on #13 or
+  the composed CEL candidate.
