@@ -1,0 +1,254 @@
+/// Focused cross-process refresh fan-out test (spec phase3-scaling, slice 1).
+/// Requires INSTANT_BLOOD_DB_URL (Postgres). Ordering-only assertions; never
+/// tx-id adjacency.
+namespace instant_blood
+
+fn scal_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_scaling_test?sslmode=disable"
+}
+
+fn scal_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn scal_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: scal_database_url() })?
+}
+
+fn scal_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "scaling test storage slot is empty" },
+    }
+}
+
+fn scal_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn scal_exec_raw(mut s: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    s.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn scal_exec_slot(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = scal_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(scal_exec_raw(mut s, sql, params, stmt)?)
+    } catch { e => .Err(e) }
+    scal_restore(mut slot, move s)
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+fn scal_create_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let creator = try { pg.decode_uuid(SYSTEM_CREATOR.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let _ = scal_exec_slot(mut slot, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'scaling-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 701)?
+}
+
+fn scal_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let _ = scal_exec_slot(mut slot, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 702)?
+}
+
+fn scal_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn scal_conn_for(session: Session, token: u64) -> Conn {
+    Conn {
+        raw: -1,
+        token: token,
+        inbuf: std.bytes.Bytes.new(),
+        outbuf: std.bytes.Bytes.new(),
+        upgraded: true,
+        session: session.clone(),
+        closed: false,
+        cleaned: false,
+        tls: false,
+        tls_pending: false,
+        peer_ended: false,
+    }
+}
+
+fn scal_is_some_str(opt: Option<ScalingRefresh>) -> bool {
+    match opt {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+@tag("postgres")
+test "postgres notify fan-out delivers cross-process refresh and suppresses self origin" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(scal_open_storage()?)
+        defer scal_close_opt(move opt)
+        let aid = scal_new_uuid()?
+        defer scal_cleanup_app(mut opt, aid.clone())?
+
+        scal_create_app(mut opt, aid.clone())?
+
+        let origin_a = scaling_random_process_id()?
+        let origin_b = scaling_random_process_id()?
+        let channel = "scal_t_${origin_a}"
+
+        // Env contract: channel gate honors INSTANT_BLOOD_PG_NOTIFY_CHANNEL,
+        // process id honors INSTANT_BLOOD_PROCESS_ID, gates close in memory.
+        let env = match scaling_resolve_env(Option.Some(channel.clone()), Option.None<str>, false)? {
+            .Some(e) => e,
+            .None => fail StorageError.Codec { message: "env with channel did not resolve" },
+        }
+        let env_channel = match env.channel {
+            .Some(c) => c,
+            .None => "".clone(),
+        }
+        assert env_channel == channel
+        assert env.process_id.len() == 32
+        let env_pid = match scaling_resolve_env(Option.Some(channel.clone()), Option.Some("abc123"), false)? {
+            .Some(e) => e.process_id,
+            .None => "".clone(),
+        }
+        assert env_pid == "abc123"
+        assert scal_is_some_env(scaling_resolve_env(Option.None<str>, Option.None<str>, false)?) == false
+        assert scal_is_some_env(scaling_resolve_env(Option.Some("".clone()), Option.None<str>, false)?) == false
+        assert scal_is_some_env(scaling_resolve_env(Option.Some(channel.clone()), Option.None<str>, true)?) == false
+
+        // Listener/emitter pairs on both processes; invalid channels rejected.
+        let nc_a = NotifyConn.open(scal_database_url(), channel.clone())?
+        defer NotifyConn.close(move nc_a)
+        let nc_b = NotifyConn.open(scal_database_url(), channel.clone())?
+        defer NotifyConn.close(move nc_b)
+        let bad_rejected = false
+        let bad: Result<NotifyConn, pg.Error> = try {
+            .Ok(NotifyConn.open(scal_database_url(), "bad channel!")?)
+        } catch { e => .Err(e) }
+        match move bad {
+            .Err(_) => { bad_rejected = true }
+            .Ok(nc) => { NotifyConn.close(move nc) }
+        }
+        assert bad_rejected
+
+        // B caches the app BEFORE A transacts, so its store snapshot is stale.
+        let store_b = Store.new()
+        let sess_b = Session.new("scal-b")
+        let init_b = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"b1\"}"
+        let _ = handle_message_with_storage(mut store_b, mut sess_b, init_b, 1, mut opt)
+        handle_message_with_storage(mut store_b, mut sess_b, "{\"op\":\"add-query\",\"client-event-id\":\"b2\",\"q\":{\"goals\":{}}}", 2, mut opt)
+        let conns_b: Vec<Conn> = [
+            scal_conn_for(sess_b.clone(), 1),
+            scal_conn_for(Session { id: "scal-other".clone(), app_id: scal_new_uuid()?, inited: true, queries: [], user: Option.None<User>, admin: false }, 2),
+        ]
+
+        // Payload encode/parse: cross-origin accepted, self-origin suppressed.
+        let payload = match scaling_encode_refresh(aid.clone(), origin_a.clone()) {
+            .Some(p) => p,
+            .None => fail StorageError.Codec { message: "refresh encode failed" },
+        }
+        assert payload.contains("\"kind\":\"refresh\"")
+        assert scal_is_some_str(scaling_parse_payload(payload.clone(), origin_a.clone())) == false
+        let cross = match scaling_parse_payload(payload.clone(), origin_b.clone()) {
+            .Some(r) => { r.app_id == aid && r.origin == origin_a && r.origin != origin_b }
+            .None => false,
+        }
+        assert cross
+        let wrong_kind = "{\"v\":1,\"kind\":\"other\",\"app_id\":\"${aid}\",\"origin\":\"${origin_b}\"}"
+        assert scal_is_some_str(scaling_parse_payload(wrong_kind, origin_b.clone())) == false
+        let wrong_version = "{\"v\":2,\"kind\":\"refresh\",\"app_id\":\"${aid}\",\"origin\":\"${origin_b}\"}"
+        assert scal_is_some_str(scaling_parse_payload(wrong_version, origin_b.clone())) == false
+        let malformed = "{\"v\":1,\"kind\":\"refresh\",\"app_id\":\"not-a-uuid\",\"origin\":\"${origin_b}\"}"
+        assert scal_is_some_str(scaling_parse_payload(malformed, origin_b.clone())) == false
+        assert scal_is_some_str(scaling_parse_payload("garbage", origin_b.clone())) == false
+        assert NotifyConn.emit(mut nc_a, "") == false
+
+        // A transacts (persists through storage) and publishes the refresh.
+        let store_a = Store.new()
+        let sess_a = Session.new("scal-a")
+        let init_a = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"a1\"}"
+        let init_res_a = handle_message_with_storage(mut store_a, mut sess_a, init_a, 3, mut opt)
+        assert init_res_a.replies[0].contains("init-ok")
+        // Storage-backed commits require real UUID ids for attrs, idents and
+        // entities (the codec decodes each before binding params).
+        let gid = scal_new_uuid()?
+        let gtitle_id = scal_new_uuid()?
+        let i_id = scal_new_uuid()?
+        let i_title = scal_new_uuid()?
+        let e1 = scal_new_uuid()?
+        let tx = "{\"op\":\"transact\",\"client-event-id\":\"a2\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${gid}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${i_id}\",\"goals\",\"id\"],\"unique?\":true,\"index?\":false}],[\"add-attr\",{\"id\":\"${gtitle_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${i_title}\",\"goals\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${e1}\",\"${gid}\",\"${e1}\"],[\"add-triple\",\"${e1}\",\"${gtitle_id}\",\"live\"]]}"
+        let res_a = handle_message_with_storage(mut store_a, mut sess_a, tx, 4, mut opt)
+        assert res_a.replies[0].contains("transact-ok")
+        let a_refreshed = match res_a.refresh_app {
+            .Some(a) => a == aid,
+            .None => false,
+        }
+        assert a_refreshed
+        assert NotifyConn.emit(mut nc_a, payload.clone())
+
+        // B polls its own listener on the second connection until the frame lands.
+        let got: Vec<str> = []
+        let tries: u64 = 0
+        while tries < 150 {
+            got = NotifyConn.drain(mut nc_b, 16)
+            if got.len() > 0 { tries = 9999 } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries += 1
+            }
+        }
+        assert got.len() == 1
+        let delivered = match scaling_parse_payload(got[0].clone(), origin_b.clone()) {
+            .Some(r) => { r.app_id == aid && r.origin == origin_a }
+            .None => false,
+        }
+        assert delivered
+
+        // A's own listener sees the raw frame but parsing suppresses self origin.
+        let self_got = NotifyConn.drain(mut nc_a, 16)
+        if self_got.len() > 0 {
+            assert scal_is_some_str(scaling_parse_payload(self_got[0].clone(), origin_a.clone())) == false
+        }
+
+        // B reloads the app from storage and replays refresh-ok only to that
+        // app's upgraded conns; the other app's conn stays silent.
+        scaling_reload_and_replay(mut store_b, mut conns_b, aid.clone(), mut opt)
+        let frame_a = conns_b[0].outbuf.view_of()
+        assert scal_outbuf_contains(frame_a, std.bytes.of_str("refresh-ok"))
+        assert scal_outbuf_contains(frame_a, std.bytes.of_str("live"))
+        assert conns_b[1].outbuf.len() == 0
+    }
+}
+
+fn scal_outbuf_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                matched = false
+                j = needle.len()
+            } else {
+                j += 1
+            }
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+fn scal_is_some_env(opt: Option<ScalingEnv>) -> bool {
+    match opt {
+        .Some(_) => true,
+        .None => false,
+    }
+}

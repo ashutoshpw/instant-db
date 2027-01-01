@@ -1,0 +1,214 @@
+/// Cross-process refresh fan-out over Postgres LISTEN/NOTIFY (spec
+/// phase3-scaling, slice 1). Env-gated: with `INSTANT_BLOOD_PG_NOTIFY_CHANNEL`
+/// unset/empty nothing here runs and the server stays single-node.
+namespace instant_blood
+
+/// Max NOTIFY payload size in UTF-8 bytes (Postgres hard limit is 8000).
+pub const SCALING_MAX_PAYLOAD: u64 = 8000
+
+pub fn scaling_parse_uuid(s: str) -> bool {
+    let n = s.len()
+    if n != 36 { return false }
+    let i: u64 = 0
+    for b in std.bytes.of_str(s) {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash {
+            if b != 0x2d { return false }
+        } else {
+            let digit = b >= 0x30 && b <= 0x39
+            let lower = b >= 0x61 && b <= 0x66
+            let upper = b >= 0x41 && b <= 0x46
+            if !(digit || lower || upper) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn scaling_channel_valid(channel: str) -> bool {
+    let bytes = std.bytes.of_str(channel)
+    let n = bytes.len()
+    if n == 0 || n > 63 { return false }
+    let i: u64 = 0
+    for b in bytes {
+        let alpha = (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || b == 0x5f
+        let digit = b >= 0x30 && b <= 0x39
+        if i == 0 {
+            if !alpha { return false }
+        } else {
+            if !(alpha || digit || b == 0x24) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn scaling_refresh_payload(app_id: str, origin: str) -> str {
+    "{\"v\":1,\"kind\":\"refresh\",\"app_id\":\"${app_id}\",\"origin\":\"${origin}\"}"
+}
+
+pub fn scaling_encode_refresh(app_id: str, origin: str) -> Option<str> {
+    if !scaling_parse_uuid(app_id) { return Option.None<str> }
+    let payload = scaling_refresh_payload(app_id, origin)
+    if std.bytes.of_str(payload).len() > SCALING_MAX_PAYLOAD || std.bytes.of_str(payload).len() == 0 {
+        return Option.None<str>
+    }
+    Option.Some(payload)
+}
+
+/// Parsed, validated refresh envelope (identifiers only).
+pub struct ScalingRefresh { pub app_id: str, pub origin: str }
+
+pub fn scaling_parse_payload(payload: str, self_origin: str) -> Option<ScalingRefresh> {
+    if payload.len() == 0 { return Option.None<ScalingRefresh> }
+    if std.bytes.of_str(payload).len() > SCALING_MAX_PAYLOAD { return Option.None<ScalingRefresh> }
+    let parsed = std.json.Value.parse(payload) ?? std.json.Value.Null
+    if !parsed.is_object() { return Option.None<ScalingRefresh> }
+    if parsed.len() != 4 { return Option.None<ScalingRefresh> }
+    let v = match json_get(parsed.clone(), "v") {
+        .Some(x) => x,
+        .None => return Option.None<ScalingRefresh>,
+    }
+    if (v.as_i64() ?? 0i64) != 1 { return Option.None<ScalingRefresh> }
+    let kind = match json_str_field(parsed.clone(), "kind") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRefresh>,
+    }
+    if kind != "refresh" { return Option.None<ScalingRefresh> }
+    let app_id = match json_str_field(parsed.clone(), "app_id") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRefresh>,
+    }
+    let origin = match json_str_field(parsed.clone(), "origin") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRefresh>,
+    }
+    if !scaling_parse_uuid(app_id) { return Option.None<ScalingRefresh> }
+    if origin.len() == 0 || origin == self_origin { return Option.None<ScalingRefresh> }
+    Option.Some(ScalingRefresh { app_id: app_id, origin: origin })
+}
+
+/// Random 16-byte hex origin id (INSTANT_BLOOD_PROCESS_ID default).
+pub fn scaling_random_process_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    std.enc.hex_str(raw)
+}
+
+pub struct ScalingEnv { pub channel: Option<str>, pub process_id: str }
+
+/// Resolves the env contract; returns the channel error message on invalid config.
+pub fn scaling_resolve_env(channel_env: Option<str>, process_env: Option<str>, in_memory: bool) -> Option<ScalingEnv> needs { std.sys.Random } fails { std.os.Errno } {
+    let channel = match channel_env {
+        .None => Option.None<str>,
+        .Some(ch) => { if ch.len() == 0 { Option.None<str> } else { Option.Some(ch.clone()) } },
+    }
+    match channel {
+        .None => Option.None<ScalingEnv>,
+        .Some(ch) => {
+            if in_memory { return Option.None<ScalingEnv> }
+            let from_env = match process_env {
+                .Some(p) => { if p.len() == 0 { Option.None<str> } else { Option.Some(p.clone()) } },
+                .None => Option.None<str>,
+            }
+            let pid = match from_env {
+                .Some(p) => p,
+                .None => scaling_random_process_id()?,
+            }
+            Option.Some(ScalingEnv { channel: Option.Some(ch.clone()), process_id: pid })
+        },
+    }
+}
+
+/// Dedicated LISTEN connection plus a separate emitter connection so a long
+/// poll never shares a socket with NOTIFY.
+pub struct NotifyConn {
+    pub listener: pg.Conn,
+    pub emitter: pg.Conn,
+    pub channel: str,
+}
+
+pub fn NotifyConn.open(url: str, channel: str) -> NotifyConn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    if !scaling_channel_valid(channel) { fail pg.Error.Config("invalid notify channel") }
+    let parsed = pg.Config.from_url(url) catch { e => fail e }
+    let l = pg.connect(parsed) catch { e => fail e }
+    let e = pg.connect(parsed) catch { err => { pg.Conn.close(move l); fail err } }
+    let listener = l
+    let emitter = e
+    listener.listen(channel.clone()) catch { err => { pg.Conn.close(move listener); pg.Conn.close(move emitter); fail err } }
+    NotifyConn { listener: listener, emitter: emitter, channel: channel.clone() }
+}
+
+pub fn NotifyConn.close(move nc: NotifyConn) needs { std.sys.Net, std.sys.Poll } {
+    pg.Conn.close(move nc.listener)
+    pg.Conn.close(move nc.emitter)
+}
+
+pub fn NotifyConn.emit(mut nc: NotifyConn, payload: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if std.bytes.of_str(payload).len() > SCALING_MAX_PAYLOAD || std.bytes.of_str(payload).len() == 0 { return false }
+    try {
+        nc.emitter.notify(nc.channel.clone(), payload)?
+    } catch {
+        e => {
+            let _ = e
+            return false
+        }
+    }
+    true
+}
+
+/// Drains up to `limit` notifications from the listener; returns payloads.
+pub fn NotifyConn.drain(mut nc: NotifyConn, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < limit {
+        let polled = try {
+            nc.listener.poll_notification()?
+        } catch {
+            e => {
+                let _ = e
+                Option.None<pg.Notification>
+            }
+        }
+        match polled {
+            .Some(n) => out.push(n.payload.clone())
+            .None => break,
+        }
+        i += 1
+    }
+    out
+}
+
+/// Reloads `app_id` from storage into the store cache (invalidating any stale
+/// snapshot) and replays refresh-ok to upgraded sessions of that app.
+pub fn scaling_reload_and_replay(mut store: Store, mut conns: Vec<Conn>, app_id: str, mut storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return,
+        .Some(s) => s,
+    }
+    let res: Result<Option<AppSnapshot>, StorageError> = try {
+        .Ok(Storage.load_app(mut s, app_id.clone())?)
+    } catch { e => .Err(e) }
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    match move old_storage {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+    let loaded = match res {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    match loaded {
+        .Some(snapshot) => store.apps.insert(app_id.clone(), AppDb.from_snapshot(snapshot)),
+        .None => return,
+    }
+    let i: u64 = 0
+    while i < conns.len() {
+        if conns[i].upgraded && !conns[i].closed && conns[i].session.app_id == app_id {
+            let msgs = refresh_messages(store, conns[i].session.clone())
+            for msg in msgs {
+                queue_text(mut conns, i, msg)
+            }
+        }
+        i += 1
+    }
+}
