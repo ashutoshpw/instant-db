@@ -242,7 +242,7 @@ corrected #13/#14/#15 heads are launched from new worktrees against exact heads)
 | Streams | delegate `c1b33c8f-...` (cancelled, empty) → fresh owner `9a3e0ece-...` | `feat/blood-streams` (empty) | `StreamStore` slice in progress | independent |
 | Rate limit | delegate `4211809e-...` (wiring; replaces failed `1b2e08fa-...`), first pass `958f4de5-...` | `feat/blood-rate-limit` (`09da085c` limiter, wiring in progress) | in progress | independent; gate needs `/ready` |
 | Cascades | delegate `748e8c59-...` (done); review `e8844bfc-...` tied to `6efd94aa` | `feat/blood-cascades` `6efd94aa` | open PR #20, approved with nits; review comment posted | independent; restore snapshot check |
-| Cascade recovery | delegate `57c2caa1-...` (backup/restore on-delete round-trip) | `feat/blood-cascade-recovery` (from `6efd94aa`) | in progress | **review `e8844bfc` stays tied to `6efd94aa`**; new head needs independent new-head review before merge |
+| Cascade recovery | delegate `57c2caa1-...` (completed `13268221`, gate 124/124); new-head review `2567a270-...` | `feat/blood-cascade-recovery` (`13268221`, from `6efd94aa`) | review in progress on `docs/review-pr20-cascades-recovery` | **review `e8844bfc` stays tied to `6efd94aa`**; `13268221` needs its own passing review before merge; no PR yet |
 | Schema/indexing contract | delegate `62194093-...` (completed `ce8050c4`) | `docs/blood-schema-ops-spec` (PR #23, from `788e7963`) | open docs PR #23 | non-overlapping docs slice; implementation depends on contract + merged #13/#14 (attr lifecycle/soft-delete) |
 | Gate plan | delegate `661cad0c-...` (done) | `docs/blood-combined-gate` | this doc | none |
 | Integrated testing | orchestrator | integration from main | not started | after all above + #13/#14/#15 fixes |
