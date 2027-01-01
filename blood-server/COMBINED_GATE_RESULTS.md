@@ -48,3 +48,26 @@ lock or package sources). Script: `/tmp/opencode/blood-gate-stock-harness/compar
 
 Status: pre-check only; full stock-client comparison re-runs after corrected
 #13/#14 heads land.
+
+### Blood-only smoke with assertions (script v2, 2026-01-01 10:21 UTC)
+
+`compare.mjs` now asserts expected status/throw and exits nonzero on unexpected
+drift; `INSTANT_BLOOD_API_URI` lets the same fixture run against an isolated
+upstream lane (not started yet because tomcat/Clojure is unavailable on this
+host). Result files: `/tmp/opencode/stock-compare-8940.json` and
+`/tmp/opencode/stock-compare-8940.out` (exit 1: expected while #13 tx-step
+translation is pending).
+
+- PASS `/health`, `/admin/schema` (blobs present), `db.query({goals:{}})`,
+  `db.asUser({guest:true}).debugQuery`, impersonation `as-email` unknown -> 400,
+  `as-token` invalid -> 400, no-adminToken client-side throw.
+- FAIL (tracked #13 scope): stock `/admin/transact` `update` steps (including
+  `$attrs`) return 400 `unsupported tx op`; `db.asUser({guest:true}).query`
+  returns 403 fail-closed (expected until CEL composition, asserted as expected
+  status and isolated from drift).
+- Body cap probe: 20 KB body to `/admin/query` returned 200 with no cap configured
+  (env not yet wired); `INSTANT_BLOOD_TEST_BODY_CAP=1` lane is ready to run once
+  #13/#14 body cap lands with a test-only low cap.
+- Stock admin impersonation contract captured: headers `as-email` (400 unknown
+  user), `as-token` (400 unresolved), `as-guest` (403 fail-closed for query),
+  `debugQuery` for guest returns 200 with `checkResults`.
