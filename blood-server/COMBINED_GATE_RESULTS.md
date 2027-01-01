@@ -392,3 +392,98 @@ merge to `main` ahead of PR #16.
   evidence set. Source on the exact head passes `max_body` to storage handlers
   and bounds header accumulation, but the admin dispatch has no per-body
   precheck.
+
+## 13:15–13:30 UTC 2026-01-01: #13 stock-tx, #28 auth magic-code, CEL recomposition
+
+### Gate and review outcomes (2026-01-01)
+
+| PR | Head | Branch | Gate | Result | DBs / port |
+| --- | --- | --- | --- | --- | --- |
+| #13 | `8a093514` | `feat/blood-admin-api` | `scripts/test.sh` full (owner) | pass 124/124, integration + restart ok | fresh `instant_blood_gate_admin_*`/`instant_blood_admin_*`, 8922 |
+| #13 | `8a093514` | `feat/blood-admin-api` | independent exact-head review + full gate | **APPROVE**; gate 124/124, integration + restart ok | fresh `instant_blood_gate_review13_{test,mig}_test`, 8922 |
+| #28 | `2337e790` | `feat/blood-auth-parity` | `scripts/test.sh` full (owner) | pass 117/117, integration + restart ok | `instant_blood_gate_auth*`/`instant_blood_auth*`, 8914 |
+| #28 | `2337e790` | `feat/blood-auth-parity` | independent exact-head review + full gate | **REQUEST CHANGES** (medium: `app_id` query fallback missing; minor: existing-email guest link); gate 117/117 | fresh `instant_blood_gate_reviewauth_{test,mig}_test`, 8914 |
+| CEL | `4d3d73ac` | `feat/blood-cel-compose` | `scripts/test.sh` full | pass 143/143, integration + restart ok | fresh `instant_blood_gate_cel_test`/`_mig_test`, 8948/8949 |
+
+- #13 `8a093514` (commits `85200342`, `8a093514`) maps stock `@instantdb/admin`
+  tx steps to internal ops in `transact.blood` (`stock_tx_steps_to_internal`),
+  both admin tx paths (`admin.blood:731`, `:805`) map once before
+  `apply_tx_steps`, one focused `@tag("postgres")` test in `admin_tests.blood`.
+  Independent review `review-pr13-8a093514`: APPROVE, no edits; nits: stock
+  `create` on existing eid upserts (upstream may reject), 2-element array value
+  could parse as internal lookup ref, ref-target values not validated as uuids;
+  documented deviations (throw-on-missing-attrs? ignored, link attrs without
+  reverse identity, POST `/admin/schema` non-empty -> 400) accepted as recorded.
+- #28 opened (PR #28, head `2337e790`, commits `b7e0e3b5`, `47983772`, `2337e790`):
+  magic-code system catalog attrs + client hiding, `/admin/magic_code`,
+  `/admin/send_magic_code`, `/admin/verify_magic_code` with app admin-token auth,
+  attr-count expectations 8/9 -> 11/12, one focused postgres test.
+  Independent review `review-auth-2337e790`: REQUEST CHANGES -
+  - **MEDIUM**: `app_id` query-param fallback missing; upstream
+    `req->app-id-untrusted!` (`admin/routes.clj:53-58`) accepts header `app-id`
+    OR query `app_id` (header first); Blood reads only the header and
+    `path_only()` drops `?app_id=...`.
+  - **MINOR**: existing-email guest linking; upstream `verify!` calls
+    `link-guest` when an email user already exists
+    (`app_user.clj:281`, `magic_code_auth.clj:306`), Blood ignores the guest
+    refresh token when the email user exists.
+  - Non-blocking nits: wrong/expired code 400 vs upstream 404/410;
+    `/admin/send_magic_code` creates code without email delivery; no route
+    rate limiting; `valid_email` shape check.
+  - Confirmed solid: app-scoped fail-closed admin-token lookup, single-use
+    atomic delete, SHA-256 at rest, 1440-min expiry, hiding covers
+    attrs/triples/query, bootstrap counts idempotent.
+- CEL composition `4d3d73ac` merges corrected #13 `8a093514` into
+  `feat/blood-cel-compose` (parent chain includes `fe8b22cd` #14 `1fd7a330`,
+  `8a093514`); pushed; gate 143/143 (log
+  `/tmp/opencode/gate-cel-compose-4d3d73ac.log`). CEL PR still blocked on user
+  merging #13/#14.
+
+### Stock harness divergence classification + reruns (2026-01-01)
+
+Harness `/tmp/opencode/blood-gate-stock-harness/compare.mjs` updated so known
+divergences are reported separately and never counted as stock user-tx success:
+- `admin $attrs update` row is classified `countsAsStockUserTx:false` with
+  `classification: "upstream rejects $attrs steps 400; Blood accepts (recorded
+  divergence)"`. Upstream baseline (`/tmp/opencode/stock-compare-upstream.json`)
+  rejects `$attrs` update with 400 validation ("$ is reserved for system
+  tables"); Blood acceptance is a divergence, not a stock user-transaction
+  success. `INSTANT_BLOOD_EXPECT_ATTRS_REJECT=1` asserts the upstream 400 for
+  the upstream lane.
+- `impersonation as-guest query` row: Blood expected 403 (fail-closed
+  requirement remains separate, CEL-scope); `INSTANT_BLOOD_EXPECT_GUEST_200=1`
+  asserts upstream 200 `{goals:[]}`. Upstream guest query success is recorded
+  as a deviation in Blood, not a Blood pass.
+
+Reruns on exact heads (fresh recreated `instant_blood_gate_stock_test`, upstream
+migrations + seeded app/token, port 8940):
+- #13 `8a093514` binary `/tmp/opencode/instant-blood-pr13-8a093514`:
+  `/tmp/opencode/stock-compare-pr13-8a093514.json` (pre-classification run):
+  PASS stock user tx ops create+query `{titles:["stock-title"]}`, delete,
+  link; admin query; schema get; as-guest debugQuery; `$attrs` accepted
+  (divergence). Guest query 403 fail-closed, as-email/as-token unknown 400
+  match upstream status. Each stock op row closed from prior 400
+  `unsupported tx op`.
+- CEL `4d3d73ac` binary `/tmp/opencode/instant-blood-cel-4d3d73ac`:
+  `/tmp/opencode/stock-compare-cel-4d3d73ac.json` and cap run
+  `/tmp/opencode/stock-compare-cel-4d3d73ac-cap.json`; same results as #13
+  (create+query/delete/link PASS, `$attrs` divergence, guest query 403, as-email/
+  as-token status parity). Raw-socket cap probe at cap 1024 still shows admin
+  body cap unenforced (oversized `/admin/query` -> 200; malformed/missing CL ->
+  400 invalid-JSON; duplicate/conflicting CL -> 200); reserved admin cap
+  regression now launched as single owner on `feat/blood-admin-api`.
+
+### Active owners after 13:19 UTC supervisor checkpoint
+
+- `admin-cap-regression-20270101-1322` on `feat/blood-admin-api` (single writer,
+  port 8922 fresh `instant_blood_gate_admincap_*`): enforce shared
+  `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` cap on admin POST routes (413 oversized,
+  411 missing CL, 400 malformed/dup/conflicting CL, bounded pre-head buffering,
+  startup cap validation/log, one focused postgres test); pushed incrementally.
+- `auth-review-fix-20270101-1322` on `feat/blood-auth-parity` (single writer,
+  port 8914 fresh `instant_blood_gate_authfix_*`): fix PR #28 medium (`app_id`
+  query fallback with header precedence + tenant binding regression) and minor
+  (existing-email guest link parity using upstream `link-guest` semantics), one
+  focused postgres test extended; exact-head re-review to follow.
+- Separate CEL guest-impersonation requirement preserved (no conflation with
+  admin body cap or admin stock tx ops).
