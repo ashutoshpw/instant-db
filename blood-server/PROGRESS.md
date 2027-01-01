@@ -524,3 +524,35 @@ limit, and upload staging under `TMPDIR`.
   as-guest vs upstream null-token success); dashboard routes, schema/indexing,
   rooms/presence fan-out remain unowned/open; auth mail delivery, throttling,
   wrong/expired code status mapping open.
+
+### 16:19/16:34 UTC checkpoint — guest-CEL `318cde48` approved; two owners launched
+
+- `feat/blood-cel-compose` published `318cde48`: guest impersonation parity
+  for `/admin/query` + `/admin/transact` through the task-E/F CEL paths;
+  owner gate 145/145 (port 8952), independent exact-head review
+  `review-guestcel-318cde48-20270101-1555` **APPROVE** with independent gate
+  145/145 (port 8953), live fixture (guest success/deny, as-email/as-token
+  owner/other, cross-app 400, perm-check admin 400, admin unchanged) and
+  teardown clean. Details in `COMBINED_GATE_RESULTS.md`.
+- Supervisor checkpoint 16:19 UTC reply + launches 16:34 UTC (one writer per
+  worktree, no overlap):
+  - `compose28-5107f952-20270101-1634` on `feat/blood-cel-compose` (port 8955,
+    DBs `instant_blood_gate_compose28_*`): merge #28 `5107f952` (preview
+    verified: +51 test-only lines in `migrations_compat_tests.blood`,
+    `auth.blood` identical), push, fresh gate expecting 146/146, release
+    binary.
+  - `session-rss-20270101-1634` on prepared `feat/blood-session-rss` (port
+    8937 gate, 8936 staging fixture, DBs `instant_blood_gate_sessionrss_*`):
+    bounded first-frame/session allocation remediation for the diagnosed
+    ~17 MiB/conn connected RSS (first init frame dominant; 8 MiB allowance
+    hypothesis rejected), staged before/after proof, one new postgres test,
+    push -u origin.
+- Next: exact-head review + stock fixture rerun (guest success/deny +
+  negative controls, classified `$attrs` divergence) + isolation repeat on
+  the new composed SHA; preserve `318cde48` evidence. Open/dependencies: pending
+  user merge of #13/#14 to unblock CEL PR; rooms/presence fan-out (owner
+  unassigned, depends on `9a39af75`); schema/indexing (transact.blood/#13 owner
+  overlap); dashboard routes (unowned, #27 `43c9379c` approved, #13 alignment
+  pending); admin perm-check fail-open observation, admin-tx missing WS
+  `refresh-ok`, optional-admin-token divergence; auth mail delivery, route
+  throttling, wrong/expired code mapping.

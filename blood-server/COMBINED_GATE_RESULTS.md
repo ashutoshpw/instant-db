@@ -763,3 +763,111 @@ migrations + seeded app/token, port 8940):
   run's 16.7 MiB/conn. No memory pass claimed; bounded remediation slice to be
   named (session init machinery, not the buffer allowance). Rooms/presence
   fan-out, schema/indexing, final load/isolation remain open.
+
+### Guest-CEL parity at `318cde48` — owner + independent re-review APPROVE
+
+- Owner `guest-cel-parity-20270101-1519` pushed `318cde48` to
+  `feat/blood-cel-compose` (delta `40a82439..318cde48`: 2 files,
+  `blood-server/admin.blood` +174 and `blood-server/admin_tests.blood` +165):
+  new `admin_run_impersonated_query` / `admin_run_impersonated_transact`
+  (`admin.blood:1122+`, `1194+`) run the same task-E/F CEL enforcement as the
+  ws paths (Session `admin=false`, guest user `None`, entity user resolved to
+  an app-scoped id), stored rules via `rules_get`, no-rules default-allow;
+  denied tx returns `ImpersonatedTxOutcome.Denied` at `admin.blood:1227` before
+  `Storage.commit_plan`; admin routes (`admin_run_query` / `admin_run_transact`)
+  unchanged; perm-check routes untouched; placeholder
+  `admin_impersonation_unavailable_response` deleted with no refs; as-token /
+  malformed / unresolved / cross-app preserved; fail-closed on
+  storage/eval error. Renamed single postgres test `postgres admin routes
+  require admin token and impersonated query/transact enforce stored rules`
+  (8 `@tag("postgres")` tests in `admin_tests.blood` before and after, no
+  duplicates; gate count stays 145).
+- Owner gate fresh `instant_blood_gate_guestcel_{test,mig_test}` port 8952:
+  145/145 passed exit 0, integration + restart ok.
+- Independent exact-head review `review-guestcel-318cde48-20270101-1555`:
+  **APPROVE**. Head `318cde48` == origin, clean, worktree untouched;
+  independent gate fresh DB pair port 8953 (`/tmp/opencode/guestcel-review-gate.log`):
+  `listed=0 picked=145 executed=145 passed=145 failed=0 skipped=0 refused=0`,
+  `GATE_EXIT=0`, integration + restart ok. Live fixture
+  (`/tmp/opencode/guestcel-review-live.sh`, `-results.txt`, seed
+  `guestcel-review-seed.sql`, binary
+  `/tmp/opencode/instant-blood-guestcel-review-318cde48`, port 8954, DB
+  `instant_blood_gate_reviewguest_live_test`):
+  - (i) guest query with no rules 200 full data;
+  - (ii) guest transact no rules 200 `{"tx-id":2}`, G3 persisted via admin query;
+  - (iii) deny rules via `/admin/rules`: guest query 200 `{"goal":[]}`, guest
+    transact 403 permission-denied, G4 absent;
+  - (iv) `as-email` owner 200 with data, other user 200 `{"goal":[]}`; denied
+    tx 403 with nothing committed;
+  - (v) `as-token` owner 200 with data, other-user refresh token 200
+    `{"goal":[]}` (tokens seeded hashed per `hash_token`);
+  - (vi) app-B token against app A 400 `param-missing`;
+  - (vii) `/admin/query_perms_check` + `/admin/transact_perms_check` as admin
+    400 `{"type":"bad-request","message":"Cannot test perms as admin"}`;
+  - (viii) admin query/transact unchanged (200 / `{"tx-id":3}`) with rules
+    installed.
+  Teardown: reviewer server killed, all 3 reviewer DBs dropped, ports
+  8953/8954 free.
+- Accepted residuals (non-blocking): denied-tx message generic
+  (`"Permission denied: not permitted by this app's permission rules."`) vs
+  upstream per-action `"Permission denied: not <perm>"` (status/type match);
+  CEL-eval failure surfaces as 400 `param-missing` via existing
+  `admin_param_response` (fail-closed, consistent); Entity session hardcodes
+  `type:"email"` (only `user.id` binds auth).
+- Not yet opened as a PR: CEL PR stays gated on the user merging #13/#14.
+  `318cde48` remains the approved guest-CEL reference while the next
+  composed lineage is verified.
+
+### 16:19 UTC checkpoint + 16:34 UTC launches (test-only #28 composition; bounded session-RSS slice)
+
+- Supervisor checkpoint 16:19 UTC (main pos 11566/11567) asked for the clean
+  test-only composition of `318cde48` + `#28 5107f952` now with one writer,
+  gate on the actual published SHA, then the stock fixture rerun with guest
+  success/deny controls and isolation; and either dispatch of the first-init
+  memory remediation or the exact launch blocker.
+- Coordinator reply (main pos reply + supervisor ACK 16:34 UTC, supervisor run
+  ordinal 44): coordinator re-verified the non-checkout merge preview
+  `git merge-tree --write-tree 318cde48 origin/feat/blood-auth-parity` = tree
+  `2174423447bbf6cabf5b2127a5c3e4d4369f084a`; `git diff --stat 318cde48 <tree>`
+  shows only `blood-server/migrations_compat_tests.blood | 51 +` and
+  `auth.blood` is byte-identical between the two heads; composed branch is
+  clean at `318cde48` and `feat/blood-session-rss` was prepared at `318cde48`
+  with its upstream unset (local branch only).
+- Two independent owners launched 16:34 UTC, one writer each, distinct
+  worktrees / ports / DBs, no overlap:
+  - `compose28-5107f952-20270101-1634` (implementation,
+    `opencode`/`aistack/coding-go`, worktree `feat/blood-cel-compose`):
+    `git merge --no-edit origin/feat/blood-auth-parity`, confirm diff vs
+    `318cde48` is exactly the 51-line test addition, commit + push, fresh gate
+    DBs `instant_blood_gate_compose28_{test,mig_test}` port 8955 (expect
+    146/146: composed lineage 145 plus the migrated-schema expiry test), build
+    release binary `/tmp/opencode/instant-blood-compose28-<sha>`. No fixture
+    runs. Task ID
+    `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3Acompose28-5107f952-20270101-1634`
+    (run ordinal 1).
+  - `session-rss-20270101-1634` (implementation,
+    `opencode`/`aistack/coding-go`, prepared worktree `feat/blood-session-rss`
+    at `318cde48`, local branch only): copied staging fixture under
+    `/tmp/opencode/session-rss-fixture/` (DB
+    `instant_blood_gate_sessionrss_test`, port 8936; never edits
+    `/tmp/opencode/rss-fixture/`), baseline staged VmRSS on a fresh release
+    binary, bounded first-frame/session allocation fix (8 MiB `WS_FRAME_MAX`
+    hypothesis stays rejected; no memory-pass claim until measured), exactly
+    one new `@tag("postgres")` regression test (never tx-id adjacency),
+    commit + `push -u origin feat/blood-session-rss`, fresh gate DBs
+    `instant_blood_gate_sessionrss_{test,mig_test}` port 8937 (expect
+    146/146), after-build + identical staging rerun, teardown. Task ID
+    `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3Asession-rss-20270101-1634`
+    (run ordinal 1).
+- Next after the compose owner publishes the new SHA and its gate passes:
+  separate exact-head independent review, then the existing stock harness rerun
+  on the new candidate with `INSTANT_BLOOD_EXPECT_GUEST_200=1` +
+  `INSTANT_BLOOD_EXPECT_ATTRS_REJECT=1` plus guest success/deny and negative
+  controls, then the isolation fixture repeat (`ISO_BINARY`/`ISO_PORT`/
+  `ISO_DB_PREFIX`) on the new candidate. `318cde48` evidence stays preserved.
+- Still explicitly open with owners/dependencies: rooms/presence fan-out (owner
+  unassigned; dependency `feat/blood-rooms-presence` `9a39af75` /
+  composition); schema/indexing (blocked on single-owner overlap with
+  `transact.blood` and the #13 admin stream); dashboard routes (unowned; #27
+  `43c9379c` approved, #13 contract alignment pending). No landing approval
+  requested.
