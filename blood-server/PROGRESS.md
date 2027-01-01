@@ -65,6 +65,23 @@ tasks A–G plus local merges of #13/#14, queued on both merging);
 `feat/blood-rate-limit`, `feat/blood-query-parity`, `feat/blood-streams`,
 `feat/blood-aggregates-count`, `docs/blood-pr-review`.
 
+### Active parallel streams and dependency gates
+
+| Stream | Branch / base | Task / delegate | Status and dependency |
+|---|---|---|---|
+| Parity inventory | `docs/blood-parity-inventory` (PR #19) | `b409f1f6` (completed `64f47362`) | Open PR #19, docs only |
+| Load evidence | `docs/blood-load-evidence` (PR #17) | completed `e65451a2` | Open PR #17, docs only |
+| PR review | `docs/blood-pr-review` (PR #18) | `a222a4fb` (completed `606ebd41`) | Open PR #18; blockers assigned to #13/#14/#15 owners before integrated gate |
+| Scaling (NOTIFY refresh) | `feat/blood-scaling` stacked on `feat/blood-tls` | `575c560b` | Active; rooms/presence cross-process fan-out is next task after slice 1 |
+| Auth parity (magic codes) | `feat/blood-auth-parity` from `main` | `7bd263ef` | Active; OAuth, admin tokens, revocation are queued after this slice |
+| Streams (`StreamStore`) | `feat/blood-streams` from `main` | `c1b33c8f` | Active |
+| Ops hardening (rate limits + `/ready`) | `feat/blood-rate-limit` from `main` | `958f4de5` | Active |
+| M2 cascades + ref-aware attrs | `feat/blood-cascades` from `main` | `748e8c59` | Active; schema change and indexing jobs are queued after |
+| Combined-head gate plan | `docs/blood-combined-gate` from `main` | `661cad0c` | Active, docs only (`GATE_PLAN.md`) |
+| CEL permissions | `feat/blood-cel-permissions@4d8879d4` | completed, no PR | Blocked on user merging PRs #13/#14 |
+| Dashboard compatibility | none | unowned | Wire parity only for now; `/dash/*` routes not started |
+| App isolation / integrated testing | combined-head gate | orchestration stream | Covered by `GATE_PLAN.md` gate matrix; runs after stream PRs land |
+
 ### Parity gap matrix (M1–M7)
 
 | Milestone | On main | In open PR / branch | Still missing | Suggested next slice |
