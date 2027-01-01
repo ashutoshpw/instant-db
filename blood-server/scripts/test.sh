@@ -12,9 +12,10 @@ for migration in $(ls "$root/../server/resources/migrations/"*.up.sql | sort -V)
   psql "$INSTANT_BLOOD_MIG_DB_URL" -v ON_ERROR_STOP=1 -q -f "$migration"
 done
 echo "applied migrations"
-blood test
 blood build --release -o "$root/instant-blood"
 
+# Start the live server before `blood test` so the postgres-tagged raw-TCP
+# framing tests can exercise the real HTTP surface.
 port=${INSTANT_BLOOD_PORT:-8899}
 pids=""
 cleanup() {
@@ -47,6 +48,8 @@ if [ $i -ge 100 ]; then
   echo "timed out waiting for instant-blood /health" >&2
   exit 1
 fi
+
+blood test
 
 cd "$root/integration"
 if [ ! -d node_modules/@instantdb/core ]; then

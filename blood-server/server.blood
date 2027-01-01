@@ -15,8 +15,9 @@ pub struct Conn {
 
 // Shared HTTP request-body cap (specs/ops-hardening.md): bounded by default
 // to 1 MiB, adjustable via INSTANT_BLOOD_MAX_HTTP_BODY_BYTES, and never above
-// FILE_STORAGE_MAX_BODY (the storage-upload absolute ceiling). An invalid env
-// value is a startup error rather than a silent fallback.
+// FILE_STORAGE_MAX_BODY (the storage-upload absolute ceiling, 16 MiB; also
+// the shared HTTP_BODY_CEILING_MAX). An invalid env value is a startup error
+// rather than a silent fallback.
 priv const HTTP_BODY_DEFAULT_MAX: u64 = 1_048_576
 // Head slack on top of the body cap: pre-upgrade buffering never exceeds
 // cap + HTTP_HEAD_MAX (+4 for the \r\n\r\n terminator once a valid head has
@@ -80,6 +81,51 @@ priv fn parse_content_length(head: str) -> ClParse {
         .Some(v) => ClParse.Ok(v),
         .None => ClParse.Absent,
     }
+}
+
+// Admin route framing guard, applied before auth/dispatch: exactly one
+// Content-Length (411 when absent, 400 when malformed or duplicated), at
+// most max_body bytes declared or buffered (413), and the full body present
+// before the caller slices it. Queues the JSON error and returns None when
+// the request must not be dispatched; the caller returns immediately.
+priv fn admin_body_ready(mut conns: Vec<Conn>, idx: u64, head: str, text: str, split: u64, max_body: u64) -> Option<u64> {
+    let content_len: u64 = match parse_content_length(head) {
+        .Absent => {
+            queue_http_json(mut conns, idx, 411, "{\"error\":{\"message\":\"Content-Length is required.\"}}")
+            conns[idx].closed = true
+            return Option.None<u64>
+        },
+        .Malformed => {
+            queue_http_json(mut conns, idx, 400, "{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")
+            conns[idx].closed = true
+            return Option.None<u64>
+        },
+        .Duplicate => {
+            queue_http_json(mut conns, idx, 400, "{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")
+            conns[idx].closed = true
+            return Option.None<u64>
+        },
+        .Ok(v) => v,
+    }
+    if content_len > max_body {
+        queue_http_json(mut conns, idx, 413, "{\"error\":{\"message\":\"Payload Too Large.\"}}")
+        conns[idx].closed = true
+        return Option.None<u64>
+    }
+    let body_start = split + 4
+    // Saturating comparison: body_start + content_len could overflow for a
+    // hostile Content-Length header.
+    let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
+    if body_avail > max_body {
+        queue_http_json(mut conns, idx, 413, "{\"error\":{\"message\":\"Payload Too Large.\"}}")
+        conns[idx].closed = true
+        return Option.None<u64>
+    }
+    if body_avail < content_len {
+        // Wait until the full body has arrived before dispatching.
+        return Option.None<u64>
+    }
+    Option.Some(content_len)
 }
 
 pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
@@ -203,14 +249,14 @@ priv fn find_conn(conns: Vec<Conn>, token: u64) -> u64 {
 priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     // Bounded inbound accumulation (specs/ops-hardening.md): a pre-upgrade
     // connection whose head never completes within max_body + HTTP_HEAD_MAX
-    // is rejected without reading further, and every recv pulls at most up
-    // to the bound so the buffer cannot grow past cap + head slack (+4 for
-    // the terminator once a valid CL-framed body is being completed).
+    // is rejected with 413 without reading further, and every recv pulls at
+    // most up to the bound so the buffer cannot grow past cap + head slack
+    // (+4 for the terminator once a valid CL-framed body is being completed).
     if !conns[idx].upgraded {
         let head_bound = max_body + HTTP_HEAD_MAX
         let head_done = match http_head_split(conns[idx].inbuf.view_of()) { .Some(_) => true, .None => false }
         if conns[idx].inbuf.len() >= head_bound && !head_done {
-            queue_http(mut conns, idx, 413, "request too large")
+            queue_http_json(mut conns, idx, 413, "{\"error\":{\"message\":\"Payload Too Large.\"}}")
             conns[idx].closed = true
             return
         }
@@ -272,7 +318,16 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
     let bytes = conns[idx].inbuf.view_of()
     let split = match http_head_split(bytes) {
         .Some(s) => s,
-        .None => return
+        .None => {
+            // Incomplete head already at the cap + head-slack bound: reject
+            // now, even if no further poll event ever arrives for this
+            // connection (the client may be done sending and just waiting).
+            if !conns[idx].upgraded && conns[idx].inbuf.len() >= max_body + HTTP_HEAD_MAX {
+                queue_http_json(mut conns, idx, 413, "{\"error\":{\"message\":\"Payload Too Large.\"}}")
+                conns[idx].closed = true
+            }
+            return
+        }
     }
     let head = std.bytes.to_str(bytes[0..split]) catch {
         _ => {
@@ -342,15 +397,14 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
         return
     }
     if method == "POST" && path == "/admin/query" {
-        // Wait until the full JSON body has arrived before dispatching.
-        let content_len = content_length_or_zero(head)
-        let body_start = split + 4
-        // Saturating comparison: body_start + content_len could overflow
-        // for a hostile Content-Length header.
-        let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
-        if body_avail < content_len {
-            return
+        // Framing before auth/dispatch: exactly one valid Content-Length
+        // (411 absent / 400 malformed or duplicate), at most max_body bytes
+        // declared or buffered (413), full body present before the handler.
+        let content_len = match admin_body_ready(mut conns, idx, head, text, split, max_body) {
+            .Some(v) => v,
+            .None => return,
         }
+        let body_start = split + 4
         let body = text[body_start..body_start + content_len].clone()
         let app_id = match header_value(head, "app-id") {
             .Some(v) => Option.Some(v),
@@ -363,15 +417,12 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
         return
     }
     if method == "POST" && path == "/admin/transact" {
-        // Wait until the full JSON body has arrived before dispatching.
-        let content_len = content_length_or_zero(head)
-        let body_start = split + 4
-        // Saturating comparison: body_start + content_len could overflow
-        // for a hostile Content-Length header.
-        let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
-        if body_avail < content_len {
-            return
+        // Framing before auth/dispatch: see admin_body_ready.
+        let content_len = match admin_body_ready(mut conns, idx, head, text, split, max_body) {
+            .Some(v) => v,
+            .None => return,
         }
+        let body_start = split + 4
         let body = text[body_start..body_start + content_len].clone()
         let app_id = match header_value(head, "app-id") {
             .Some(v) => Option.Some(v),
@@ -384,15 +435,12 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
         return
     }
     if method == "POST" && path == "/admin/query_perms_check" {
-        // Wait until the full JSON body has arrived before dispatching.
-        let content_len = content_length_or_zero(head)
-        let body_start = split + 4
-        // Saturating comparison: body_start + content_len could overflow
-        // for a hostile Content-Length header.
-        let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
-        if body_avail < content_len {
-            return
+        // Framing before auth/dispatch: see admin_body_ready.
+        let content_len = match admin_body_ready(mut conns, idx, head, text, split, max_body) {
+            .Some(v) => v,
+            .None => return,
         }
+        let body_start = split + 4
         let body = text[body_start..body_start + content_len].clone()
         let app_id = match header_value(head, "app-id") {
             .Some(v) => Option.Some(v),
@@ -405,15 +453,12 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
         return
     }
     if method == "POST" && path == "/admin/transact_perms_check" {
-        // Wait until the full JSON body has arrived before dispatching.
-        let content_len = content_length_or_zero(head)
-        let body_start = split + 4
-        // Saturating comparison: body_start + content_len could overflow
-        // for a hostile Content-Length header.
-        let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
-        if body_avail < content_len {
-            return
+        // Framing before auth/dispatch: see admin_body_ready.
+        let content_len = match admin_body_ready(mut conns, idx, head, text, split, max_body) {
+            .Some(v) => v,
+            .None => return,
         }
+        let body_start = split + 4
         let body = text[body_start..body_start + content_len].clone()
         let app_id = match header_value(head, "app-id") {
             .Some(v) => Option.Some(v),
@@ -427,15 +472,12 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
     }
     if path == "/admin/schema" && (method == "GET" || method == "POST") {
         if method == "POST" {
-            // Wait until the full JSON body has arrived before dispatching.
-            let content_len = content_length_or_zero(head)
-            let body_start = split + 4
-            // Saturating comparison: body_start + content_len could
-            // overflow for a hostile Content-Length header.
-            let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
-            if body_avail < content_len {
-                return
+            // Framing before auth/dispatch: see admin_body_ready.
+            let content_len = match admin_body_ready(mut conns, idx, head, text, split, max_body) {
+                .Some(v) => v,
+                .None => return,
             }
+            let _ = content_len
         }
         let app_id = match header_value(head, "app-id") {
             .Some(v) => Option.Some(v),
@@ -448,16 +490,13 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
         return
     }
     if path == "/admin/rules" && (method == "GET" || method == "POST") {
-        let content_len = content_length_or_zero(head)
         if method == "POST" {
-            // Wait until the full JSON body has arrived before dispatching.
-            let body_start = split + 4
-            // Saturating comparison: body_start + content_len could
-            // overflow for a hostile Content-Length header.
-            let body_avail = if text.len() > body_start { text.len() - body_start } else { 0 }
-            if body_avail < content_len {
-                return
+            // Framing before auth/dispatch: see admin_body_ready.
+            let content_len = match admin_body_ready(mut conns, idx, head, text, split, max_body) {
+                .Some(v) => v,
+                .None => return,
             }
+            let body_start = split + 4
             let app_id = match header_value(head, "app-id") {
                 .Some(v) => Option.Some(v),
                 .None => query_param(target, "app_id"),
@@ -664,7 +703,7 @@ priv fn http_strip_header_ctl(value: str) -> str {
 }
 
 priv fn http_reason(status: u64) -> str {
-    if status == 200 { "OK" } else if status == 400 { "Bad Request" } else if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else if status == 411 { "Length Required" } else if status == 413 { "Payload Too Large" } else if status == 500 { "Internal Server Error" } else if status == 503 { "Service Unavailable" } else { "Error" }
+    if status == 200 { "OK" } else if status == 400 { "Bad Request" } else if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else if status == 411 { "Length Required" } else if status == 413 { "Payload Too Large" } else if status == 500 { "Internal Server Error" } else if status == 503 { "Service Unavailable" } else { "Bad Request" }
 }
 
 priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
@@ -853,7 +892,7 @@ priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: 
 }
 
 priv fn queue_http(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
-    let reason = if status == 200 { "OK" } else if status == 404 { "Not Found" } else { "Bad Request" }
+    let reason = http_reason(status)
     let out = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: text/plain\r\nContent-Length: ")
     out.push_str(u64_text(body.len()))
@@ -864,11 +903,6 @@ priv fn queue_http(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
 
 // JSON variant of queue_http for the admin API responses is defined above
 // (queue_http_json); the storage routes share it.
-
-priv fn content_length_or_zero(head: str) -> u64 {
-    let v = header_value(head, "content-length") ?? return 0
-    std.num.parse_u64(v) catch { _ => 0 }
-}
 
 // "Authorization: Bearer <token>" - the scheme must match exactly.
 priv fn bearer_token(head: str) -> Option<str> {
