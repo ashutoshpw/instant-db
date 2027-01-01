@@ -287,6 +287,127 @@ pub fn RoomRegistry.disconnect(mut r: RoomRegistry, app_id: str, session_id: str
     changes
 }
 
+/// Enumerates a session's room ids from its membership list. Cross-process
+/// disconnect fan-out needs this snapshot BEFORE removal: `disconnect` omits
+/// rooms that empty locally, but remote processes may still hold members in
+/// them, so each such room must still emit a disconnect envelope.
+pub fn RoomRegistry.rooms_of_session(r: RoomRegistry, app_id: str, session_id: str) -> Vec<str> {
+    let sess_key = scoped_key(app_id, session_id)
+    match r.memberships.lookup(sess_key) {
+        .Some(rooms) => rooms
+        .None => []
+    }
+}
+
+// Cross-process shadow applies (spec phase3-rooms-fanout): a receiver mirrors
+// a remote process's room state in the same registry. Shadow applies bypass
+// the capacity guards the origin already enforced when it accepted the client
+// op (RoomFull / TooManyRooms / TooManyRoomsPerSession) but enforce the
+// identifier/size bounds — a bound failure drops the envelope silently. Shadow
+// members share the same budget as local members (one source of truth), and
+// nothing here is persisted.
+
+priv fn shadow_membership_add(mut r: RoomRegistry, app_id: str, session_id: str, room_id: str) {
+    let sess_key = scoped_key(app_id, session_id)
+    let session_rooms = match r.memberships.lookup(sess_key.clone()) {
+        .Some(found) => found
+        .None => []
+    }
+    if !session_rooms.contains(room_id) {
+        session_rooms.push(room_id.clone())
+        r.memberships.insert(sess_key, session_rooms)
+    }
+}
+
+priv fn shadow_member_remove(mut r: RoomRegistry, app_id: str, session_id: str, room_id: str) fails { RoomError } {
+    validate_room_id(room_id)?
+    let sess_key = scoped_key(app_id, session_id)
+    let session_rooms = match r.memberships.lookup(sess_key.clone()) {
+        .Some(found) => found
+        .None => return
+    }
+    let kept: Vec<str> = []
+    for rid in session_rooms {
+        if rid != room_id {
+            kept.push(rid.clone())
+        }
+    }
+    if kept.len() == 0 {
+        r.memberships.remove(sess_key)
+    } else {
+        r.memberships.insert(sess_key, kept)
+    }
+    let room_key = scoped_key(app_id, room_id)
+    let room = match r.rooms.lookup(room_key.clone()) {
+        .Some(found) => found
+        .None => return
+    }
+    room.members.remove(session_id)
+    if room.members.len() == 0 {
+        r.rooms.remove(room_key)
+        return
+    }
+    r.rooms.insert(room_key, room)
+}
+
+/// Shadow-apply of a remote join-room: idempotent — a rejoin keeps the
+/// member's existing presence data, mirroring the local join.
+pub fn RoomRegistry.shadow_join(mut r: RoomRegistry, app_id: str, session_id: str, room_id: str, data: Option<std.json.Value>) fails { RoomError } {
+    validate_room_id(room_id)?
+    let normalized = match data {
+        .Some(v) => if v.is_null() { empty_object() } else { v.clone() }
+        .None => empty_object()
+    }
+    validate_payload(normalized.clone())?
+    let room_key = scoped_key(app_id, room_id)
+    let room = match r.rooms.lookup(room_key.clone()) {
+        .Some(found) => found
+        .None => Room.new(app_id, room_id)
+    }
+    if room.members.contains(session_id) {
+        r.rooms.insert(room_key, room)
+        return
+    }
+    room.members.insert(session_id.clone(), Presence {
+        session_id: session_id.clone(),
+        data: normalized,
+        instance_id: "dev",
+    })
+    r.rooms.insert(room_key, room)
+    shadow_membership_add(mut r, app_id, session_id, room_id)
+}
+
+/// Shadow-apply of a remote leave-room (and of disconnect, which removes only
+/// from the envelope's room): drops the membership and the member; an emptied
+/// room is removed like the local leave.
+pub fn RoomRegistry.shadow_leave(mut r: RoomRegistry, app_id: str, session_id: str, room_id: str) fails { RoomError } {
+    shadow_member_remove(mut r, app_id, session_id, room_id)?
+}
+
+/// Shadow-apply of a remote set-presence: upserts data and creates the member
+/// if absent (heals a missed join envelope — envelopes are process-to-process
+/// internal traffic, so the client-facing NotInRoom guard does not apply).
+pub fn RoomRegistry.shadow_set_presence(mut r: RoomRegistry, app_id: str, session_id: str, room_id: str, data: std.json.Value) fails { RoomError } {
+    validate_room_id(room_id)?
+    validate_payload(data.clone())?
+    let room_key = scoped_key(app_id, room_id)
+    let room = match r.rooms.lookup(room_key.clone()) {
+        .Some(found) => found
+        .None => Room.new(app_id, room_id)
+    }
+    let instance = match room.members.lookup(session_id.clone()) {
+        .Some(member) => member.instance_id
+        .None => "dev".clone(),
+    }
+    room.members.insert(session_id.clone(), Presence {
+        session_id: session_id.clone(),
+        data: data.clone(),
+        instance_id: instance,
+    })
+    r.rooms.insert(room_key, room)
+    shadow_membership_add(mut r, app_id, session_id, room_id)
+}
+
 pub fn RoomRegistry.members_of_room(r: RoomRegistry, app_id: str, room_id: str) -> Vec<str> {
     let room_key = scoped_key(app_id, room_id)
     match r.rooms.lookup(room_key) {

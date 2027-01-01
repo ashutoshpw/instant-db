@@ -160,7 +160,7 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
         // non-blocking drain beside tls_sweep; self/invalid drops; reload +
         // replay for cross-origin refreshes; reconnect with capped backoff.
         scaling_notify_tick(mut notify, scaling_env, notify_url.clone(), mut notify_backoff_ms, mut notify_next_retry_ms, mut store, mut conns, mut storage)?
-        flush_and_reap(mut poller, mut store, mut conns, mut sides)?
+        flush_and_reap(mut poller, mut store, mut conns, mut sides, mut notify, scaling_env)?
     }
 }
 
@@ -823,6 +823,14 @@ priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: ht
         }
         .None => {}
     }
+    // Room ops (spec phase3-rooms-fanout): same ordering — every local queue
+    // (replies, peer fan-out) already happened above, so the best-effort room
+    // NOTIFY can never delay or fail the client-visible path. With the
+    // channel unset this is a complete no-op (R1).
+    match result.room_event {
+        .Some(ev) => scaling_notify_emit_room(mut notify, scaling_env, ev)
+        .None => {}
+    }
 }
 
 priv fn deliver_peer_message(mut conns: Vec<Conn>, sender_idx: u64, msg: PeerMessage) {
@@ -873,7 +881,7 @@ priv fn write_conn(mut conns: Vec<Conn>, idx: u64) needs { std.os.Libc } fails {
     drop_prefix(mut conns[idx].outbuf, n)
 }
 
-priv fn cleanup_closed_rooms(mut store: Store, mut conns: Vec<Conn>, idx: u64) {
+priv fn cleanup_closed_rooms(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.sys.Net, std.sys.Poll } {
     if conns[idx].cleaned {
         return
     }
@@ -883,6 +891,11 @@ priv fn cleanup_closed_rooms(mut store: Store, mut conns: Vec<Conn>, idx: u64) {
     }
     let app_id = conns[idx].session.app_id.clone()
     let session_id = conns[idx].session.id.clone()
+    // Snapshot the session's rooms BEFORE removal (contract §3): the disconnect
+    // envelopes below must cover every room, including rooms that empty locally
+    // and therefore vanish from `changes` — a remote process may still hold
+    // members in them.
+    let was_in = store.rooms.rooms_of_session(app_id.clone(), session_id.clone())
     let changes = store.rooms.disconnect(app_id.clone(), session_id)
     let ci: u64 = 0
     while ci < changes.len() {
@@ -909,13 +922,28 @@ priv fn cleanup_closed_rooms(mut store: Store, mut conns: Vec<Conn>, idx: u64) {
         }
         ci += 1
     }
+    // Cross-process disconnect fan-out (spec phase3-rooms-fanout §3): one
+    // envelope per pre-removal room, best-effort, after the local fan-out
+    // above. With the channel unset this is a no-op (R1).
+    let ri: u64 = 0
+    while ri < was_in.len() {
+        scaling_notify_emit_room(mut notify, scaling_env, RoomEvent {
+            app_id: app_id.clone(),
+            room_id: was_in[ri].clone(),
+            session_id: session_id.clone(),
+            op: "disconnect",
+            topic: Option.None<str>,
+            data: Option.None<std.json.Value>,
+        })
+        ri += 1
+    }
 }
 
-priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>) needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
     let c: u64 = 0
     while c < conns.len() {
         if conns[c].closed && !conns[c].cleaned {
-            cleanup_closed_rooms(mut store, mut conns, c)
+            cleanup_closed_rooms(mut store, mut conns, c, mut notify, scaling_env)
         }
         c += 1
     }

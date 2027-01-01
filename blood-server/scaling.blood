@@ -88,6 +88,219 @@ pub fn scaling_parse_payload(payload: str, self_origin: str) -> Option<ScalingRe
     Option.Some(ScalingRefresh { app_id: app_id, origin: origin })
 }
 
+/// Extracts just the envelope kind ("refresh" or "room") so the tick can
+/// dispatch to the right parser before full validation; anything unparsable
+/// is dropped by the callers as an invalid payload (contract §4).
+priv fn scaling_payload_kind(payload: str) -> Option<str> {
+    let parsed = std.json.Value.parse(payload) ?? std.json.Value.Null
+    if !parsed.is_object() { return Option.None<str> }
+    json_str_field(parsed, "kind")
+}
+
+// ---- Cross-process rooms/presence fan-out (spec phase3-rooms-fanout) ----
+
+/// A local room op worth fanning out cross-process: filled by the room
+/// handlers after replies and local peer fan-out are queued, turned into the
+/// NOTIFY envelope by scaling_notify_emit_room. `topic` is set only for
+/// client-broadcast; `data` only for join-room / set-presence /
+/// client-broadcast (None on leave-room / disconnect).
+pub struct RoomEvent {
+    pub app_id: str,
+    pub room_id: str,
+    pub session_id: str,
+    pub op: str,
+    pub topic: Option<str>,
+    pub data: Option<std.json.Value>,
+}
+
+priv fn scaling_room_op_valid(op: str) -> bool {
+    op == "join-room" || op == "leave-room" || op == "set-presence"
+        || op == "client-broadcast" || op == "disconnect"
+}
+
+priv fn scaling_room_op_wants_data(op: str) -> bool {
+    op == "join-room" || op == "set-presence" || op == "client-broadcast"
+}
+
+priv fn scaling_room_op_wants_topic(op: str) -> bool {
+    op == "client-broadcast"
+}
+
+/// Strict per-op envelope field counts (contract §0): receivers reject any
+/// other count, mirroring the refresh parser's 4-field guard.
+priv fn scaling_room_field_count(op: str) -> u64 {
+    if op == "join-room" { return 8 }
+    if op == "leave-room" { return 7 }
+    if op == "set-presence" { return 8 }
+    if op == "client-broadcast" { return 9 }
+    7
+}
+
+/// Canonical envelope text (contract §0 field order). `empty_data` re-encodes
+/// the data field as {} for the oversize reduction path; `data_text` is the
+/// canonical `data.encode()` text (or "null").
+priv fn scaling_room_payload(origin: str, app_id: str, room_id: str, session_id: str, op: str, topic: Option<str>, data_text: str, empty_data: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"v\":1,\"kind\":\"room\",\"app_id\":")
+    json_escape_into(mut out, app_id)
+    out.push_str(",\"origin\":")
+    json_escape_into(mut out, origin)
+    out.push_str(",\"room_id\":")
+    json_escape_into(mut out, room_id)
+    out.push_str(",\"session_id\":")
+    json_escape_into(mut out, session_id)
+    out.push_str(",\"op\":")
+    json_escape_into(mut out, op)
+    if scaling_room_op_wants_topic(op) {
+        out.push_str(",\"topic\":")
+        let topic_text = match topic {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        json_escape_into(mut out, topic_text)
+    }
+    if scaling_room_op_wants_data(op) {
+        out.push_str(",\"data\":")
+        if empty_data {
+            out.push_str("{}")
+        } else {
+            out.push_str(data_text)
+        }
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+/// Encodes a room envelope for NOTIFY (contract §0/§2): validates the exact
+/// per-op field set and identifier bounds, then measures the whole payload in
+/// bytes BEFORE emitting. An oversize join-room / set-presence envelope is
+/// re-encoded with `"data":{}` (membership must converge; never truncated,
+/// never dropped). An oversize client-broadcast emits nothing — a reduced
+/// payload would be a wrong event, which is worse than a missed event under
+/// at-most-once NOTIFY.
+pub fn scaling_encode_room(event: RoomEvent, origin: str) -> Option<str> {
+    if !scaling_parse_uuid(event.app_id) { return Option.None<str> }
+    if origin.len() == 0 { return Option.None<str> }
+    if !scaling_room_op_valid(event.op) { return Option.None<str> }
+    if event.room_id.len() == 0 || event.room_id.len() > ROOM_ID_MAX_BYTES { return Option.None<str> }
+    if event.session_id.len() == 0 || event.session_id.len() > ROOM_ID_MAX_BYTES { return Option.None<str> }
+    if scaling_room_op_wants_topic(event.op) {
+        match event.topic {
+            .Some(t) => {
+                if t.len() == 0 || t.len() > ROOM_TOPIC_MAX_BYTES { return Option.None<str> }
+            }
+            .None => return Option.None<str>,
+        }
+    } else {
+        if event.topic is .Some(_) { return Option.None<str> }
+    }
+    let data_text = match event.data {
+        .Some(v) => v.encode(),
+        .None => "null".clone(),
+    }
+    if !scaling_room_op_wants_data(event.op) {
+        if event.data is .Some(_) { return Option.None<str> }
+    }
+    let payload = scaling_room_payload(origin.clone(), event.app_id, event.room_id, event.session_id, event.op, event.topic, data_text, false)
+    let n = std.bytes.of_str(payload).len()
+    if n == 0 { return Option.None<str> }
+    if n <= SCALING_MAX_PAYLOAD { return Option.Some(payload) }
+    if scaling_room_op_wants_data(event.op) && !scaling_room_op_wants_topic(event.op) {
+        let reduced = scaling_room_payload(origin, event.app_id, event.room_id, event.session_id, event.op, event.topic, data_text, true)
+        let rn = std.bytes.of_str(reduced).len()
+        if rn == 0 || rn > SCALING_MAX_PAYLOAD { return Option.None<str> }
+        return Option.Some(reduced)
+    }
+    Option.None<str>
+}
+
+/// Parsed, validated room envelope (contract §0): strict per-op field sets,
+/// canonical app_id, nonempty origin (self-echo dropped by the caller's
+/// self_origin), identifier/topic bounds, data only on data ops.
+pub struct ScalingRoomEnvelope {
+    pub app_id: str,
+    pub origin: str,
+    pub room_id: str,
+    pub session_id: str,
+    pub op: str,
+    pub topic: Option<str>,
+    pub data: Option<std.json.Value>,
+}
+
+pub fn scaling_parse_room(payload: str, self_origin: str) -> Option<ScalingRoomEnvelope> {
+    if payload.len() == 0 { return Option.None<ScalingRoomEnvelope> }
+    if std.bytes.of_str(payload).len() > SCALING_MAX_PAYLOAD { return Option.None<ScalingRoomEnvelope> }
+    let parsed = std.json.Value.parse(payload) ?? std.json.Value.Null
+    if !parsed.is_object() { return Option.None<ScalingRoomEnvelope> }
+    let v = match json_get(parsed.clone(), "v") {
+        .Some(x) => x,
+        .None => return Option.None<ScalingRoomEnvelope>,
+    }
+    if (v.as_i64() ?? 0i64) != 1 { return Option.None<ScalingRoomEnvelope> }
+    let kind = match json_str_field(parsed.clone(), "kind") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRoomEnvelope>,
+    }
+    if kind != "room" { return Option.None<ScalingRoomEnvelope> }
+    let op = match json_str_field(parsed.clone(), "op") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRoomEnvelope>,
+    }
+    if !scaling_room_op_valid(op.clone()) { return Option.None<ScalingRoomEnvelope> }
+    if parsed.len() != scaling_room_field_count(op.clone()) { return Option.None<ScalingRoomEnvelope> }
+    let app_id = match json_str_field(parsed.clone(), "app_id") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRoomEnvelope>,
+    }
+    let origin = match json_str_field(parsed.clone(), "origin") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRoomEnvelope>,
+    }
+    if !scaling_parse_uuid(app_id.clone()) { return Option.None<ScalingRoomEnvelope> }
+    if origin.len() == 0 || origin == self_origin { return Option.None<ScalingRoomEnvelope> }
+    let room_id = match json_str_field(parsed.clone(), "room_id") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRoomEnvelope>,
+    }
+    if room_id.len() == 0 || room_id.len() > ROOM_ID_MAX_BYTES { return Option.None<ScalingRoomEnvelope> }
+    let session_id = match json_str_field(parsed.clone(), "session_id") {
+        .Some(s) => s,
+        .None => return Option.None<ScalingRoomEnvelope>,
+    }
+    if session_id.len() == 0 || session_id.len() > ROOM_ID_MAX_BYTES { return Option.None<ScalingRoomEnvelope> }
+    let topic = if scaling_room_op_wants_topic(op.clone()) {
+        let t = match json_str_field(parsed.clone(), "topic") {
+            .Some(s) => s,
+            .None => return Option.None<ScalingRoomEnvelope>,
+        }
+        if t.len() == 0 || t.len() > ROOM_TOPIC_MAX_BYTES { return Option.None<ScalingRoomEnvelope> }
+        Option.Some(t)
+    } else {
+        match json_get(parsed.clone(), "topic") {
+            .Some(_) => return Option.None<ScalingRoomEnvelope>,
+            .None => {},
+        }
+        Option.None<str>
+    }
+    let data = if scaling_room_op_wants_data(op.clone()) {
+        match json_get(parsed.clone(), "data") {
+            .Some(d) => Option.Some(d),
+            .None => return Option.None<ScalingRoomEnvelope>,
+        }
+    } else {
+        Option.None<std.json.Value>
+    }
+    Option.Some(ScalingRoomEnvelope {
+        app_id: app_id,
+        origin: origin,
+        room_id: room_id,
+        session_id: session_id,
+        op: op,
+        topic: topic,
+        data: data,
+    })
+}
+
 /// Random 16-byte hex origin id (INSTANT_BLOOD_PROCESS_ID default).
 pub fn scaling_random_process_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
     let raw = std.sys.Random.bytes(16)?
@@ -297,6 +510,120 @@ pub fn scaling_notify_emit(mut notify: Option<NotifyConn>, env: Option<ScalingEn
     }
 }
 
+/// Best-effort emit of one room envelope (spec phase3-rooms-fanout §1/§3/§7):
+/// same try/discard/reopen semantics as scaling_notify_emit. Runs after all
+/// local queuing, so a NOTIFY failure never changes or delays the local client
+/// replies and peer fan-out (R2/R3). Oversize handling lives in
+/// scaling_encode_room (§2); failures log nothing (R7: no payload in logs).
+pub fn scaling_notify_emit_room(mut notify: Option<NotifyConn>, env: Option<ScalingEnv>, event: RoomEvent) needs { std.sys.Net, std.sys.Poll } {
+    let e = match env {
+        .None => return,
+        .Some(e) => e,
+    }
+    let payload = match scaling_encode_room(event, e.process_id.clone()) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let held = std.mem.replace(mut notify, Option.None<NotifyConn>)
+    let nc = match move held {
+        .None => return,
+        .Some(nc) => nc,
+    }
+    if NotifyConn.emit(mut nc, payload) {
+        let old = std.mem.replace(mut notify, Option.Some(move nc))
+        match move old {
+            .None => {}
+            .Some(stale) => NotifyConn.close(move stale),
+        }
+    } else {
+        NotifyConn.close(move nc)
+    }
+}
+
+/// Receiver-side shadow apply for one validated room envelope (contract §4):
+/// mutates the local registry bypassing capacity guards but enforcing bounds;
+/// any guard failure fails, and the caller drops the envelope silently.
+priv fn scaling_room_shadow_apply(mut store: Store, envelope: ScalingRoomEnvelope) fails { RoomError } {
+    let op = envelope.op.clone()
+    if op == "join-room" {
+        let data = match envelope.data {
+            .Some(d) => Option.Some(d.clone()),
+            .None => Option.Some(std.json.Value.Null),
+        }
+        store.rooms.shadow_join(envelope.app_id.clone(), envelope.session_id.clone(), envelope.room_id.clone(), data)?
+        return
+    }
+    if op == "set-presence" {
+        let data = match envelope.data {
+            .Some(d) => d.clone(),
+            .None => std.json.Value.Null,
+        }
+        store.rooms.shadow_set_presence(envelope.app_id.clone(), envelope.session_id.clone(), envelope.room_id.clone(), data)?
+        return
+    }
+    // leave-room and disconnect share the remove-from-this-envelope-room-only
+    // semantics; an emptied room is removed like a local leave.
+    store.rooms.shadow_leave(envelope.app_id.clone(), envelope.session_id.clone(), envelope.room_id.clone())?
+}
+
+/// Receiver dispatch for one validated cross-origin room envelope (contract
+/// §4): apply the shadow state to the local registry, then fan out to local
+/// member conns only — the full post-apply room map for membership/presence
+/// changes, `server_broadcast_json` for client-broadcast — always through
+/// queue_text so the per-conn outbuf FIFO is preserved (the #26 streams
+/// invariant). The sender session is excluded exactly like
+/// deliver_peer_message; fan-out is keyed by app_id + room_id and filtered by
+/// session.app_id, so app A envelopes never message app B conns (R6). Shadow
+/// members never match a local conn, so they are naturally skipped.
+pub fn scaling_apply_room_envelope(mut store: Store, mut conns: Vec<Conn>, envelope: ScalingRoomEnvelope) {
+    let app_id = envelope.app_id.clone()
+    let room_id = envelope.room_id.clone()
+    let sender_id = envelope.session_id.clone()
+    if envelope.op == "client-broadcast" {
+        let topic = match envelope.topic {
+            .Some(t) => t,
+            .None => return,
+        }
+        let data = match envelope.data {
+            .Some(d) => d,
+            .None => std.json.Value.Null,
+        }
+        let text = server_broadcast_json(room_id.clone(), topic, sender_id.clone(), data)
+        queue_room_text_to_members(mut store, mut conns, app_id.clone(), room_id.clone(), sender_id.clone(), text)
+        return
+    }
+    let applied: bool = try {
+        scaling_room_shadow_apply(mut store, envelope)?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+    if !applied { return }
+    let refresh = match store.rooms.room_refresh_json(app_id.clone(), room_id.clone()) {
+        .Some(text) => text,
+        .None => return,
+    }
+    queue_room_text_to_members(mut store, mut conns, app_id, room_id, sender_id, refresh)
+}
+
+/// Queues one room text frame to every local conn of that app+room, excluding
+/// the sender session (contract §4) — append at the outbuf tail only.
+priv fn queue_room_text_to_members(mut store: Store, mut conns: Vec<Conn>, app_id: str, room_id: str, sender_id: str, text: str) {
+    let i: u64 = 0
+    while i < conns.len() {
+        if conns[i].upgraded && !conns[i].closed
+            && conns[i].session.app_id == app_id
+            && conns[i].session.id != sender_id
+            && store.rooms.in_room(app_id.clone(), conns[i].session.id.clone(), room_id.clone()) {
+            queue_text(mut conns, i, text.clone())
+        }
+        i += 1
+    }
+}
+
 /// Per-tick listener sweep (R4-R6, R8, R10). Reconnects the listener with
 /// capped backoff when down (re-LISTEN on success, one attempt per backoff
 /// window — no busy spin), then drains up to SCALING_DRAIN_LIMIT notifications
@@ -345,9 +672,21 @@ pub fn scaling_notify_tick(mut notify: Option<NotifyConn>, env: Option<ScalingEn
     let alive = true
     let payloads = NotifyConn.drain(mut nc, SCALING_DRAIN_LIMIT, mut alive)
     for payload in payloads {
-        match scaling_parse_payload(payload, e.process_id.clone()) {
-            .Some(r) => scaling_reload_and_replay(mut store, mut conns, r.app_id, mut storage)
-            .None => {},
+        let kind = scaling_payload_kind(payload)
+        let is_room = match kind {
+            .Some(k) => k == "room",
+            .None => false,
+        }
+        if is_room {
+            match scaling_parse_room(payload, e.process_id.clone()) {
+                .Some(envelope) => scaling_apply_room_envelope(mut store, mut conns, envelope)
+                .None => {},
+            }
+        } else {
+            match scaling_parse_payload(payload, e.process_id.clone()) {
+                .Some(r) => scaling_reload_and_replay(mut store, mut conns, r.app_id, mut storage)
+                .None => {},
+            }
         }
     }
     if alive {
