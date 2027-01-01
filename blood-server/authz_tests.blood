@@ -1,0 +1,272 @@
+namespace instant_blood
+
+// Tests for the pure authz decision core (blood-server/authz.blood).
+// Exactly one @tag("postgres") test: it grounds ownership through the
+// existing instant_users + apps.creator_id tables (no new tables) and checks
+// admin-token binding and scope gates. Everything else is pure.
+
+// ---------------------------------------------------------------------------
+// Construction helpers (fresh values per call — no shared mutable state)
+// ---------------------------------------------------------------------------
+
+fn azt_session_caller(user_id: str) -> Caller {
+    Caller { user_id: user_id.clone(), token_type: TokenType.DashboardSession, scopes: [], bound_app_id: .None }
+}
+
+fn azt_pat_caller(user_id: str, scopes: Vec<str>) -> Caller {
+    Caller { user_id: user_id.clone(), token_type: TokenType.PersonalAccessToken, scopes: scopes.clone(), bound_app_id: .None }
+}
+
+fn azt_oauth_caller(user_id: str, scopes: Vec<str>) -> Caller {
+    Caller { user_id: user_id.clone(), token_type: TokenType.OAuthAccessToken, scopes: scopes.clone(), bound_app_id: .None }
+}
+
+fn azt_admin_token_caller(bound_app_id: str) -> Caller {
+    Caller { user_id: "".clone(), token_type: TokenType.AppAdminToken, scopes: [], bound_app_id: .Some(bound_app_id.clone()) }
+}
+
+fn azt_app(id: str, creator_id: str, org_id: Option<str>) -> AppRef {
+    AppRef { id: id.clone(), creator_id: creator_id.clone(), org_id: org_id.clone() }
+}
+
+fn azt_membership(user_id: str, org_id: str, role: str) -> Membership {
+    Membership { user_id: user_id.clone(), org_id: org_id.clone(), role: role.clone() }
+}
+
+fn azt_expect_allow(d: Decision) {
+    assert d.allowed
+    assert d.denial.is_none()
+}
+
+fn azt_expect_deny(d: Decision, want_status: u64, want_type: str) {
+    assert !d.allowed
+    let den = d.denial.clone()
+    match den {
+        .Some(e) => {
+            assert e.status == want_status
+            assert e.etype == want_type
+        },
+        .None => { assert false },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure matrix tests
+// ---------------------------------------------------------------------------
+
+test "authz matrix decides roles scopes and admin token binding" {
+    let owner = "user-owner".clone()
+    let other = "user-other".clone()
+    let org = "org-1".clone()
+
+    // Role resolution: owner iff creator.
+    let owner_role = resolve_app_role(azt_session_caller(owner.clone()), azt_app("app-a".clone(), owner.clone(), .None), [])
+    assert app_role_rank(owner_role) == 3
+
+    // Org admin and org owner memberships rank as app admin.
+    let org_admin = resolve_app_role(azt_session_caller(other.clone()), azt_app("app-o".clone(), owner.clone(), .Some(org.clone())), [azt_membership(other.clone(), org.clone(), "admin".clone())])
+    assert app_role_rank(org_admin) == 2
+    let org_owner = resolve_app_role(azt_session_caller(other.clone()), azt_app("app-o".clone(), owner.clone(), .Some(org.clone())), [azt_membership(other.clone(), org.clone(), "owner".clone())])
+    assert app_role_rank(org_owner) == 2
+
+    // Per-app collaborator ranks as collaborator.
+    let collab = resolve_app_role(azt_session_caller(other.clone()), azt_app("app-o".clone(), owner.clone(), .Some(org.clone())), [azt_membership(other.clone(), org.clone(), "collaborator".clone())])
+    assert app_role_rank(collab) == 1
+
+    // Org member without the collaborator role is none for app actions.
+    let plain_member = resolve_app_role(azt_session_caller(other.clone()), azt_app("app-o".clone(), owner.clone(), .Some(org.clone())), [azt_membership(other.clone(), org.clone(), "member".clone())])
+    assert app_role_rank(plain_member) == 0
+
+    // Non-members and app-admin tokens (no user identity) resolve to none.
+    let outsider = resolve_app_role(azt_session_caller(other.clone()), azt_app("app-o".clone(), owner.clone(), .Some(org.clone())), [])
+    assert app_role_rank(outsider) == 0
+    let token_caller_role = resolve_app_role(azt_admin_token_caller("app-o".clone()), azt_app("app-o".clone(), owner.clone(), .Some(org.clone())), [])
+    assert app_role_rank(token_caller_role) == 0
+
+    // Collaborators never match on personal apps (org_id is none).
+    let personal_collab = resolve_app_role(azt_session_caller(other.clone()), azt_app("app-p".clone(), owner.clone(), .None), [azt_membership(other.clone(), org.clone(), "collaborator".clone())])
+    assert app_role_rank(personal_collab) == 0
+
+    // Read/list app: owner/admin/collab yes, org non-collab no.
+    azt_expect_allow(decide_read_app(azt_session_caller(owner.clone()), owner_role))
+    azt_expect_allow(decide_read_app(azt_session_caller(other.clone()), org_admin))
+    azt_expect_allow(decide_read_app(azt_session_caller(other.clone()), collab))
+    azt_expect_deny(decide_read_app(azt_session_caller(other.clone()), plain_member), 401, "unauthorized")
+    azt_expect_deny(decide_read_app(azt_session_caller(other.clone()), outsider), 401, "unauthorized")
+
+    // Schema/rules write (and create/rename): collaborator+ with write scope.
+    azt_expect_allow(decide_write_schema_rules(azt_session_caller(owner.clone()), owner_role))
+    azt_expect_allow(decide_write_schema_rules(azt_session_caller(other.clone()), collab))
+    azt_expect_deny(decide_write_schema_rules(azt_session_caller(other.clone()), plain_member), 401, "unauthorized")
+
+    // Regenerate admin token and delete org app: admin+ only.
+    azt_expect_allow(decide_regenerate_admin_token(azt_session_caller(owner.clone()), owner_role))
+    azt_expect_allow(decide_regenerate_admin_token(azt_session_caller(other.clone()), org_admin))
+    azt_expect_deny(decide_regenerate_admin_token(azt_session_caller(other.clone()), collab), 401, "unauthorized")
+    azt_expect_allow(decide_delete_org_app(azt_session_caller(other.clone()), org_admin))
+    azt_expect_deny(decide_delete_org_app(azt_session_caller(other.clone()), collab), 401, "unauthorized")
+    azt_expect_deny(decide_delete_org_app(azt_session_caller(other.clone()), plain_member), 401, "unauthorized")
+
+    // Delete personal app: owner ONLY — admin/collab denied.
+    azt_expect_allow(decide_delete_personal_app(azt_session_caller(owner.clone()), owner_role))
+    azt_expect_deny(decide_delete_personal_app(azt_session_caller(other.clone()), org_admin), 401, "unauthorized")
+    azt_expect_deny(decide_delete_personal_app(azt_session_caller(other.clone()), collab), 401, "unauthorized")
+
+    // Create org app: needs org collaborator+; plain members denied.
+    azt_expect_allow(decide_create_org_app(azt_session_caller(other.clone()), collab))
+    azt_expect_deny(decide_create_org_app(azt_session_caller(other.clone()), plain_member), 401, "unauthorized")
+
+    // PAT/OAuth scope gates: reads need apps/read, writes need apps/write.
+    azt_expect_allow(decide_read_app(azt_pat_caller(owner.clone(), [SCOPE_APPS_READ]), owner_role))
+    azt_expect_deny(decide_read_app(azt_pat_caller(owner.clone(), []), owner_role), 403, "missing-scope")
+    azt_expect_deny(decide_read_app(azt_pat_caller(owner.clone(), [SCOPE_APPS_WRITE]), owner_role), 403, "missing-scope")
+    azt_expect_allow(decide_write_schema_rules(azt_pat_caller(owner.clone(), [SCOPE_APPS_WRITE]), owner_role))
+    azt_expect_deny(decide_write_schema_rules(azt_pat_caller(owner.clone(), [SCOPE_APPS_READ]), owner_role), 403, "missing-scope")
+    azt_expect_allow(decide_write_schema_rules(azt_oauth_caller(other.clone(), [SCOPE_APPS_WRITE, SCOPE_DATA_READ]), collab))
+    azt_expect_deny(decide_delete_personal_app(azt_pat_caller(owner.clone(), [SCOPE_APPS_READ]), owner_role), 403, "missing-scope")
+
+    // Dashboard sessions carry no scopes and are never scope-gated.
+    azt_expect_allow(decide_read_app(azt_session_caller(owner.clone()), owner_role))
+
+    // /superadmin SDK routes: scoped PAT/OAuth only.
+    azt_expect_allow(decide_superadmin_route(azt_pat_caller(owner.clone(), [SCOPE_APPS_READ]), false))
+    azt_expect_allow(decide_superadmin_route(azt_pat_caller(owner.clone(), [SCOPE_APPS_WRITE]), true))
+    azt_expect_deny(decide_superadmin_route(azt_pat_caller(owner.clone(), [SCOPE_APPS_READ]), true), 403, "missing-scope")
+    azt_expect_deny(decide_superadmin_route(azt_session_caller(owner.clone()), false), 401, "unauthorized")
+    azt_expect_deny(decide_superadmin_route(azt_admin_token_caller("app-a".clone()), false), 401, "unauthorized")
+
+    // App-admin token binding: bound to app A, used against app B => deny.
+    let mismatch_opt = admin_token_mismatch("app-a".clone(), "app-b".clone())
+    let mismatch = match mismatch_opt {
+        .Some(e) => e,
+        .None => { assert false; ErrorEnvelope { status: 0, etype: "".clone(), message: "".clone(), hint: .None } },
+    }
+    assert mismatch.status == 400
+    assert mismatch.etype == ADMIN_TOKEN_MISMATCH_TYPE
+    let js = envelope_to_json(mismatch)
+    assert js.contains("\"type\":\"admin-token-mismatch\"")
+    assert js.contains("app-b")
+
+    let binding_a_b = check_admin_token_binding(azt_admin_token_caller("app-a".clone()), "app-b".clone())
+    assert binding_a_b.is_some()
+    let binding_same = check_admin_token_binding(azt_admin_token_caller("app-a".clone()), "app-a".clone())
+    assert binding_same.is_none()
+    let unbound = check_admin_token_binding(azt_admin_token_caller("".clone()), "app-a".clone())
+    assert unbound.is_some()
+    // Non-admin tokens are not subject to binding checks.
+    let session_binding = check_admin_token_binding(azt_session_caller(owner.clone()), "app-b".clone())
+    assert session_binding.is_none()
+    let pat_binding = check_admin_token_binding(azt_pat_caller(owner.clone(), [SCOPE_APPS_READ]), "app-b".clone())
+    assert pat_binding.is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Postgres-grounded test (the single focused @tag("postgres") test)
+// ---------------------------------------------------------------------------
+
+fn azt_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn azt_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn azt_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: azt_database_url() })?
+}
+
+fn azt_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL" },
+    }
+}
+
+fn azt_q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = azt_row_text(row, 0)?
+    }
+    out
+}
+
+fn azt_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn azt_cleanup_all(mut storage: Storage, owner_id: str, app_a: str, app_b: str) needs { std.sys.Net, std.sys.Poll } {
+    let ou = pg.decode_uuid(owner_id) catch { e => return }
+    let aa = pg.decode_uuid(app_a) catch { e => return }
+    let ab = pg.decode_uuid(app_b) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1 OR id=$2", [pg.Param.uuid(aa), pg.Param.uuid(ab)], 8798, .Auto)?; true } catch { _ => false }
+    let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1", [pg.Param.uuid(ou)], 8799, .Auto)?; true } catch { _ => false }
+}
+
+@tag("postgres")
+test "authz grounds ownership in apps.creator_id and binds admin tokens" {
+    provide { std.sys.Host } {
+        let storage = azt_open_storage()?
+        defer Storage.close(move storage)
+
+        let owner_id = azt_new_uuid()?
+        let collab_id = azt_new_uuid()?
+        let app_a = azt_new_uuid()?
+        let app_b = azt_new_uuid()?
+        defer azt_cleanup_all(mut storage, owner_id.clone(), app_a.clone(), app_b.clone())
+
+        let ou = pg.decode_uuid(owner_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let cu = pg.decode_uuid(collab_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let aa = pg.decode_uuid(app_a.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let ab = pg.decode_uuid(app_b.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+
+        let owner_email = "azt-${owner_id}@test.invalid"
+        let collab_email = "azt-${collab_id}@test.invalid"
+        let _ = azt_exec(mut storage, "INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(ou), pg.Param.text(owner_email)], 8701)?
+        let _ = azt_exec(mut storage, "INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(cu), pg.Param.text(collab_email)], 8702)?
+        let _ = azt_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'authz-app-a')", [pg.Param.uuid(aa), pg.Param.uuid(ou)], 8703)?
+        let _ = azt_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'authz-app-b')", [pg.Param.uuid(ab), pg.Param.uuid(ou)], 8704)?
+
+        // Ownership grounds through apps.creator_id (read back from the DB).
+        let creator_db = azt_q_text(mut storage, "SELECT creator_id::text FROM apps WHERE id=$1", [pg.Param.uuid(aa)], 8705)?
+        assert creator_db == owner_id
+        assert creator_db != collab_id
+
+        // Owner may delete the personal app.
+        let owner_role = resolve_app_role(azt_session_caller(owner_id.clone()), azt_app(app_a.clone(), creator_db.clone(), .None), [])
+        assert app_role_rank(owner_role) == 3
+        azt_expect_allow(decide_delete_personal_app(azt_session_caller(owner_id.clone()), owner_role))
+
+        // A collaborator membership on some org does not grant anything on a
+        // personal app: role is none, delete denied.
+        let collab_role = resolve_app_role(azt_session_caller(collab_id.clone()), azt_app(app_a.clone(), creator_db.clone(), .None), [azt_membership(collab_id.clone(), "org-1".clone(), "collaborator".clone())])
+        assert app_role_rank(collab_role) == 0
+        azt_expect_deny(decide_delete_personal_app(azt_session_caller(collab_id.clone()), collab_role), 401, "unauthorized")
+        azt_expect_deny(decide_read_app(azt_session_caller(collab_id.clone()), collab_role), 401, "unauthorized")
+
+        // App-admin token bound to app A used against app B: denied with the
+        // upstream envelope tagged admin-token-mismatch.
+        let mismatch_opt = check_admin_token_binding(azt_admin_token_caller(app_a.clone()), app_b.clone())
+        let mismatch = match mismatch_opt {
+            .Some(e) => e,
+            .None => fail StorageError.Codec { message: "expected admin-token-mismatch envelope for cross-app admin token" },
+        }
+        assert mismatch.status == 400
+        assert mismatch.etype == ADMIN_TOKEN_MISMATCH_TYPE
+        let js = envelope_to_json(mismatch)
+        assert js.contains("\"type\":\"admin-token-mismatch\"")
+        assert js.contains(app_b.clone())
+
+        // The same token against its bound app is not a mismatch, and
+        // non-admin tokens are not subject to binding.
+        let same_app = check_admin_token_binding(azt_admin_token_caller(app_a.clone()), app_a.clone())
+        assert same_app.is_none()
+        let session_binding = check_admin_token_binding(azt_session_caller(owner_id.clone()), app_b.clone())
+        assert session_binding.is_none()
+
+        // PAT with apps/write passes the write-scope check; without it denied.
+        azt_expect_allow(decide_write_schema_rules(azt_pat_caller(owner_id.clone(), [SCOPE_APPS_WRITE]), AppRole.Collaborator))
+        azt_expect_deny(decide_write_schema_rules(azt_pat_caller(owner_id.clone(), []), AppRole.Collaborator), 403, "missing-scope")
+    }
+}
