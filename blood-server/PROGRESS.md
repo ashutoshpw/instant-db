@@ -695,6 +695,51 @@ schema-ops slice 4 (`7d339e08`), rooms (`27b613fe`), rate limit
 scaling (`bdf382d8`). Independent validation (uncached gate, native
 postgres sweep, stock-harness comparison, delivery smoke) pending.
 
+## Dash auth/session slice D1 — console login + session routes (done, `feat/blood-dash-auth-session`, 2027-01-01)
+
+- New routes (upstream `instant/dash/routes.clj` parity, instant-user
+  identity): `POST /dash/auth/send_magic_code` (email coerce
+  trim→lowercase→shape, find-or-create `instant_users`, six-digit code
+  hashed with the existing SHA-256 `hash_magic_code`, delivery through
+  `MagicCodeMail` with the dashboard sender `Instant
+  <verify@dash-pm.instantdb.com>` and upstream copy, response
+  `{"sent":true}`), `POST /dash/auth/verify_magic_code` (upstream shape
+  `{"token":...,"user":{"id","email","created_at"}}`, one-time
+  delete-before-verdict, 10-minute SQL-side expiry), `GET /dash/me`, and
+  `GET /dash` (apps = personal ∪ org apps via `org_members`, orgs with the
+  membership role, `profile:null`, `invites:[]`, `superuser:false`, static
+  `sunset`, no `instant_config_app_id`). Bearer parsing mirrors upstream
+  `string/split` quirks (last case-sensitive `"Bearer "` wins, `"Bearer "`
+  → `""`). Errors use the upstream `wrap-errors` envelopes:
+  `param-missing`/`param-malformed` with `["body" "email"]`-style
+  messages, wrong code 400 `record-not-found`, expired 400
+  `record-expired`, unknown token 401 via the `auth?` upgrade, generic 404
+  on method mismatch.
+- Storage: additive Blood tables `instant_user_refresh_tokens` (session
+  token = row id, plaintext like upstream; user FK with delete cascade)
+  and `instant_user_magic_codes` (hashed code, user FK), provisioned by
+  the catalog-only `dash_ready` probe at both bootstrap sites with
+  fill/fresh DDL. Session tokens are deliberately separate from
+  app-scoped refresh tokens.
+- Deviations (deliberate, recorded in specs/auth.md): dash codes hashed at
+  rest (upstream plaintext); hints carry only `{"record-type": ...}`
+  (upstream echoes the submitted code/email in `:in`/`:original-input`);
+  no `trace-id`; no rate limiting (same #24 blocker); no
+  signup-permission gate (dash signup is unconditional find-or-create like
+  upstream); pinned dashboard sender + empty `X-Instant-App-Id` (dash
+  codes are not app-scoped).
+- Tests (`dash_tests.blood`): hermetic coercion/bearer/render vectors
+  (including `"Bearer A Bearer B"` → `"B"`), PG+Memory round trip with
+  exact envelope compares and replay, `/dash/me` + `/dash` exact bodies,
+  method-mismatch 404s, body-param errors, PG apps/orgs surface via
+  `create_org`/`add_org_member`/`create_org_app`, PG hash-at-rest +
+  11-minute backdated expiry + short-code NotFound, and PG Spool delivery
+  scanned by recipient out of the shared lane outbox. Full suite
+  (in-memory dev server on the lane port): 179/179.
+- Not implemented (out of slice): remaining `/dash/*` routes (profiles,
+  apps CRUD, schema/rules, backups, orgs CRUD, invites, CLI tickets), D2
+  runtime Bearer→Caller PAT/OAuth, superuser flag, CORS.
+
 ## Queued follow-up pieces
 
 - **Org dashboard routes** (unblocked by the org schema slice): build the

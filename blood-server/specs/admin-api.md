@@ -47,6 +47,8 @@ The upstream Clojure routes below are JSON APIs consumed by the Next dashboard. 
 - `POST /dash/apps/:app_id/rename`: rename payload; `POST .../status` changes status; `DELETE /dash/apps/:app_id` marks deletion; `POST .../clear` clears app data.
 - `POST /dash/apps/:app_id/tokens`: `{admin-token: <uuid>}` regenerates the app admin token.
 
+Blood status (slice D1, `feat/blood-dash-auth-session`, 2027-01-01): `POST /dash/auth/send_magic_code`, `POST /dash/auth/verify_magic_code`, `GET /dash/me`, and `GET /dash` are implemented in `blood-server/auth.blood` + `blood-server/server.blood` with instant-user session tokens stored in Blood's `instant_user_refresh_tokens` / `instant_user_magic_codes` (shapes and recorded deviations in `specs/auth.md`). All other `/dash/*` routes remain unimplemented.
+
 **Schema and rules**
 
 - `POST /dash/apps/:app_id/schema/push/plan`: `{schema, check_types?, supports_background_updates?}` -> schema plan.
