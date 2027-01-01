@@ -151,6 +151,7 @@ pub fn is_system_catalog_attr_id(id: str) -> bool {
     || id == SYSTEM_USERS_EMAIL_ATTR
     || id == SYSTEM_USERS_TYPE_ATTR
     || id == SYSTEM_USERS_IMAGE_URL_ATTR
+    || id == SYSTEM_USERS_LINKED_PRIMARY_USER_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_ID_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_USER_ATTR

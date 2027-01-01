@@ -399,6 +399,40 @@ pub fn upgrade_guest_with_email(mut storage: Storage, app_id: str, guest_id: str
     true
 }
 
+// Guest linking during magic-code verification when the email user already
+// exists (upstream app-user-model/link-guest): the guest entity gains a
+// $users.linkedPrimaryUser ref triple pointing at the primary user, so the
+// client's guest session can ride along. The guest's own data and tokens are
+// left untouched. Documented simplification: upstream writes this through its
+// transact layer (replacing any prior link); blood uses ON CONFLICT DO
+// NOTHING so a re-verify keeps the first link. Returns false on database
+// errors.
+pub fn link_guest(mut storage: Storage, app_id: str, primary_user_id: str, guest_user_id: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let pid = match auth_uuid_param(primary_user_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let gid = match auth_uuid_param(guest_user_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let attr_deletion = if auth_has_column(mut storage, "attrs", "deletion_marked_at") { " AND a.deletion_marked_at IS NULL" } else { "" }
+    let sql = "INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,$3::uuid,a.id,to_jsonb($2::uuid::text),md5(to_jsonb($2::uuid::text)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM attrs a WHERE a.id='${SYSTEM_USERS_LINKED_PRIMARY_USER_ATTR}'::uuid${attr_deletion} ON CONFLICT DO NOTHING"
+    let _ = storage.conn.exec(
+        sql,
+        [pg.Param.uuid(aid), pg.Param.uuid(pid), pg.Param.uuid(gid)],
+        646,
+        .Auto,
+    ) catch {
+        _ => return false,
+    }
+    true
+}
+
 // Fresh app-user refresh token (upstream app-user-refresh-token-model
 // create!): only the hash reaches storage; the raw token is returned once.
 pub fn new_refresh_token_for_user(mut storage: Storage, app_id: str, user_id: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {

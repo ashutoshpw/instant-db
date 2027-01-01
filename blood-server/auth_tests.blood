@@ -230,15 +230,15 @@ test "postgres admin magic code routes create verify and reject bad input" {
         let create_body = "{\"email\":\"${email}\"}"
 
         // Missing admin token is rejected.
-        let no_auth = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.None<str>, Option.Some(app_id.clone()), create_body.clone())
+        let no_auth = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.None<str>, Option.Some(app_id.clone()), Option.None<str>, create_body.clone())
         assert no_auth.status == 401 || no_auth.status == 403
 
         // A token that is not registered for this app is rejected.
-        let wrong_auth = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}x".clone()), Option.Some(app_id.clone()), create_body.clone())
+        let wrong_auth = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}x".clone()), Option.Some(app_id.clone()), Option.None<str>, create_body.clone())
         assert wrong_auth.status == 403
 
         // Creating a one-time magic code returns the plaintext code once.
-        let created = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), create_body.clone())
+        let created = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, create_body.clone())
         assert created.status == 200
         let parsed_create = std.json.Value.parse(created.body.clone()) catch { _ => fail StorageError.Codec { message: "create response was not JSON" } }
         let code = match json_str_field(parsed_create, "code") {
@@ -263,14 +263,14 @@ test "postgres admin magic code routes create verify and reject bad input" {
 
         // Verifying with a guaranteed-wrong code is a 400 and burns nothing.
         let wrong_code = if code == "000000" { "000001".clone() } else { "000000".clone() }
-        let rejected = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), "{\"email\":\"${email}\",\"code\":\"${wrong_code}\"}".clone())
+        let rejected = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"${email}\",\"code\":\"${wrong_code}\"}".clone())
         assert rejected.status == 400
         let still_there = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_uuid)], 621)?
         assert still_there == "1"
 
         // Verifying the issued code creates the user and a refresh token.
         let ok_body = "{\"email\":\"${email}\",\"code\":\"${code}\"}"
-        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), ok_body.clone())
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, ok_body.clone())
         assert verified.status == 200
         let parsed_verify = std.json.Value.parse(verified.body.clone()) catch { _ => fail StorageError.Codec { message: "verify response was not JSON" } }
         assert json_bool_field(parsed_verify.clone(), "created", false)
@@ -295,11 +295,118 @@ test "postgres admin magic code routes create verify and reject bad input" {
         }
 
         // Replaying the same code fails: codes are one-time.
-        let replay = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), ok_body.clone())
+        let replay = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, ok_body.clone())
         assert replay.status == 400
 
         // Malformed email is a 400 on the create route.
-        let bad_email = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), "{\"email\":\"not-an-email\"}".clone())
+        let bad_email = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"not-an-email\"}".clone())
         assert bad_email.status == 400
+
+        // Query-parameter parsing: URL decoding, duplicates (first wins),
+        // and absence.
+        assert query_param("/admin/magic_code?app_id=${app_id}".clone(), "app_id") == Option.Some(app_id.clone())
+        assert query_param("/admin/magic_code?other=1&app_id=${app_id}&x=2".clone(), "app_id") == Option.Some(app_id.clone())
+        assert query_param("/admin/magic_code?app_id=zzz&app_id=${app_id}".clone(), "app_id") == Option.Some("zzz".clone())
+        assert query_param("/admin/magic_code?app_id=%41%42%2b%20x".clone(), "app_id") == Option.Some("AB+ x".clone())
+        assert query_param("/admin/magic_code".clone(), "app_id").is_none()
+        assert query_param("/admin/magic_code?".clone(), "app_id").is_none()
+        assert query_param("/admin/magic_code?app_id=%4".clone(), "app_id").is_none()
+
+        // A second app proves tenant binding: admin tokens are app-scoped.
+        let app_b = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_b.clone())
+        auth_t_create_app(mut storage, app_b.clone())?
+        let admin_token_b = auth_t_new_uuid()?
+        let app_b_uuid = pg.decode_uuid(app_b.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let token_b_uuid = pg.decode_uuid(admin_token_b.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = auth_t_exec(mut storage, "INSERT INTO app_admin_tokens(token,app_id) VALUES($1,$2)", [pg.Param.uuid(token_b_uuid), pg.Param.uuid(app_b_uuid)], 617)?
+
+        // Query-param fallback: stock admin SDK calls that pass ?app_id=
+        // authorize without the app-id header.
+        let query_body = "{\"email\":\"query-user@example.com\"}"
+        let via_query = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.None<str>, Option.Some(app_id.clone()), query_body.clone())
+        assert via_query.status == 200
+        let query_email_count = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND value=to_jsonb('query-user@example.com'::text) AND NOT deletion", [pg.Param.uuid(app_uuid)], 623)?
+        assert query_email_count == "1"
+
+        // Header precedence: with both sources present, the header app wins,
+        // so the code lands in app A and never in app B.
+        let prec_body = "{\"email\":\"prec-user@example.com\"}"
+        let precedence = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.Some(app_b.clone()), prec_body.clone())
+        assert precedence.status == 200
+        let prec_in_a = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND value=to_jsonb('prec-user@example.com'::text) AND NOT deletion", [pg.Param.uuid(app_uuid)], 623)?
+        assert prec_in_a == "1"
+        let prec_in_b = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND value=to_jsonb('prec-user@example.com'::text) AND NOT deletion", [pg.Param.uuid(app_b_uuid)], 623)?
+        assert prec_in_b == "0"
+
+        // Tenant binding: app A's token must be rejected when the app id
+        // resolves to app B via either the header or the query.
+        let wrong_header = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_b.clone()), Option.None<str>, prec_body.clone())
+        assert wrong_header.status == 403
+        let wrong_query = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.None<str>, Option.Some(app_b.clone()), prec_body.clone())
+        assert wrong_query.status == 403
+
+        // A non-UUID app id from either source is the same error shape as a
+        // missing app id.
+        let bad_uuid_query = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.None<str>, Option.Some("not-a-uuid".clone()), prec_body.clone())
+        assert bad_uuid_query.status == 400
+        assert bad_uuid_query.body.contains("missing app id")
+        let bad_uuid_header = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some("not-a-uuid".clone()), Option.None<str>, prec_body.clone())
+        assert bad_uuid_header.status == 400
+        assert bad_uuid_header.body.contains("missing app id")
+
+        // Guest linking parity (upstream link-guest): verifying with a valid
+        // guest refresh token when the email user already exists links the
+        // guest to the existing user instead of ignoring the guest.
+        let link_email = "existing-user@example.com"
+        let guest_id = auth_t_new_uuid()?
+        let guest_token = auth_t_new_uuid()?
+        assert create_app_user(mut storage, app_id.clone(), guest_id.clone(), .None, "guest".clone(), .None)
+        assert create_refresh_token(mut storage, app_id.clone(), guest_id.clone(), guest_token.clone()).is_some()
+        let primary_id = auth_t_new_uuid()?
+        assert create_app_user(mut storage, app_id.clone(), primary_id.clone(), Option.Some(link_email.clone()), "user".clone(), .None)
+        let link_created = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"${link_email}\"}".clone())
+        assert link_created.status == 200
+        let parsed_link_create = std.json.Value.parse(link_created.body.clone()) catch { _ => fail StorageError.Codec { message: "link create response was not JSON" } }
+        let link_code = match json_str_field(parsed_link_create, "code") {
+            .Some(c) => c,
+            .None => fail StorageError.Codec { message: "link create response missing code" },
+        }
+        let link_verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"${link_email}\",\"code\":\"${link_code}\",\"refresh-token\":\"${guest_token}\"}".clone())
+        assert link_verified.status == 200
+        let parsed_link = std.json.Value.parse(link_verified.body.clone()) catch { _ => fail StorageError.Codec { message: "link verify response was not JSON" } }
+        assert !json_bool_field(parsed_link.clone(), "created", false)
+        let link_user = match json_get(parsed_link.clone(), "user") {
+            .Some(u) => u,
+            .None => fail StorageError.Codec { message: "link verify response missing user" },
+        }
+        let link_user_id = match json_str_field(link_user.clone(), "id") {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "link verify response missing user id" },
+        }
+        assert link_user_id == primary_id
+        let link_user_email = match json_str_field(link_user.clone(), "email") {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "link verify response missing email" },
+        }
+        assert link_user_email == link_email
+        // The guest is now linked to the primary user via linkedPrimaryUser.
+        let guest_uuid = pg.decode_uuid(guest_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let link_value = auth_t_q_text(mut storage, "SELECT value #>> '{}' FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id='${SYSTEM_USERS_LINKED_PRIMARY_USER_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_uuid), pg.Param.uuid(guest_uuid)], 624)?
+        assert link_value == primary_id
+        // The fresh refresh token in the response resolves to the primary.
+        let link_refresh = match json_str_field(link_user.clone(), "refresh_token") {
+            .Some(t) => t,
+            .None => fail StorageError.Codec { message: "link verify response missing refresh_token" },
+        }
+        match resolve_refresh_token(mut storage, app_id.clone(), link_refresh.clone()) {
+            .Some(u) => assert u.id == primary_id,
+            .None => fail StorageError.Codec { message: "linked verify refresh token did not resolve" },
+        }
+        // The guest's own refresh token still resolves to the guest entity.
+        match resolve_refresh_token(mut storage, app_id.clone(), guest_token.clone()) {
+            .Some(u) => assert u.id == guest_id,
+            .None => fail StorageError.Codec { message: "guest refresh token should still resolve" },
+        }
     }
 }

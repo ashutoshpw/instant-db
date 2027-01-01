@@ -888,7 +888,7 @@ test "postgres init and queries hide system refresh token attrs and triples" {
         let reply = prt_json(res.replies[0].clone())
         let attrs = json_get(reply, "attrs") ?? std.json.Value.Null
         assert attrs.is_array()
-        assert attrs.len() == 4
+        assert attrs.len() == 5
         let saw_users_email = false
         let i: u64 = 0
         while i < attrs.len() {
