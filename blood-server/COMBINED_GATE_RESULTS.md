@@ -2025,3 +2025,33 @@ migrations + seeded app/token, port 8940):
   M7: #24/#25 open; #25 stacked on #16; 12-reader 14 MB peak FD 24→12.
 - No landing, deployment or schedule action; all PR merges await user
   approval; Blood 0.0.26 preserved.
+
+### 19:52 UTC — org fix published at `ca27f5a0`; fresh independent recheck registered
+
+- Org fix `2203dcb4` COMPLETE and pushed fast-forward on
+  `feat/blood-org-schema` (`25270187..ca27f5a0`, two linear commits
+  `640fa45d` fix+tests, `ca27f5a0` restore message + PROGRESS, 5 files
+  +295/−6, clean worktree, no PR/merge). Report
+  `/tmp/opencode/orgfix-20270101/report.md`. Writer receipts (NOT yet
+  independently accepted): fix gates both `catalog_ready` twins on
+  `orgs_ready` and catalog-guards both `ALTER TABLE apps`; focused new
+  tests 2/2 (old-head negative control fails both, raw-psql 40P01 5/6 and
+  3/4); full uncached gate 156/156 + live/restart on port 8950; repo-wide
+  native sweep 71/71 with owned live server; 4 repeat storms + serial
+  control 2/2 each; binary 2,879,424 B sha256
+  `9c761fd9429981a121904f692f004ed6534d6728c2244f15d2a5cd5dcfc23a93`;
+  teardown clean. `25270187` remains NO-GO/rejected.
+- **Fresh exact-head independent reviewer launched `69dc4340-8c85-4236-b5df-8d7a26522ef9`**
+  (review, async, target `opencode/aistack/coding-go`), detached worktree
+  `review/orgfix-ca27f5a0` at `ca27f5a0`, fence port 8956 + DB prefix
+  `instant_blood_gate_orgfixreview_*`, report `/tmp/opencode/orgfix-review-20270101/`.
+  Brief: own diff audit (cycle-freedom on both migrated and pre-org shapes,
+  refusal checks intact, test quality), own uncached focused repeats +
+  serial control, old-head negative control, full gate 156/156, native
+  sweep 71/71 with owned live server, independent binary sha, teardown.
+  Not relying on writer receipts. `25270187` stays NO-GO until verdict.
+- Still in flight (no poll): org-fix recheck `69dc4340`, slice-4 review
+  `296a7f8c`, auth delivery follow-up `a9270e84`. Composition of
+  base `66360a5f` + org-fixed + sops `b26d732c` remains blocked pending
+  this recheck. No PR merged/deployed, Blood 0.0.26 preserved, `daec073c`
+  stays excluded while stock gate red, no schedule action.
