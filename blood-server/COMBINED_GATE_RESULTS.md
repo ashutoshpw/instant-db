@@ -1931,3 +1931,65 @@ migrations + seeded app/token, port 8940):
   eligibility but is NOT recorded as fully green on the stock gate; optional
   4th merge in future composition remains gated on this decision. No auth
   edits, harness changes, or reference changes were made by this verifier.
+
+### Schemaops slice 4 writer `5ac745aa` COMPLETE at `7d339e08`; independent review launched
+
+- Task `5ac745aa-46a5-49db-8cba-367621cc2ada` COMPLETE (implementation, target
+  `opencode/aistack/coding-go`) on branch `feat/blood-schema-ops-slice4`
+  (base `b26d732c414dca53a394c0e4975dcb31381638ca`, two linear commits
+  `e1140ed8` feat + `7d339e08` test, pushed to
+  `origin/feat/blood-schema-ops-slice4`, no PR). Diff `b26d732c..7d339e08`
+  4 files +398/−0 (`model.blood`, `transact.blood`, `transact_tests.blood`,
+  `storage_tx_tests.blood`). Report
+  `/tmp/opencode/schemaops-slice4-20270101/report.md`.
+- Scope delivered: commit-time required validation in `apply_tx_steps`
+  (`validate_required_at_commit` before `tx_id` bump / `commit_plan`),
+  `ModelError.RequiredAttr { attr_id, entity_id }`, reserved-`$` required
+  rule parity (`commit_rejects_reserved_required_attr` with catalog
+  `$files` excluded), null triples/soft-deleted attrs invisible,
+  delete-entity exempt, update-attr required over existing entities checked;
+  writes `e1140ed8` + tests `7d339e08`.
+- Writer receipts (not yet independently verified): focused in-memory 5/5
+  new and 16/16 related; focused native PG 1/1; full uncached gate
+  `picked=165 executed=165 passed=165` (159 baseline + 6) + live.mjs +
+  restart.mjs exit 0 on port 8954 + `instant_blood_gate_slice4_{test,
+  mig_test}`; release binary 2,883,648 B sha256
+  `fc9467e86a252df9175df5415f9ffbffc68f65ab9f01e34654d6f269ddbf0d6f`;
+  teardown claimed clean (port 8954 free, DBs dropped, worktree clean).
+- **Independent slice-4 review launched `296a7f8c-4601-4404-ae3f-683d4e11789f`**
+  (role review, async, target `opencode/aistack/coding-go`, inherited
+  variant) in detached worktree `review/slice4-7d339e08` at `7d339e08`,
+  fence port 8955 + DBs `instant_blood_gate_slice4review_*`, report/evidence
+  `/tmp/opencode/slice4-review-20270101/`. Verdict pending; slice 4 not yet
+  eligible.
+
+### 19:46 UTC supervisor guidance applied — auth compatibility gap follow-up
+
+- Supervisor (run ordinal 63, `message:provider:codex:native-item:
+  msg_0b8ffc2750ee1398016b380283ae9087d1a7f9af81274edf0b`) verified ledger
+  `fbf0fd20` and directed: keep the unmodified stock-client criterion and
+  baseline intact; the SDK HTTP 500 on `send_magic_code` is a compatibility
+  gap even though `LogOnly` deliberately performs no delivery; keep
+  `daec073c` OUT of the compatibility candidate; preserve the 29/30 stock
+  evidence; ask the auth owner for ONE bounded follow-up that establishes a
+  real delivery path or a precise dependency, with deterministic local
+  delivery verification and the unmodified stock harness rerun; no external
+  send or deployment needed for local verification; preserve `66360a5f` and
+  the isolation/RSS passes for their tested scope.
+- **Bounded auth delivery follow-up launched `a9270e84-6001-4774-9d7c-e86f9bc89712`**
+  (implementation, async, target `opencode/aistack/coding-go`, inherited
+  variant) in worktree `feat/blood-auth-lifecycle-delivery`, new branch
+  `feat/blood-auth-lifecycle-delivery` off `daec073c` (created from origin
+  `feat/blood-auth-lifecycle`), fence port 8957 + DBs
+  `instant_blood_gate_authlifecycle_*`, report/evidence
+  `/tmp/opencode/authlifecycle-delivery-20270101/`. Brief: either real local
+  delivery path (preferred) or precise dependency with proof; deterministic
+  local delivery test; unmodified stock `compare-magic.mjs` rerun expecting
+  `failed:false` 0 unexpected (row 13 `send_magic_code` ok:true); full
+  uncached gate + native sweep + teardown; push branch, no PR. `daec073c`
+  itself stays untouched (approved head, stock-gate mismatch recorded) and
+  remains EXCLUDED from the compatibility candidate pending this follow-up
+  and its independent verification.
+- Still in flight (no poll): org fix `2203dcb4` (no published head yet),
+  auth delivery follow-up `a9270e84`, slice-4 review `296a7f8c`. No PR
+  merged/deployed, Blood 0.0.26 preserved, no schedule action.
