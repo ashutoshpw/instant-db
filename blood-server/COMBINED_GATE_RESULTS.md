@@ -2963,3 +2963,36 @@ migrations + seeded app/token, port 8940):
 - Ledger was `ab7eeecc` at checkpoint; this section and the 21:49 ACK follow
   in the next ledger commit. No PR merged, no landing, no deployment, no
   compiler/schedule action; cadence 15m.
+
+### 21:53 UTC — Port-lane correction: compose-auth-slice4 writer moved to 8973–8975 (D1 keeps 8970–8972)
+
+- Supervisor flagged that the 21:50 dispatch assigned compose-auth-slice4
+  writer `0fef158d-99a3-4b90-9f91-f7789667d9a1` the same ports 8970–8972
+  already reserved for dashboard D1 writer `0cbafb27-189e-4315-8997-fe60002bc5be`;
+  separate worktrees and DB prefixes do not isolate listening ports on this
+  host.
+- Verified free AND unassigned at 21:52 UTC before reassignment: `ss -ltn`
+  and `ss -lun` showed no listener on 8970–8979; only listeners in 8900–9100
+  were 8966 (slice-5a live smoke pid 26606, owner `79a4a0a2`), 8967/8968
+  (fixture-followup keep-alive confirmation lanes, binary 527c8d98 / 848a6c15
+  via `run-lane.sh`, owner `516a0dd9`), plus unrelated 9001/9027/9068; no
+  ledger assignment existed for 8973–8975.
+- **Updated assignment:** compose-auth-slice4 writer `0fef158d-99a3-4b90-9f91-f7789667d9a1`
+  owns **ports 8973–8975** (was 8970–8972); DB prefix
+  `instant_blood_gate_composeauthslice4_*`, evidence
+  `/tmp/opencode/compose-auth-slice4-20270101/`, worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-compose-auth-slice4`
+  unchanged. D1 writer `0cbafb27` keeps **8970–8972** and
+  `instant_blood_gate_dashd1_*` unchanged.
+- At 21:53 UTC the slice-4 composition worktree was still clean at `848a6c15`
+  (no merge/build/run yet); evidence dir empty; no server attributable to
+  `0fef158d` was running on 8970–8972 or 8973–8975, so nothing was stopped.
+  Reassignment sent to the writer thread
+  (`messageId …thread-send:e410e87d-646f-4b20-be7c-a22d4908e9c2`, steered
+  ordinal 1) instructing it to use only 8973–8975, to stop only its own
+  recorded PID if it had started a server, and to record each run's port.
+- Note: fixture-followup keep-alive confirmation lanes are active on
+  8967–8969 (anchor `527c8d98` keep-alive anchor finished 21:52:17 with port
+  free; candidate `848a6c15` running on 8968 from 21:52:26, pid recorded in
+  its lane watch file). Those remain owned by `516a0dd9`; no other owner
+  should use 8967–8969 until its lane log reports free.
