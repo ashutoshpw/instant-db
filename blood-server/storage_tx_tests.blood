@@ -377,7 +377,7 @@ test "postgres load_app round-trips attrs idents triples and durable tx id" {
         assert snap.app_id == aid
         assert snap.tx_id == result.tx_id
         assert snap.tx_id != 777777
-        assert snap.attrs.len() == 9
+        assert snap.attrs.len() == 12
         assert snap.triples.len() == 2
 
         let saw_title = false
@@ -479,7 +479,7 @@ test "postgres load_app includes system catalog attrs and app triples on them" {
             .Some(s) => s,
             .None => fail StorageError.Codec { message: "expected app snapshot" },
         }
-        assert snap.attrs.len() == 8
+        assert snap.attrs.len() == 11
         let saw_own = false
         let saw_catalog_id = false
         let saw_catalog_email = false
@@ -590,7 +590,7 @@ test "postgres load_app returns none for unknown app and isolates apps" {
         }
         assert snap_a.app_id == aid_a
         assert snap_a.tx_id == tx_a.tx_id
-        assert snap_a.attrs.len() == 8
+        assert snap_a.attrs.len() == 11
         let saw_own_a = false
         for attr in snap_a.attrs {
             if attr.id == attr_a {
@@ -612,7 +612,7 @@ test "postgres load_app returns none for unknown app and isolates apps" {
         }
         assert snap_b.app_id == aid_b
         assert snap_b.tx_id == tx_b.tx_id
-        assert snap_b.attrs.len() == 8
+        assert snap_b.attrs.len() == 11
         let saw_own_b = false
         for attr in snap_b.attrs {
             if attr.id == attr_b {
