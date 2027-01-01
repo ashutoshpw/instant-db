@@ -477,6 +477,13 @@ limit, and upload staging under `TMPDIR`.
 - Tests (`auth_tests.blood`): send→fake→verify round trip with response/Log redaction assertions, wrong-email and cross-app attempts burning nothing, expired-code rejection/consumption, hash-only at rest, and pure layer determinism/redaction tests.
 - Not implemented (blocked): per-`(app-id,email)` send/verify throttling needs the rate-limit integration prerequisite (`1a93fcb4`, #24); runtime `/runtime/auth/*` route parity, guest signup, and OAuth remain pending.
 
+### Auth slice 1 follow-up — real local delivery via `MagicCodeMail.Spool` (done, `feat/blood-auth-lifecycle-delivery`, 2027-01-01)
+
+- Supersedes slice 1's `MagicCodeMail.LogOnly` default: the production default is now `MagicCodeMail.Spool`, a real local delivery path. Delivery means the fully rendered email is written atomically (`std.sys.Fs.write_atomic`: temp file + one rename, no partial reads) as an RFC-822-style message file (`From`/`To`/`Subject`/`X-Instant-App-Id`/`X-Instant-Delivered-At-Ns`/`Content-Type` headers + HTML body) into `BLOOD_MAGIC_MAIL_DIR` when set, otherwise `$TMPDIR/instant-magic-mail-outbox` (same TMPDIR fallback as `restore_upload_dir`). `send_magic_code` returns 200 `{"sent":true}` only when the message file is in place; a failed write keeps the stored code and returns the static 500. No external network or mail server is involved. File names carry `<unix-nanos>-<uuid>-<12-hex of sha256(recipient)>.eml`: neither the recipient address nor the code ever reaches a log line, filename, or HTTP response (success/failure stderr notices are redacted).
+- `MagicCodeMail.LogOnly` stays as the explicit no-delivery opt-out; `MagicCodeMail.Memory` is unchanged for tests. This restores stock `@instantdb/admin` client parity for `db.auth.sendMagicCode` (previously a documented 500-vs-`{hasCode}` delta against the 66360a5f baseline).
+- Tests (`auth_tests.blood`): hermetic Spool unit test (in-memory FS + test env/clock/random/captured stderr: message contents, redacted filenames and notices, second-delivery uniqueness, blocked-outbox failure path) and a postgres end-to-end test (send route under the production default layer delivers exactly one message whose rendered code round-trips through `verify_magic_code`, while neither HTTP response carries the code).
+- Not changed: stock harness/reference expectations (`compare-magic.mjs` row 13 must pass unmodified), throttling blockers, runtime route parity.
+
 ## Queued follow-up pieces
 
 - [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch

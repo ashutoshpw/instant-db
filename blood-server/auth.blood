@@ -530,12 +530,15 @@ fn magic_code_email_vec_clone(xs: [MagicCodeEmail]) -> Vec<MagicCodeEmail> {
     out
 }
 
-// Injectable email delivery. The production default is MagicCodeMail.LogOnly:
-// it performs no network I/O, emits a redacted notice (no recipient, no code),
-// and reports the send as failed so callers never report a delivery that did
-// not happen. Tests provide MagicCodeMail.Memory instead; a real provider
-// (SMTP/Postmark client) is a future layer of this same service.
-pub service MagicCodeMail default MagicCodeMail.LogOnly {
+// Injectable email delivery. The production default is MagicCodeMail.Spool: a
+// real local delivery path. Delivery means the fully rendered email is written
+// atomically as one RFC-822-style message file into the local outbox
+// directory, so self-hosted operators and test harnesses can read delivered
+// mail without any external network or mail server. Tests provide
+// MagicCodeMail.Memory (deterministic in-memory capture) or
+// MagicCodeMail.LogOnly (no-delivery opt-out) instead; a real SMTP/Postmark
+// client would be another layer of this same service.
+pub service MagicCodeMail default MagicCodeMail.Spool {
     // Delivers one rendered email. true = accepted by the delivery layer,
     // false = rejected or not configured.
     fn send(email: MagicCodeEmail) -> bool
@@ -550,6 +553,10 @@ pub service MagicCodeMail.MemoryControl {
     fn clear()
 }
 
+// No-delivery opt-out: performs no network I/O, emits a redacted notice (no
+// recipient, no code), and reports the send as failed so callers never report
+// a delivery that did not happen. Not the default anymore — provide it
+// explicitly to disable the local spool delivery path.
 pub layer MagicCodeMail.LogOnly: MagicCodeMail needs { std.sys.Stdio } {
     fn send(email: MagicCodeEmail) -> bool {
         // Redacted by construction: neither the recipient nor the code may
@@ -577,9 +584,109 @@ pub layer MagicCodeMail.Memory: MagicCodeMail, MagicCodeMail.MemoryControl {
     }
 }
 
+// The local outbox directory for MagicCodeMail.Spool deliveries:
+// BLOOD_MAGIC_MAIL_DIR when set to a non-blank value, otherwise
+// "$TMPDIR/instant-magic-mail-outbox" (same TMPDIR fallback as
+// restore_upload_dir).
+pub fn magic_mail_outbox_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOOD_MAGIC_MAIL_DIR") {
+        .Some(v) => {
+            let trimmed = std.text.trim(v)
+            if trimmed.len() > 0 { trimmed } else { magic_mail_default_outbox_dir() }
+        },
+        .None => magic_mail_default_outbox_dir(),
+    }
+}
+
+fn magic_mail_default_outbox_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.len() > 0 { v } else { "/tmp".clone() },
+        .None => "/tmp".clone(),
+    }
+    std.path.join(base, "instant-magic-mail-outbox")
+}
+
+// Delivered message file name: "<unix-nanos>-<uuid-text>-<12 hex of
+// sha256(recipient)>.eml". The name carries neither the recipient address nor
+// the code, and the uuid keeps same-nanosecond sends apart.
+fn magic_mail_filename(email: MagicCodeEmail, delivered_ns: u64) -> str needs { std.sys.Random } {
+    let name = ""
+    std.text.push_u64(mut name, delivered_ns)
+    name.push("-")
+    match try { std.Uuid.v4()? } {
+        .Ok(id) => name.push(id.text()),
+        .Err(_) => name.push("00000000-0000-4000-8000-000000000000"),
+    }
+    name.push("-")
+    let digest = std.crypto.sha256(std.bytes.of_str(email.to).view_of())
+    let hex = std.enc.hex_32(digest)
+    name.push(hex[0..12])
+    name.push(".eml")
+    name
+}
+
+// The delivered message: RFC-822-style headers followed by the HTML body, so
+// ordinary mail tooling can read spool files. The plaintext code appears only
+// inside Subject/body, exactly as mailed. No RFC-5322 Date header is
+// generated; delivery ordering lives in X-Instant-Delivered-At-Ns and the
+// file mtime.
+fn magic_mail_message_bytes(email: MagicCodeEmail, delivered_ns: u64) -> Vec<u8> {
+    let msg = ""
+    msg.push("From: ${email.from_name} <${email.from_email}>\n")
+    msg.push("To: ${email.to}\n")
+    msg.push("Subject: ${email.subject}\n")
+    msg.push("X-Instant-App-Id: ${email.app_id}\n")
+    msg.push("X-Instant-Delivered-At-Ns: ")
+    std.text.push_u64(mut msg, delivered_ns)
+    msg.push("\n")
+    msg.push("Content-Type: text/html; charset=utf-8\n")
+    msg.push("Content-Transfer-Encoding: 8bit\n")
+    msg.push("\n")
+    msg.push(email.body_html)
+    msg.push("\n")
+    std.bytes.of_str(msg)
+}
+
+// Local file-sink delivery (production default). "Delivered" means the fully
+// rendered message is in place at "<outbox>/<name>.eml", written with one
+// atomic rename (std.sys.Fs.write_atomic), so a reader never observes a
+// partial message. Delivery is local by construction: no network I/O. Notices
+// on both the success and failure path are redacted — neither the recipient
+// nor the code may reach the log.
+pub layer MagicCodeMail.Spool: MagicCodeMail needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn send(email: MagicCodeEmail) -> bool {
+        let dir = magic_mail_outbox_dir()
+        let outcome: Result<str, std.sys.IoError> = try { spool_deliver_to_dir(dir, email)? }
+        match outcome {
+            .Ok(path) => {
+                // Redacted by construction: the path names only the outbox
+                // file; the recipient and the code stay out of the log.
+                std.sys.Stdio.eprintln("magic-code email delivered to ${path} (recipient and code withheld)")
+                true
+            },
+            .Err(_) => {
+                std.sys.Stdio.eprintln("magic-code email delivery failed: local outbox write rejected (recipient and code withheld)")
+                false
+            },
+        }
+    }
+}
+
+// Writes one message file into `dir` (created as needed) and returns the
+// delivered file path. Failure (unusable directory, I/O error) propagates so
+// callers keep honest failure semantics; nothing is ever partially delivered
+// because write_atomic renames a fully written temp file into place.
+pub fn spool_deliver_to_dir(dir: str, email: MagicCodeEmail) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let ns = std.sys.Clock.wall().ns.to_u64()
+    std.sys.Fs.make_dir_all(dir)?
+    let dest = std.path.join(dir, magic_mail_filename(email, ns))
+    std.sys.Fs.write_atomic(dest.clone(), magic_mail_message_bytes(email, ns).view_of())?
+    dest
+}
+
 // Sender identity for the rendered default email (upstream
 // config/app-email-sender). Explicit constants until a provider layer brings
-// its own configuration; the LogOnly default sends nothing.
+// its own configuration; the Spool default mails under this identity.
 pub const MAGIC_CODE_DEFAULT_SENDER_EMAIL: str = "noreply@instantdb.com"
 pub const MAGIC_CODE_DEFAULT_SENDER_NAME: str = "Instant"
 

@@ -612,8 +612,8 @@ test "postgres expired magic code is rejected consumed once and deletes on attem
 }
 
 test "magic code mail layers are deterministic and redact logs" {
-    // LogOnly (production default): performs no delivery, reports failure, and
-    // its stderr notice carries neither the code nor the recipient.
+    // LogOnly (no-delivery opt-out): performs no delivery, reports failure,
+    // and its stderr notice carries neither the code nor the recipient.
     provide { std.sys.Stdio.Capture, MagicCodeMail.LogOnly } {
         let probe = render_magic_code_email("11111111-1111-2222-3333-444444444444".clone(), "secret-user@example.com".clone(), "654321".clone(), "Probe App".clone())
         assert !MagicCodeMail.send(probe)
@@ -661,5 +661,108 @@ test "magic code mail layers are deterministic and redact logs" {
         }
         MagicCodeMail.MemoryControl.clear()
         assert MagicCodeMail.MemoryControl.captured().len() == 0
+    }
+}
+
+test "magic code spool layer delivers atomic local messages and redacts logs" {
+    // Hermetic Spool run: in-memory FS, test env/clock/random, captured
+    // stderr. The outbox directory comes from BLOOD_MAGIC_MAIL_DIR through
+    // the same magic_mail_outbox_dir resolution the server uses.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, MagicCodeMail.Spool } {
+        std.sys.Env.TestControl.set("BLOOD_MAGIC_MAIL_DIR", "/spool-outbox")
+        assert magic_mail_outbox_dir() == "/spool-outbox"
+        let probe = render_magic_code_email("11111111-1111-2222-3333-444444444444".clone(), "spool-user@example.com".clone(), "654321".clone(), "Spool App".clone())
+
+        // First delivery: accepted, exactly one message file, redacted notice.
+        assert MagicCodeMail.send(probe)
+        let dir = magic_mail_outbox_dir()
+        let entries = std.sys.Fs.list(dir)?
+        assert entries.len() == 1
+        let name = match entries.get_view(0) {
+            .Some(e) => e.name.clone(),
+            .None => fail StorageError.Codec { message: "empty outbox listing" },
+        }
+        // The file name carries neither the recipient address nor the code.
+        assert name.ends_with(".eml")
+        assert !name.contains("spool-user")
+        assert !name.contains("654321")
+        let text = std.sys.Fs.read_text(std.path.join(dir, name))?
+        assert text.contains("From: Instant <noreply@instantdb.com>")
+        assert text.contains("To: spool-user@example.com")
+        assert text.contains("Subject: 654321 is your verification code for Spool App")
+        assert text.contains("X-Instant-App-Id: 11111111-1111-2222-3333-444444444444")
+        assert text.contains("Content-Type: text/html; charset=utf-8")
+        assert text.contains("<strong>654321</strong>")
+        let err_text = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert err_text.contains("delivered")
+        assert !err_text.contains("654321")
+        assert !err_text.contains("spool-user@example.com")
+
+        // Second delivery lands as a distinct file (clock advanced so the
+        // unix-nanos name differs deterministically).
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1000000 })
+        let probe2 = render_magic_code_email("11111111-1111-2222-3333-444444444444".clone(), "spool-user@example.com".clone(), "111222".clone(), "Spool App".clone())
+        assert MagicCodeMail.send(probe2)
+        assert std.sys.Fs.list(dir)?.len() == 2
+
+        // Failure: the outbox path is occupied by a file, so no message is
+        // delivered, send reports false, and the notice stays redacted.
+        std.sys.Env.TestControl.set("BLOOD_MAGIC_MAIL_DIR", "/blocker")
+        std.sys.Fs.write("/blocker", std.bytes.of_str("not a directory"))?
+        let probe3 = render_magic_code_email("11111111-1111-2222-3333-444444444444".clone(), "spool-user@example.com".clone(), "999999".clone(), "Spool App".clone())
+        assert !MagicCodeMail.send(probe3)
+        let err2 = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert err2.contains("delivery failed")
+        assert !err2.contains("999999")
+        assert !err2.contains("spool-user@example.com")
+    }
+}
+
+@tag("postgres")
+test "postgres send route delivers through the default spool and the delivered code verifies" {
+    // MagicCodeMail.Spool (the production default layer) performs real local
+    // delivery, the send route reports the upstream runtime shape
+    // {"sent":true} with no code, and the code rendered into the delivered
+    // message round-trips through verify.
+    provide { std.sys.Host, MagicCodeMail.Spool } {
+        let storage = auth_t_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_id.clone())
+        let admin_token = auth_t_create_app_with_admin_token(mut storage, app_id.clone())?
+
+        let email = "spool-route@example.com"
+        let sent = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/send_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"${email}\"}".clone())
+        assert sent.status == 200
+        assert sent.body == "{\"sent\":true}"
+
+        // Fresh per-test TMPDIR: exactly one delivered message waits in the
+        // default outbox.
+        let dir = magic_mail_outbox_dir()
+        let entries = std.sys.Fs.list(dir)?
+        assert entries.len() == 1
+        let name = match entries.get_view(0) {
+            .Some(e) => e.name.clone(),
+            .None => fail StorageError.Codec { message: "no delivered message" },
+        }
+        let text = std.sys.Fs.read_text(std.path.join(dir, name))?
+        assert text.contains("To: spool-route@example.com")
+        let at = text.find("Subject: ")?
+        let code = text[(at + 9)..(at + 15)].clone()
+
+        // The code from the delivered message verifies once.
+        let ok_body = "{\"email\":\"${email}\",\"code\":\"${code}\"}"
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, ok_body.clone())
+        assert verified.status == 200
+        assert json_bool_field(std.json.Value.parse(verified.body.clone()) catch { _ => fail StorageError.Codec { message: "verify response was not JSON" } }, "created", true)
+
+        // Neither HTTP response carried the plaintext code; only the delivered
+        // message file does.
+        assert !sent.body.contains(code)
+        assert !verified.body.contains(code)
+
+        // Clean the delivered file out of the per-test outbox.
+        std.sys.Fs.remove_tree(std.path.join(dir, name))?
+        assert std.sys.Fs.list(dir)?.len() == 0
     }
 }
