@@ -109,6 +109,8 @@ priv fn rst_ensure_id_attr(mut attrs: Vec<Attr>, mut id_attrs: Map<str, str>, et
                 index: true,
                 required: !std.text.starts_with(etype.clone(), "$"),
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
             })
         }
     }
@@ -157,6 +159,8 @@ pub fn parse_restore_schema(config_json: str) -> RestoreSchema needs { std.sys.R
                 index,
                 required,
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
             })
         }
     }
@@ -178,6 +182,11 @@ pub fn parse_restore_schema(config_json: str) -> RestoreSchema needs { std.sys.R
         let r_has = rst_req_str(rev_v.clone(), "has", "reverse")?
         if f_has != "one" && f_has != "many" { fail .InvalidConfig { message: "link ${link_name} forward.has must be one or many" } }
         if r_has != "one" && r_has != "many" { fail .InvalidConfig { message: "link ${link_name} reverse.has must be one or many" } }
+        // Upstream exports store reverse.onDelete (forward-cascade policy:
+        // deleting the forward entity removes the reverse-linked entity) and
+        // forward.onDelete (reverse-cascade policy).
+        let rev_on_delete = rst_optional_on_delete(rev_v.clone(), "onDelete", "reverse", link_name.clone())?
+        let fwd_on_delete = rst_optional_on_delete(fwd_v.clone(), "onDelete", "forward", link_name.clone())?
         rst_ensure_id_attr(mut attrs, mut id_attrs, f_on.clone())?
         rst_ensure_id_attr(mut attrs, mut id_attrs, r_on.clone())?
         let attr_id = rst_uuid()?
@@ -193,10 +202,25 @@ pub fn parse_restore_schema(config_json: str) -> RestoreSchema needs { std.sys.R
             index: false,
             required: json_bool_field(fwd_v, "required", false),
             inferred_types: [],
+            on_delete: rev_on_delete,
+            on_delete_reverse: fwd_on_delete,
         })
     }
 
     RestoreSchema { title, attrs, id_attrs, triple_count }
+}
+
+priv fn rst_optional_on_delete(v: std.json.Value, key: str, side: str, link_name: str) -> Option<str> fails { RestoreError } {
+    match json_get(v, key) {
+        .Some(ov) => if ov.is_null() { Option.None<str> } else {
+            let s = ov.as_str() ?? fail .InvalidConfig { message: "link ${link_name} ${side}.${key} must be a string or null" }
+            if s != "cascade" {
+                fail .InvalidConfig { message: "link ${link_name} ${side}.${key} unsupported value: ${s}" }
+            }
+            Option.Some(s.clone())
+        }
+        .None => Option.None<str>
+    }
 }
 
 priv fn rst_normalize_catalog_attr(move attr: Attr) -> Attr {
@@ -517,6 +541,21 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
     let entity_count = entity_ids.len().to_i64()
     let triple_count = triples.len().to_i64()
 
+    let cap_rows = storage.conn.query(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='on_delete'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='on_delete_reverse'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='on_delete' AND udt_name='attr_on_delete'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='on_delete_reverse' AND udt_name='attr_on_delete')",
+        [], 609, .Auto
+    ) catch { e => fail rst_sql_error(e) }
+    let has_on_delete_col = false
+    let has_on_delete_reverse_col = false
+    let on_delete_is_enum = false
+    let on_delete_reverse_is_enum = false
+    for row in cap_rows.rows {
+        has_on_delete_col = rst_row_text(row, 0)? == "t"
+        has_on_delete_reverse_col = rst_row_text(row, 1)? == "t"
+        on_delete_is_enum = rst_row_text(row, 2)? == "t"
+        on_delete_reverse_is_enum = rst_row_text(row, 3)? == "t"
+    }
+
     let outcome: Result<RestoreSummary, pg.Error> = try {
         let summary = storage.conn.tx(|mut c: pg.Conn| -> RestoreSummary {
             let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3)", [pg.Param.uuid(aid), pg.Param.uuid(cid), pg.Param.text(req.config.title.clone())], 610, .Auto)?
@@ -536,7 +575,30 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
                     .None => (pg.Param.null(), pg.Param.null()),
                 }
                 let is_required = attr.required && !std.text.starts_with(attr.forward.etype.clone(), "$")
-                let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at,etype,label,reverse_etype,reverse_label) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL,$10,$11,$12,$13)", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt.clone()), pg.Param.text(card), rst_bool_param(attr.unique), rst_bool_param(attr.index), pg.Param.uuid(fi), rev_param, rst_bool_param(is_required), pg.Param.text(attr.forward.etype.clone()), pg.Param.text(attr.forward.label.clone()), rev_etype, rev_label], 611, .Auto)?
+                let attr_params: Vec<pg.Param> = [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt.clone()), pg.Param.text(card), rst_bool_param(attr.unique), rst_bool_param(attr.index), pg.Param.uuid(fi), rev_param, rst_bool_param(is_required), pg.Param.text(attr.forward.etype.clone()), pg.Param.text(attr.forward.label.clone()), rev_etype, rev_label]
+                let extra_cols = ""
+                let extra_vals = ""
+                if has_on_delete_col {
+                    extra_cols = "${extra_cols},on_delete"
+                    extra_vals = "${extra_vals},${if on_delete_is_enum { "$14::text::attr_on_delete" } else { "$14::text" }}"
+                    let p = match attr.on_delete.clone() {
+                        .Some(v) => pg.Param.text(v)
+                        .None => pg.Param.null()
+                    }
+                    attr_params.push(p)
+                }
+                if has_on_delete_reverse_col {
+                    extra_cols = "${extra_cols},on_delete_reverse"
+                    let idx = if has_on_delete_col { "$15" } else { "$14" }
+                    extra_vals = "${extra_vals},${if on_delete_reverse_is_enum { "${idx}::text::attr_on_delete" } else { "${idx}::text" }}"
+                    let p = match attr.on_delete_reverse.clone() {
+                        .Some(v) => pg.Param.text(v)
+                        .None => pg.Param.null()
+                    }
+                    attr_params.push(p)
+                }
+                let insert_sql = "INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at,etype,label,reverse_etype,reverse_label${extra_cols}) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL,$10,$11,$12,$13${extra_vals})"
+                let n = c.exec(insert_sql, attr_params, 611, .Auto)?
                 if n != 1 { fail pg.Error.Protocol("attr insert did not affect exactly one row") }
                 let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(fi), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(attr.forward.etype.clone()), pg.Param.text(attr.forward.label.clone())], 612, .Auto)?
                 match attr.reverse.clone() {

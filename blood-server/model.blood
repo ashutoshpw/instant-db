@@ -26,6 +26,8 @@ pub struct Attr {
     pub index: bool,
     pub required: bool,
     pub inferred_types: Vec<str>,
+    pub on_delete: Option<str>,
+    pub on_delete_reverse: Option<str>,
 }
 
 @derive(Eq, Show)
@@ -119,8 +121,24 @@ pub fn parse_attr(v: std.json.Value) -> Attr fails { ModelError } {
     let unique = json_bool_field(v.clone(), "unique?", false)
     let index = json_bool_field(v.clone(), "index?", false)
     let required = json_bool_field(v.clone(), "required?", false)
+    let on_delete = match json_get(v.clone(), "on-delete") {
+        .Some(ov) => if ov.is_null() { Option.None<str> } else {
+            let s = ov.as_str() ?? fail .BadAttr { message: "on-delete must be a string or null" }
+            if s != "cascade" { fail .BadAttr { message: "unsupported on-delete value: ${s}" } }
+            Option.Some(s.clone())
+        }
+        .None => Option.None<str>
+    }
+    let on_delete_reverse = match json_get(v.clone(), "on-delete-reverse") {
+        .Some(ov) => if ov.is_null() { Option.None<str> } else {
+            let s = ov.as_str() ?? fail .BadAttr { message: "on-delete-reverse must be a string or null" }
+            if s != "cascade" { fail .BadAttr { message: "unsupported on-delete-reverse value: ${s}" } }
+            Option.Some(s.clone())
+        }
+        .None => Option.None<str>
+    }
     let inferred_types = parse_inferred(v)
-    Attr { id, value_type, cardinality, forward, reverse, unique, index, required, inferred_types }
+    Attr { id, value_type, cardinality, forward, reverse, unique, index, required, inferred_types, on_delete, on_delete_reverse }
 }
 
 priv fn parse_inferred(v: std.json.Value) -> Vec<str> {
@@ -210,6 +228,20 @@ pub fn attr_to_json(a: Attr) -> str {
     }
     out.push_str("],\"catalog\":")
     out.push_str(if is_system_catalog_attr_id(a.id.clone()) { "\"system\"" } else { "\"user\"" })
+    match a.on_delete {
+        .Some(v) => {
+            out.push_str(",\"on-delete\":")
+            json_escape_into(mut out, v)
+        }
+        .None => {}
+    }
+    match a.on_delete_reverse {
+        .Some(v) => {
+            out.push_str(",\"on-delete-reverse\":")
+            json_escape_into(mut out, v)
+        }
+        .None => {}
+    }
     out.push_byte(0x7d)
     out.to_str() ?? "{}"
 }
@@ -421,7 +453,11 @@ pub fn AppDb.delete_entity(mut db: AppDb, eid: str) {
     let kept: Vec<Triple> = []
     for t in db.triples {
         let drop_out = t.e == eid
-        let drop_in = t.v.is_str() && (t.v.as_str() ?? "") == eid
+        let is_ref = match db.attrs.lookup(t.a.clone()) {
+            .Some(attr) => attr.value_type is .Ref
+            .None => false
+        }
+        let drop_in = is_ref && t.v.is_str() && (t.v.as_str() ?? "") == eid
         if !drop_out && !drop_in {
             kept.push(t.clone())
         }

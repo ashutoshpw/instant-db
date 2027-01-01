@@ -356,7 +356,10 @@ pub fn apply_tx_step(mut db: AppDb, step: std.json.Value, now_ms: i64) fails { M
             NotFound {} => fail .BadStep { message: "delete-entity requires a lookup" }
         }
         let eid = resolve_lookup(db, lookup)?
-        db.delete_entity(eid)
+        let expanded = expand_delete_cascade(db, eid)
+        for target in expanded {
+            db.delete_entity(target)
+        }
         return
     }
     if op == "delete-attr" {
@@ -621,6 +624,99 @@ priv fn base_has_key(base: std.json.Value, key: str) -> bool {
         .Some(_) => true
         .None => false
     }
+}
+
+priv fn entity_etype(db: AppDb, eid: str) -> Option<str> {
+    let i: u64 = 0
+    while i < db.triples.len() {
+        let t = db.triples[i].clone()
+        if t.e == eid {
+            match db.attrs.lookup(t.a.clone()) {
+                .Some(attr) => return Option.Some(attr.forward.etype)
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    Option.None<str>
+}
+
+// Cycle-safe, deterministic cascade expansion for delete-entity. Includes the
+// root entity first, then forward-cascade children (ref attrs with on_delete
+// cascade whose reverse etype matches the target) and reverse-cascade targets
+// (ref attrs with on_delete_reverse cascade owned by the entity's etype).
+pub fn expand_delete_cascade(db: AppDb, root_eid: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(root_eid.clone())
+    let idx: u64 = 0
+    while idx < out.len() {
+        let eid = out[idx].clone()
+        match entity_etype(db, eid.clone()) {
+            .Some(etype) => {
+                let attr_keys = db.attrs.keys()
+                let ai: u64 = 0
+                while ai < attr_keys.len() {
+                    match db.attrs.lookup(attr_keys[ai].clone()) {
+                        .Some(attr) => {
+                            let forward_cascade = attr.value_type is .Ref
+                            if forward_cascade {
+                                forward_cascade = match attr.on_delete {
+                                    .Some(v) => v == "cascade"
+                                    .None => false
+                                }
+                            }
+                            if forward_cascade {
+                                forward_cascade = match attr.reverse {
+                                    .Some(re) => re.etype == etype
+                                    .None => false
+                                }
+                            }
+                            if forward_cascade {
+                                let ti: u64 = 0
+                                while ti < db.triples.len() {
+                                    let t = db.triples[ti].clone()
+                                    if t.a == attr.id && t.v.is_str() && (t.v.as_str() ?? "") == eid {
+                                        if !out.contains(t.e.clone()) {
+                                            out.push(t.e)
+                                        }
+                                    }
+                                    ti += 1
+                                }
+                            }
+                            let reverse_cascade = attr.value_type is .Ref
+                            if reverse_cascade {
+                                reverse_cascade = match attr.on_delete_reverse {
+                                    .Some(v) => v == "cascade"
+                                    .None => false
+                                }
+                            }
+                            if reverse_cascade {
+                                reverse_cascade = attr.forward.etype == etype
+                            }
+                            if reverse_cascade {
+                                let ti: u64 = 0
+                                while ti < db.triples.len() {
+                                    let t = db.triples[ti].clone()
+                                    if t.e == eid && t.a == attr.id && t.v.is_str() {
+                                        let target = t.v.as_str() ?? ""
+                                        if !out.contains(target.clone()) {
+                                            out.push(target)
+                                        }
+                                    }
+                                    ti += 1
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    ai += 1
+                }
+            }
+            .None => {}
+        }
+        idx += 1
+    }
+    out
 }
 
 priv fn apply_retract(mut db: AppDb, step: std.json.Value) fails { ModelError } {

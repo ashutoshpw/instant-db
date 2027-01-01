@@ -688,3 +688,97 @@ test "deep-merge-triple resolves lookup refs and leaves ref values unaffected" {
     assert (owners[0].as_str() ?? "") == "u2"
     assert db.values_for("g1", "gowner").len() == 1
 }
+
+fn cascade_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"pname","value-type":"blob","cardinality":"one","forward-identity":["i1","projects","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"tname","value-type":"blob","cardinality":"one","forward-identity":["i2","tasks","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"cname","value-type":"blob","cardinality":"one","forward-identity":["i3","comments","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"tproj","value-type":"ref","cardinality":"one","forward-identity":["i4","tasks","project"],"reverse-identity":["i5","projects","tasks"],"unique?":false,"index?":false,"on-delete":"cascade"}],
+        ["add-attr", {"id":"ctask","value-type":"ref","cardinality":"one","forward-identity":["i6","comments","task"],"reverse-identity":["i7","tasks","comments"],"unique?":false,"index?":false,"on-delete":"cascade"}],
+        ["add-triple", "p1", "pname", "Project"],
+        ["add-triple", "t1", "tname", "Task"],
+        ["add-triple", "t1", "tproj", "p1"],
+        ["add-triple", "c1", "cname", "Comment"],
+        ["add-triple", "c1", "ctask", "t1"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
+test "delete-entity forward cascade follows reverse-owned ref edges through a chain" {
+    let db = cascade_seed_db()?
+    let steps = tx_json(r#"[["delete-entity", "p1", "projects"]]"#)
+    apply_tx_steps(mut db, steps, 2)?
+    assert !db.entity_exists("p1")
+    assert !db.entity_exists("t1")
+    assert !db.entity_exists("c1")
+}
+
+test "delete-entity reverse cascade follows outgoing forward refs" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"name","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"owner","value-type":"ref","cardinality":"one","forward-identity":["i2","goals","owner"],"reverse-identity":["i3","users","goals"],"unique?":false,"index?":false,"on-delete-reverse":"cascade"}],
+        ["add-triple", "u1", "name", "User"],
+        ["add-triple", "g1", "name", "Goal"],
+        ["add-triple", "g1", "owner", "u1"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    let del = tx_json(r#"[["delete-entity", "g1", "goals"]]"#)
+    apply_tx_steps(mut db, del, 2)?
+    assert !db.entity_exists("g1")
+    assert !db.entity_exists("u1")
+}
+
+test "delete-entity cascade expansion is cycle safe" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"name","value-type":"blob","cardinality":"one","forward-identity":["i1","nodes","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"peer","value-type":"ref","cardinality":"one","forward-identity":["i2","nodes","peer"],"reverse-identity":["i3","nodes","peers"],"unique?":false,"index?":false,"on-delete":"cascade"}],
+        ["add-triple", "n1", "name", "One"],
+        ["add-triple", "n2", "name", "Two"],
+        ["add-triple", "n1", "peer", "n2"],
+        ["add-triple", "n2", "peer", "n1"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    let del = tx_json(r#"[["delete-entity", "n1", "nodes"]]"#)
+    apply_tx_steps(mut db, del, 2)?
+    assert !db.entity_exists("n1")
+    assert !db.entity_exists("n2")
+}
+
+test "delete-entity preserves non-cascade ref owners" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"name","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"owner","value-type":"ref","cardinality":"one","forward-identity":["i2","goals","owner"],"reverse-identity":["i3","users","goals"],"unique?":false,"index?":false}],
+        ["add-triple", "u1", "name", "User"],
+        ["add-triple", "g1", "name", "Goal"],
+        ["add-triple", "g1", "owner", "u1"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    let del = tx_json(r#"[["delete-entity", "u1", "users"]]"#)
+    apply_tx_steps(mut db, del, 2)?
+    assert !db.entity_exists("u1")
+    assert db.entity_exists("g1")
+    assert db.values_for("g1", "owner").len() == 0
+}
+
+test "delete-entity preserves blob values equal to deleted entity id" {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"name","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","name"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"note","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","note"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "name", "Goal"],
+        ["add-triple", "g1", "note", "u1"],
+        ["add-triple", "u1", "name", "User"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    let del = tx_json(r#"[["delete-entity", "u1", "users"]]"#)
+    apply_tx_steps(mut db, del, 2)?
+    assert !db.entity_exists("u1")
+    assert db.entity_exists("g1")
+    assert db.values_for("g1", "note").len() == 1
+}
