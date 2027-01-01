@@ -1,0 +1,505 @@
+namespace instant_blood
+
+// Dashboard auth/session tests (slice D1): pure coercion/bearer/render
+// vectors, then postgres round trips through handle_http_route_with_storage
+// for POST /dash/auth/send_magic_code, POST /dash/auth/verify_magic_code,
+// GET /dash/me, and GET /dash. Patterns mirror auth_tests.blood (Memory
+// capture fake, default Spool, direct SQL fixtures). Fixtures use per-test
+// unique emails and defer their cleanup so reruns on a persistent dev
+// database stay hermetic.
+
+fn dash_t_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn dash_t_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn dash_t_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: dash_t_database_url() })?
+}
+
+fn dash_t_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL" },
+    }
+}
+
+fn dash_t_q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = dash_t_row_text(row, 0)?
+    }
+    out
+}
+
+fn dash_t_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+// Per-test unique local part: a fresh UUID's first 8 hex chars keep the
+// address valid under email/coerce while making reruns collision-free.
+fn dash_t_unique_email(prefix: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let id = std.Uuid.v4()?.text()
+    "${prefix}-${id[0..8]}@example.com"
+}
+
+// ASCII uppercase for the route-coercion vectors (no std helper needed).
+fn dash_t_upper(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for b in raw {
+        if b >= 0x61 && b <= 0x7a {
+            out.push_byte(b - 0x20)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+// Each digit d -> (d+1) mod 10: a wrong code that cannot hash-collide with
+// the delivered one.
+fn dash_t_next_digits(code: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in code.chars() {
+        if c >= 0x30 && c <= 0x39 {
+            if c == 0x39 {
+                out.push_byte(0x30)
+            } else {
+                out.push_byte((c + 1).to_u8())
+            }
+        } else {
+            out.push_byte(c.to_u8())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// YYYY-MM-DD"T"HH24:MI:SS"Z" shape check (cheshire's default date format).
+fn dash_t_is_utc_stamp(s: str) -> bool {
+    if s.len() != 20 { return false }
+    if s[4..5] != "-" { return false }
+    if s[7..8] != "-" { return false }
+    if s[10..11] != "T" { return false }
+    if s[13..14] != ":" { return false }
+    if s[16..17] != ":" { return false }
+    if s[19..20] != "Z" { return false }
+    true
+}
+
+// Cascade delete: refresh tokens, magic codes, personal apps (creator_id)
+// and org memberships go with the instant user row.
+fn dash_t_cleanup_user(mut storage: Storage, email: str) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try { dash_t_exec(mut storage, "DELETE FROM instant_users WHERE email=$1::text", [pg.Param.text(email)], 889)?; true } catch { _ => false }
+}
+
+fn dash_t_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 890, .Auto)?; true } catch { _ => false }
+}
+
+fn dash_t_cleanup_org(mut storage: Storage, org_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let oid = pg.decode_uuid(org_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM orgs WHERE id=$1", [pg.Param.uuid(oid)], 891, .Auto)?; true } catch { _ => false }
+}
+
+test "dash coercion bearer quirks and email rendering are deterministic" {
+    // email/coerce: trim + ASCII lowercase + shape check.
+    match dash_coerce_email("  DASH-User@Example.COM ".clone()) {
+        .Some(v) => assert v == "dash-user@example.com",
+        .None => assert false,
+    }
+    match dash_coerce_email("not-an-email".clone()) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    match dash_coerce_email("a b@example.com".clone()) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    match dash_coerce_email("".clone()) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+
+    // Shared expiry phrasing: both renderers read identically.
+    assert friendly_expiry_text(10) == "10 minutes"
+    assert friendly_expiry_text(1440) == "24 hours"
+    assert friendly_expiry_text(60) == "1 hour"
+    assert friendly_expiry_text(120) == "2 hours"
+    assert friendly_expiry_text(1) == "1 minute"
+    assert friendly_expiry_text(DASH_MAGIC_CODE_EXPIRY_MINUTES) == "10 minutes"
+
+    // Bearer extraction mirrors upstream string/split quirks: last
+    // case-sensitive "Bearer " wins, absent scheme keeps the whole value.
+    match dash_bearer_token(Option.Some("Bearer abc".clone())) {
+        .Some(v) => assert v == "abc",
+        .None => assert false,
+    }
+    match dash_bearer_token(Option.Some("Bearer A Bearer B".clone())) {
+        .Some(v) => assert v == "B",
+        .None => assert false,
+    }
+    match dash_bearer_token(Option.Some("bearer x".clone())) {
+        .Some(v) => assert v == "bearer x",
+        .None => assert false,
+    }
+    match dash_bearer_token(Option.Some("Bearer ".clone())) {
+        .Some(v) => assert v == "",
+        .None => assert false,
+    }
+    match dash_bearer_token(Option.Some("  Bearer   tok  ".clone())) {
+        .Some(v) => assert v == "tok",
+        .None => assert false,
+    }
+    match dash_bearer_token(Option.None<str>) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+
+    // User JSON: exact field order plus escaping.
+    let u = DashUser { id: "id-1".clone(), email: "a@b.c".clone(), created_at: "2027-01-01T12:34:56Z".clone() }
+    assert dash_user_json(u) == "{\"id\":\"id-1\",\"email\":\"a@b.c\",\"created_at\":\"2027-01-01T12:34:56Z\"}"
+    let quoted = DashUser { id: "id-2".clone(), email: "a\"b@c.d".clone(), created_at: "2027-01-01T12:34:56Z".clone() }
+    assert dash_user_json(quoted).contains("a\\\"b@c.d")
+
+    // Dashboard email: upstream copy with the sender name as the title.
+    let mail = render_dash_magic_code_email("user@example.com".clone(), "654321".clone())
+    assert mail.subject == "654321 is your verification code for Instant"
+    assert mail.app_id == ""
+    assert mail.to == "user@example.com"
+    assert mail.from_name == DASH_MAGIC_CODE_SENDER_NAME
+    assert mail.from_email == DASH_MAGIC_CODE_SENDER_EMAIL
+    assert mail.body_html.contains("<div style='background:#f6f6f6;font-family:Helvetica,Arial,sans-serif;line-height:1.6;font-size:18px'>")
+    assert mail.body_html.contains("<p><strong>Welcome,</strong></p>")
+    assert mail.body_html.contains("<p>You asked to join Instant. To complete your registration, use this verification code:</p>")
+    assert mail.body_html.contains("<h2 style=\"text-align: center\"><strong>654321</strong></h2>")
+    assert mail.body_html.contains("<p>Copy and paste this into the confirmation box, and you'll be on your way.</p>")
+    assert mail.body_html.contains("<p>Note: This code will expire in 10 minutes, and can only be used once. If you didn't request this code, please reply to this email.</p>")
+    assert mail.body_html.ends_with("</div></div>")
+}
+
+@tag("postgres")
+test "dash magic code round trip mints a session and rejects replay" {
+    provide { std.sys.Host, MagicCodeMail.Memory } {
+        let storage = dash_t_open_storage()?
+        defer Storage.close(move storage)
+        let email = dash_t_unique_email("dash-rt")?
+        defer dash_t_cleanup_user(mut storage, email.clone())
+
+        // Route-level coercion: padded + uppercased email normalizes on the
+        // send path; the response is the upstream {"sent":true} shape and
+        // carries no code.
+        let upper = dash_t_upper(email.clone())
+        let sent = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/send_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "{\"email\":\"  ${upper}  \"}".clone())
+        assert sent.status == 200
+        assert sent.body == "{\"sent\":true}"
+        let deliveries = MagicCodeMail.MemoryControl.captured()
+        assert deliveries.len() == 1
+        let code = match deliveries.get_view(0) {
+            .Some(d) => {
+                assert d.to == email
+                assert d.app_id == ""
+                assert d.from_name == DASH_MAGIC_CODE_SENDER_NAME
+                assert d.from_email == DASH_MAGIC_CODE_SENDER_EMAIL
+                assert d.subject[6..d.subject.len()].clone() == " is your verification code for Instant"
+                d.subject[0..6].clone()
+            },
+            .None => fail StorageError.Codec { message: "no dashboard delivery captured" },
+        }
+        assert code.len() == 6
+        assert !sent.body.contains(code.clone())
+
+        // A wrong code matches nothing and burns nothing: the exact upstream
+        // record-not-found envelope for instant-user-magic-code.
+        let wrong = dash_t_next_digits(code.clone())
+        let wrong_body = "{\"email\":\"${email}\",\"code\":\"${wrong}\"}"
+        let wrong_resp = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, wrong_body.clone())
+        assert wrong_resp.status == 400
+        assert wrong_resp.body == "{\"type\":\"record-not-found\",\"message\":\"Record not found: instant-user-magic-code\",\"hint\":{\"record-type\":\"instant-user-magic-code\"}}"
+
+        // Valid verify (padded uppercase again): token + user, created_at in
+        // the UTC cheshire shape, no code anywhere in the response.
+        let ok_body = "{\"email\":\"${upper}\",\"code\":\"${code}\"}"
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, ok_body.clone())
+        assert verified.status == 200
+        assert !verified.body.contains(code.clone())
+        let parsed = std.json.Value.parse(verified.body.clone()) catch { _ => fail StorageError.Codec { message: "verify response was not JSON" } }
+        let token = match json_str_field(parsed.clone(), "token") {
+            .Some(t) => t,
+            .None => fail StorageError.Codec { message: "verify response missing token" },
+        }
+        assert token.len() == 36
+        let user_val = match json_get(parsed, "user") {
+            .Some(u) => u,
+            .None => fail StorageError.Codec { message: "verify response missing user" },
+        }
+        let uid = match json_str_field(user_val.clone(), "id") {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "verify user missing id" },
+        }
+        let uemail = match json_str_field(user_val.clone(), "email") {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "verify user missing email" },
+        }
+        assert uemail == email
+        let ts = match json_str_field(user_val, "created_at") {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "verify user missing created_at" },
+        }
+        assert dash_t_is_utc_stamp(ts.clone())
+        assert verified.body.contains("\"user\":{\"id\":\"${uid}\",\"email\":\"${email}\",\"created_at\":\"${ts}\"}")
+
+        // The minted session token resolves to the same user.
+        match dash_resolve_refresh_token(mut storage, token.clone()) {
+            .Some(u) => {
+                assert u.id == uid
+                assert u.email == email
+            },
+            .None => fail StorageError.Codec { message: "minted token did not resolve" },
+        }
+
+        // Replay after consumption: one-time, same envelope.
+        let replay = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, ok_body.clone())
+        assert replay.status == 400
+        assert replay.body == "{\"type\":\"record-not-found\",\"message\":\"Record not found: instant-user-magic-code\",\"hint\":{\"record-type\":\"instant-user-magic-code\"}}"
+        assert MagicCodeMail.MemoryControl.captured().len() == 1
+
+        // GET /dash/me: exact minimal payload.
+        let me = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash/me".clone(), Option.Some("Bearer ${token}".clone()), Option.None<str>, Option.None<str>, "".clone())
+        assert me.status == 200
+        assert me.body == "{\"user\":{\"id\":\"${uid}\",\"email\":\"${email}\",\"created_at\":\"${ts}\"}}"
+
+        // Bearer quirks at the session boundary: last "Bearer " wins.
+        let me_quirk = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash/me".clone(), Option.Some("Bearer junk Bearer ${token}".clone()), Option.None<str>, Option.None<str>, "".clone())
+        assert me_quirk.status == 200
+
+        // Session errors: missing header, unknown token (401 via the auth?
+        // upgrade), malformed (non-UUID) token, lowercase scheme.
+        let missing = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash/me".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "".clone())
+        assert missing.status == 400
+        assert missing.body == "{\"type\":\"param-missing\",\"message\":\"Missing parameter: [\\\"headers\\\" \\\"authorization\\\"]\"}"
+        let unknown = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash/me".clone(), Option.Some("Bearer d5111111-1111-4111-8111-111111111111".clone()), Option.None<str>, Option.None<str>, "".clone())
+        assert unknown.status == 401
+        assert unknown.body == "{\"type\":\"record-not-found\",\"message\":\"Record not found: instant-user\",\"hint\":{\"record-type\":\"instant-user\"}}"
+        let malformed = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash/me".clone(), Option.Some("Bearer not-a-uuid".clone()), Option.None<str>, Option.None<str>, "".clone())
+        assert malformed.status == 400
+        assert malformed.body == "{\"type\":\"param-malformed\",\"message\":\"Malformed parameter: [\\\"headers\\\" \\\"authorization\\\"]\"}"
+        let lower_scheme = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash/me".clone(), Option.Some("bearer ${token}".clone()), Option.None<str>, Option.None<str>, "".clone())
+        assert lower_scheme.status == 400
+        assert lower_scheme.body == malformed.body
+
+        // GET /dash on a fresh account: empty apps/orgs, static flags, no
+        // instant config app id.
+        let dash = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash".clone(), Option.Some("Bearer ${token}".clone()), Option.None<str>, Option.None<str>, "".clone())
+        assert dash.status == 200
+        assert dash.body == "{\"apps\":[],\"superuser\":false,\"orgs\":[],\"profile\":null,\"invites\":[],\"user\":{\"id\":\"${uid}\",\"email\":\"${email}\",\"created_at\":\"${ts}\"},\"sunset\":{\"stage\":\"none\",\"app-creation-allowed\":true,\"billing-closed\":false,\"paid-features-free\":false}}"
+        assert !dash.body.contains("instant_config_app_id")
+
+        // Method mismatches answer the generic 404.
+        let wrong_method = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash/auth/send_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "".clone())
+        assert wrong_method.status == 404
+        assert wrong_method.body == "{\"message\":\"not found\"}"
+        let post_dash = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "{}".clone())
+        assert post_dash.status == 404
+        assert post_dash.body == "{\"message\":\"not found\"}"
+
+        // Body parameter errors mirror upstream get-param! messages.
+        let bad_json = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/send_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "not json".clone())
+        assert bad_json.status == 400
+        assert bad_json.body == "{\"type\":\"param-malformed\",\"message\":\"Malformed parameter: [\\\"body\\\"]\"}"
+        let no_email = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/send_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "{\"code\":\"123456\"}".clone())
+        assert no_email.status == 400
+        assert no_email.body == "{\"type\":\"param-missing\",\"message\":\"Missing parameter: [\\\"body\\\" \\\"email\\\"]\"}"
+        let bad_email = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/send_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "{\"email\":\"nope nope\"}".clone())
+        assert bad_email.status == 400
+        assert bad_email.body == "{\"type\":\"param-malformed\",\"message\":\"Malformed parameter: [\\\"body\\\" \\\"email\\\"]\"}"
+        let no_code = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "{\"email\":\"${email}\"}".clone())
+        assert no_code.status == 400
+        assert no_code.body == "{\"type\":\"param-missing\",\"message\":\"Missing parameter: [\\\"body\\\" \\\"code\\\"]\"}"
+    }
+}
+
+@tag("postgres")
+test "dash surface lists personal and org apps with membership roles" {
+    provide { std.sys.Host, MagicCodeMail.Memory } {
+        let storage = dash_t_open_storage()?
+        defer Storage.close(move storage)
+        let email = dash_t_unique_email("dash-apps")?
+        defer dash_t_cleanup_user(mut storage, email.clone())
+
+        // Mint a session through the real flow first.
+        let sent = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/send_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "{\"email\":\"${email}\"}".clone())
+        assert sent.status == 200
+        let code = match MagicCodeMail.MemoryControl.captured().get_view(0) {
+            .Some(d) => d.subject[0..6].clone(),
+            .None => fail StorageError.Codec { message: "no dashboard delivery captured" },
+        }
+        let ok_body = "{\"email\":\"${email}\",\"code\":\"${code}\"}"
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, ok_body.clone())
+        assert verified.status == 200
+        let parsed = std.json.Value.parse(verified.body.clone()) catch { _ => fail StorageError.Codec { message: "verify response was not JSON" } }
+        let token = match json_str_field(parsed.clone(), "token") {
+            .Some(t) => t,
+            .None => fail StorageError.Codec { message: "verify response missing token" },
+        }
+        let user_val = match json_get(parsed, "user") {
+            .Some(u) => u,
+            .None => fail StorageError.Codec { message: "verify response missing user" },
+        }
+        let uid = match json_str_field(user_val, "id") {
+            .Some(v) => v,
+            .None => fail StorageError.Codec { message: "verify user missing id" },
+        }
+
+        // Personal app created by the dashboard user.
+        let app_a = dash_t_new_uuid()?
+        defer dash_t_cleanup_app(mut storage, app_a.clone())
+        let pa = pg.decode_uuid(app_a.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let pu = pg.decode_uuid(uid.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = dash_t_exec(mut storage, "INSERT INTO apps(id, creator_id, title) VALUES($1, $2, 'Dash Personal')", [pg.Param.uuid(pa), pg.Param.uuid(pu)], 883)?
+
+        // Org with the user as owner plus an org-owned app.
+        let org = create_org(mut storage, NewOrg { title: "Dash Org".clone() })?
+        defer dash_t_cleanup_org(mut storage, org.id.clone())
+        let _ = add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: uid.clone(), role: ORG_ROLE_OWNER.clone() })?
+        let app_b = dash_t_new_uuid()?
+        defer dash_t_cleanup_app(mut storage, app_b.clone())
+        create_org_app(mut storage, app_b.clone(), org.id.clone(), "Dash Org App")?
+
+        // GET /dash: both apps and the org with the membership role.
+        let dash = handle_http_route_with_storage(mut storage, "GET".clone(), "/dash".clone(), Option.Some("Bearer ${token}".clone()), Option.None<str>, Option.None<str>, "".clone())
+        assert dash.status == 200
+        assert std.text.starts_with(dash.body.clone(), "{\"apps\":[{\"id\":\"")
+        assert dash.body.contains("\"title\":\"Dash Personal\"")
+        assert dash.body.contains("\"title\":\"Dash Org App\"")
+        assert dash.body.contains("],\"superuser\":false,\"orgs\":[{\"id\":\"")
+        assert dash.body.contains("\"title\":\"Dash Org\",\"created_at\":")
+        assert dash.body.contains(",\"role\":\"owner\"}]")
+    }
+}
+
+@tag("postgres")
+test "dash magic codes are hashed at rest and expire after ten minutes" {
+    provide { std.sys.Host, MagicCodeMail.Memory } {
+        let storage = dash_t_open_storage()?
+        defer Storage.close(move storage)
+
+        // Fixture user A with a fresh deterministic code row.
+        let email_a = dash_t_unique_email("dash-hash")?
+        defer dash_t_cleanup_user(mut storage, email_a.clone())
+        let id_a = dash_t_new_uuid()?
+        let pa = pg.decode_uuid(id_a.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = dash_t_exec(mut storage, "INSERT INTO instant_users(id, email) VALUES($1, $2)", [pg.Param.uuid(pa), pg.Param.text(email_a.clone())], 880)?
+        let hash_a = match hash_magic_code("654321".clone()) {
+            .Some(h) => h,
+            .None => fail StorageError.Codec { message: "hash failed" },
+        }
+        let row_a = dash_t_new_uuid()?
+        let pra = pg.decode_uuid(row_a.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = dash_t_exec(mut storage, "INSERT INTO instant_user_magic_codes(id, code, user_id) VALUES($1, $2, $3)", [pg.Param.uuid(pra), pg.Param.text(hash_a.clone()), pg.Param.uuid(pa)], 881)?
+
+        // Hash-at-rest: only the SHA-256 hex is stored, never the plaintext.
+        let stored = dash_t_q_text(mut storage, "SELECT code::text FROM instant_user_magic_codes WHERE user_id=$1", [pg.Param.uuid(pa)], 886)?
+        assert stored == hash_a
+        assert stored != "654321"
+        let raw = dash_t_q_text(mut storage, "SELECT count(*)::text FROM instant_user_magic_codes WHERE code=$1", [pg.Param.text("654321".clone())], 887)?
+        assert raw == "0"
+
+        // The plaintext code verifies and mints exactly one session token.
+        let ok_body = "{\"email\":\"${email_a}\",\"code\":\"654321\"}"
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, ok_body.clone())
+        assert verified.status == 200
+        let tokens_a = dash_t_q_text(mut storage, "SELECT count(*)::text FROM instant_user_refresh_tokens t JOIN instant_users u ON u.id=t.user_id WHERE u.email=$1", [pg.Param.text(email_a.clone())], 884)?
+        assert tokens_a == "1"
+
+        // Fixture user B with the code backdated past the ten-minute window.
+        let email_b = dash_t_unique_email("dash-exp")?
+        defer dash_t_cleanup_user(mut storage, email_b.clone())
+        let id_b = dash_t_new_uuid()?
+        let pb = pg.decode_uuid(id_b.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = dash_t_exec(mut storage, "INSERT INTO instant_users(id, email) VALUES($1, $2)", [pg.Param.uuid(pb), pg.Param.text(email_b.clone())], 880)?
+        let hash_b = match hash_magic_code("123456".clone()) {
+            .Some(h) => h,
+            .None => fail StorageError.Codec { message: "hash failed" },
+        }
+        let row_b = dash_t_new_uuid()?
+        let prb = pg.decode_uuid(row_b.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = dash_t_exec(mut storage, "INSERT INTO instant_user_magic_codes(id, code, user_id) VALUES($1, $2, $3)", [pg.Param.uuid(prb), pg.Param.text(hash_b.clone()), pg.Param.uuid(pb)], 881)?
+        let _ = dash_t_exec(mut storage, "UPDATE instant_user_magic_codes SET created_at = now() - interval '11 minutes' WHERE user_id=$1", [pg.Param.uuid(pb)], 882)?
+
+        // Expired: the record-expired envelope, the row burned by the attempt
+        // (delete happens before the verdict), and no token minted.
+        let exp_body = "{\"email\":\"${email_b}\",\"code\":\"123456\"}"
+        let expired = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, exp_body.clone())
+        assert expired.status == 400
+        assert expired.body == "{\"type\":\"record-expired\",\"message\":\"Record expired: instant-user-magic-code\",\"hint\":{\"record-type\":\"instant-user-magic-code\"}}"
+        let codes_b = dash_t_q_text(mut storage, "SELECT count(*)::text FROM instant_user_magic_codes WHERE user_id=$1", [pg.Param.uuid(pb)], 885)?
+        assert codes_b == "0"
+        let tokens_b = dash_t_q_text(mut storage, "SELECT count(*)::text FROM instant_user_refresh_tokens t JOIN instant_users u ON u.id=t.user_id WHERE u.email=$1", [pg.Param.text(email_b.clone())], 884)?
+        assert tokens_b == "0"
+
+        // Non-six-digit codes fail closed as record-not-found (they cannot
+        // hash), matching upstream's no-match verdict for user B now.
+        let short_body = "{\"email\":\"${email_b}\",\"code\":\"1234\"}"
+        let short = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, short_body.clone())
+        assert short.status == 400
+        assert short.body == "{\"type\":\"record-not-found\",\"message\":\"Record not found: instant-user-magic-code\",\"hint\":{\"record-type\":\"instant-user-magic-code\"}}"
+    }
+}
+
+@tag("postgres")
+test "dash send delivers through the default spool and the delivered code verifies" {
+    // MagicCodeMail.Spool (the production default layer) performs real local
+    // delivery. The outbox directory is shared per lane, so this test picks
+    // out its own message by recipient instead of pinning directory counts.
+    provide { std.sys.Host, MagicCodeMail.Spool } {
+        let storage = dash_t_open_storage()?
+        defer Storage.close(move storage)
+        let email = dash_t_unique_email("dash-spool")?
+        defer dash_t_cleanup_user(mut storage, email.clone())
+
+        let sent = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/send_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, "{\"email\":\"${email}\"}".clone())
+        assert sent.status == 200
+        assert sent.body == "{\"sent\":true}"
+
+        let dir = magic_mail_outbox_dir()
+        let name = ""
+        let text = ""
+        for e in std.sys.Fs.list(dir)? {
+            let candidate = std.sys.Fs.read_text(std.path.join(dir, e.name.clone()))?
+            if candidate.contains("To: ${email}") {
+                name = e.name.clone()
+                text = candidate
+            }
+        }
+        if name.len() == 0 { fail StorageError.Codec { message: "no delivered dashboard message" } }
+        assert text.contains("From: Instant <verify@dash-pm.instantdb.com>")
+        assert text.contains("X-Instant-App-Id: \n")
+        assert text.contains("<strong>Welcome,</strong>")
+        assert text.contains("You asked to join Instant.")
+        assert text.contains("This code will expire in 10 minutes")
+        let at = text.find("Subject: ")?
+        let code = text[(at + 9)..(at + 15)].clone()
+
+        // The delivered code verifies once; no HTTP response carried it.
+        let ok_body = "{\"email\":\"${email}\",\"code\":\"${code}\"}"
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/dash/auth/verify_magic_code".clone(), Option.None<str>, Option.None<str>, Option.None<str>, ok_body.clone())
+        assert verified.status == 200
+        assert !sent.body.contains(code)
+        assert !verified.body.contains(code)
+
+        // Clean this test's delivered file out of the shared outbox.
+        std.sys.Fs.remove_tree(std.path.join(dir, name.clone()))?
+        let leftovers = false
+        for e in std.sys.Fs.list(dir)? {
+            let candidate = std.sys.Fs.read_text(std.path.join(dir, e.name.clone()))?
+            if candidate.contains("To: ${email}") { leftovers = true }
+        }
+        assert !leftovers
+    }
+}

@@ -549,7 +549,7 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
         conns[idx].inbuf.clear()
         return
     }
-    if method == "POST" && (path == "/admin/magic_code" || path == "/admin/send_magic_code" || path == "/admin/verify_magic_code") {
+    if method == "POST" && (path == "/admin/magic_code" || path == "/admin/send_magic_code" || path == "/admin/verify_magic_code" || path == "/dash/auth/send_magic_code" || path == "/dash/auth/verify_magic_code") {
         let clen = match header_u64(head, "content-length") {
             .Some(n) => n,
             .None => 0,
@@ -565,6 +565,15 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
         if text.len() < body_start + clen { return }
         let body = if clen > 0 { text[body_start..body_start + clen].clone() } else { "".clone() }
         let resp = handle_http_route(mut storage, method.clone(), path.clone(), header_value(head, "authorization"), header_value(head, "app-id"), app_id_query, body)
+        queue_http_json(mut conns, idx, resp.status, resp.body)
+        conns[idx].closed = true
+        conns[idx].inbuf.clear()
+        return
+    }
+    // Dashboard session GETs carry no body; the head alone is enough to
+    // dispatch (handle_http_route ignores the empty body for these paths).
+    if method == "GET" && (path == "/dash" || path == "/dash/me") {
+        let resp = handle_http_route(mut storage, method.clone(), path.clone(), header_value(head, "authorization"), Option.None<str>, Option.None<str>, "".clone())
         queue_http_json(mut conns, idx, resp.status, resp.body)
         conns[idx].closed = true
         conns[idx].inbuf.clear()
@@ -1069,6 +1078,162 @@ priv fn admin_token_authorized(mut storage: Storage, app_id: str, token: str) ->
     rows.rows.len() > 0
 }
 
+// ---------------------------------------------------------------------------
+// Dashboard route handlers (upstream instant.dash.routes). Error envelopes
+// mirror wrap-errors' bad-request rendering: {"type","message"} plus a hint
+// when the upstream error carries a record type. Blood's redaction rule
+// strips everything else upstream hints echo — submitted emails/codes in
+// hint.args and the :in/:original-input keys — and never emits trace ids,
+// so hints are exactly {"record-type": "..."} or absent.
+// ---------------------------------------------------------------------------
+
+priv fn dash_error(status: u64, error_type: str, message: str) -> HttpResponse {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    out.push_str(json_str(error_type))
+    out.push_str(",\"message\":")
+    out.push_str(json_str(message))
+    out.push_byte(0x7d)
+    HttpResponse { status, body: out.to_str() ?? "{}" }
+}
+
+priv fn dash_error_with_hint(status: u64, error_type: str, message: str, record_type: str) -> HttpResponse {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    out.push_str(json_str(error_type))
+    out.push_str(",\"message\":")
+    out.push_str(json_str(message))
+    out.push_str(",\"hint\":{\"record-type\":")
+    out.push_str(json_str(record_type))
+    out.push_str("}}")
+    HttpResponse { status, body: out.to_str() ?? "{}" }
+}
+
+// Upstream's non-instant exceptions render as this exact generic 500 body
+// (wrap-errors fallthrough). Delivery failures land here because
+// ::email-send-failed is outside bad-request-types.
+priv fn dash_unknown_error() -> HttpResponse {
+    dash_error(500, "unknown", "Something went wrong. Sorry about this!")
+}
+
+// POST /dash/auth/send_magic_code (upstream send-magic-code-post minus rate
+// limiting and the signup-closure flags). The response is {"sent":true} or a
+// redacted error; the plaintext code exists only inside the rendered email.
+priv fn dash_handle_send(mut storage: Storage, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random, MagicCodeMail } {
+    let parsed = std.json.Value.parse(body) catch {
+        _ => return dash_error(400, "param-malformed", "Malformed parameter: [\"body\"]"),
+    }
+    let email_value = match json_get(parsed, "email") {
+        .Some(v) => v,
+        .None => return dash_error(400, "param-missing", "Missing parameter: [\"body\" \"email\"]"),
+    }
+    let email_raw = match email_value.as_str() {
+        .Some(s) => s.clone(),
+        .None => return dash_error(400, "param-malformed", "Malformed parameter: [\"body\" \"email\"]"),
+    }
+    let email = match dash_coerce_email(email_raw) {
+        .Some(v) => v,
+        .None => return dash_error(400, "param-malformed", "Malformed parameter: [\"body\" \"email\"]"),
+    }
+    if !dash_send_magic_code(mut storage, email) {
+        return dash_unknown_error()
+    }
+    HttpResponse { status: 200, body: "{\"sent\":true}".clone() }
+}
+
+// POST /dash/auth/verify_magic_code (upstream verify-magic-code-post minus
+// rate limiting). Consumes the one-time code, mints the session refresh
+// token, and returns {"token":...,"user":{id,email,created_at}}. Failure
+// order mirrors upstream: the delete happens before the expiry verdict, so
+// expired codes are burned, and a wrong code matches nothing. The user row
+// is re-read by id after minting (upstream get-by-id!).
+priv fn dash_handle_verify(mut storage: Storage, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random, MagicCodeMail } {
+    let parsed = std.json.Value.parse(body) catch {
+        _ => return dash_error(400, "param-malformed", "Malformed parameter: [\"body\"]"),
+    }
+    let email_value = match json_get(parsed.clone(), "email") {
+        .Some(v) => v,
+        .None => return dash_error(400, "param-missing", "Missing parameter: [\"body\" \"email\"]"),
+    }
+    let email_raw = match email_value.as_str() {
+        .Some(s) => s.clone(),
+        .None => return dash_error(400, "param-malformed", "Malformed parameter: [\"body\" \"email\"]"),
+    }
+    let email = match dash_coerce_email(email_raw) {
+        .Some(v) => v,
+        .None => return dash_error(400, "param-malformed", "Malformed parameter: [\"body\" \"email\"]"),
+    }
+    let code_value = match json_get(parsed, "code") {
+        .Some(v) => v,
+        .None => return dash_error(400, "param-missing", "Missing parameter: [\"body\" \"code\"]"),
+    }
+    let code_raw = match code_value.as_str() {
+        .Some(s) => s.clone(),
+        .None => return dash_error(400, "param-malformed", "Malformed parameter: [\"body\" \"code\"]"),
+    }
+    let code = std.text.trim(code_raw)
+    let outcome = dash_consume_magic_code(mut storage, email, code)
+    match outcome.kind {
+        DashMagicKind.Consumed => {},
+        DashMagicKind.Expired => {
+            return dash_error_with_hint(400, "record-expired", "Record expired: instant-user-magic-code", "instant-user-magic-code")
+        },
+        DashMagicKind.NotFound => {
+            return dash_error_with_hint(400, "record-not-found", "Record not found: instant-user-magic-code", "instant-user-magic-code")
+        },
+    }
+    let token = match dash_create_refresh_token(mut storage, outcome.user_id.clone()) {
+        .Some(t) => t,
+        .None => return dash_unknown_error(),
+    }
+    let user = match dash_user_by_id(mut storage, outcome.user_id.clone()) {
+        .Some(u) => u,
+        .None => return dash_unknown_error(),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"token\":")
+    out.push_str(json_str(token))
+    out.push_str(",\"user\":")
+    out.push_str(dash_user_json(user))
+    out.push_byte(0x7d)
+    HttpResponse { status: 200, body: out.to_str() ?? "{}" }
+}
+
+// GET /dash and GET /dash/me (upstream dash-get / me-get): the Bearer
+// session token resolves an instant user. 401 for unknown tokens mirrors
+// wrap-errors' auth? upgrade; 400s cover the missing/malformed header.
+priv fn dash_handle_get(mut storage: Storage, path: str, authorization: Option<str>) -> HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    let session = dash_resolve_session(mut storage, authorization)
+    match session.kind {
+        DashSessionKind.Ok => {},
+        DashSessionKind.MissingBearer => {
+            return dash_error(400, "param-missing", "Missing parameter: [\"headers\" \"authorization\"]")
+        },
+        DashSessionKind.MalformedBearer => {
+            return dash_error(400, "param-malformed", "Malformed parameter: [\"headers\" \"authorization\"]")
+        },
+        DashSessionKind.UnknownToken => {
+            return dash_error_with_hint(401, "record-not-found", "Record not found: instant-user", "instant-user")
+        },
+    }
+    let user = match session.user {
+        .Some(u) => u,
+        .None => return dash_unknown_error(),
+    }
+    if path == "/dash/me" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"user\":")
+        out.push_str(dash_user_json(user))
+        out.push_byte(0x7d)
+        return HttpResponse { status: 200, body: out.to_str() ?? "{}" }
+    }
+    let payload = match dash_payload_json(mut storage, user) {
+        .Some(v) => v,
+        .None => return dash_unknown_error(),
+    }
+    HttpResponse { status: 200, body: payload }
+}
+
 // HTTP dispatch for Blood admin routes. Mirrors upstream admin/routes.clj
 // magic-code endpoints: app-id header (or app_id query param), bearer admin
 // token, JSON bodies, and JSON responses with application/json content type.
@@ -1084,6 +1249,20 @@ pub fn handle_http_route(mut storage: Option<Storage>, method: str, path: str, a
 }
 
 pub fn handle_http_route_with_storage(mut s: Storage, method: str, path: str, authorization: Option<str>, app_id_header: Option<str>, app_id_query: Option<str>, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random, MagicCodeMail } {
+    // Dashboard routes (upstream instant.dash.routes): no app id or admin
+    // bearer — they carry their own auth flow and the wrap-errors envelope.
+    // Method mismatches answer the same generic 404 as admin paths.
+    if path == "/dash/auth/send_magic_code" || path == "/dash/auth/verify_magic_code" {
+        if method != "POST" { return admin_error(404, "not found") }
+        if path == "/dash/auth/send_magic_code" {
+            return dash_handle_send(mut s, body)
+        }
+        return dash_handle_verify(mut s, body)
+    }
+    if path == "/dash" || path == "/dash/me" {
+        if method != "GET" { return admin_error(404, "not found") }
+        return dash_handle_get(mut s, path.clone(), authorization)
+    }
     if method != "POST" { return admin_error(404, "not found") }
     if !(path == "/admin/magic_code" || path == "/admin/send_magic_code" || path == "/admin/verify_magic_code") {
         return admin_error(404, "not found")

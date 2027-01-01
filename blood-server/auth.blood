@@ -739,13 +739,7 @@ fn html_escape_text(value: str) -> str {
 // consume_magic_code enforces; 1440 minutes reads as "24 hours").
 fn render_magic_code_email(app_id: str, to: str, code: str, app_title: str) -> MagicCodeEmail {
     let safe_title = html_escape_text(app_title)
-    let minutes = MAGIC_CODE_EXPIRY_MINUTES
-    let expiration = if minutes >= 60 {
-        let hours = minutes / 60
-        if hours > 1 { "${hours} hours".clone() } else { "1 hour".clone() }
-    } else {
-        if minutes > 1 { "${minutes} minutes".clone() } else { "1 minute".clone() }
-    }
+    let expiration = friendly_expiry_text(MAGIC_CODE_EXPIRY_MINUTES)
     let subject = "${code} is your verification code for ${app_title}"
     let body = "<p>You asked to join ${safe_title}. To complete your registration, use this verification code:</p><h2 style=\"text-align: center\"><strong>${code}</strong></h2><p>This code will expire in ${expiration}, and can only be used once. If you didn't request this code, please reply to this email.</p>"
     MagicCodeEmail {
@@ -776,4 +770,560 @@ pub fn send_magic_code(mut storage: Storage, app_id: str, email_addr: str) -> bo
     let title = find_app_title(mut storage, app_id.clone())
     let email = render_magic_code_email(app_id.clone(), email_addr.clone(), code, title)
     MagicCodeMail.send(email)
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard auth/session (upstream instant.dash.routes magic-code endpoints
+// plus the Bearer-session GETs). Mirrors upstream record shapes and the
+// wrap-errors envelope, with Blood's standing redaction rule applied: no
+// response, hint, or log may echo a submitted email or code, so hints carry
+// only the record type. Rate limiting, signup-closure flags, outreach pings,
+// and trace ids are not modeled and are documented deviations.
+//
+// Session tokens are instant_user_refresh_tokens row ids (upstream stores
+// them plaintext; only magic codes are hashed at rest). Magic codes follow
+// the Blood hash-at-rest rule (specs/auth.md): the SHA-256 hex of the code
+// is stored, verification hashes the submitted code before lookup, so the
+// on-the-wire behavior matches upstream's plaintext storage.
+// ---------------------------------------------------------------------------
+
+// Dashboard user record (upstream instant-users rows, subset pinned by the
+// dashboard contract). created_at arrives pre-formatted from SQL.
+@derive(Eq, Show)
+pub struct DashUser {
+    pub id: str,
+    pub email: str,
+    pub created_at: str,
+}
+
+// Outcome classes for one-time code consumption.
+pub enum DashMagicKind {
+    Consumed,
+    Expired,
+    NotFound,
+}
+
+pub struct DashConsume {
+    pub kind: DashMagicKind,
+    pub user_id: str,
+}
+
+// Outcome classes for Bearer session resolution.
+pub enum DashSessionKind {
+    Ok,
+    MissingBearer,
+    MalformedBearer,
+    UnknownToken,
+}
+
+pub struct DashSession {
+    pub kind: DashSessionKind,
+    pub user: Option<DashUser>,
+}
+
+// created_at serialization expression for an instant_users column (upstream
+// serializes java.util.Date through cheshire's default UTC date format).
+// Upstream migrations type the column as naive `timestamp` (JDBC writes UTC
+// wall time there), Blood's bootstrap uses timestamptz; branch on udt_name
+// like the auth_triples_created_at_ms capability probe. A failed catalog
+// lookup defaults to the timestamptz branch (Blood deployments). `column` is
+// interpolated verbatim so JOINed queries can qualify it.
+fn dash_users_ts_expr(mut storage: Storage, column: str) -> str needs { std.sys.Net, std.sys.Poll } {
+    let rows = storage.conn.query(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_users' AND column_name='created_at' AND udt_name='timestamptz')",
+        [],
+        860,
+        .Auto,
+    ) catch {
+        _ => return "to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')".clone(),
+    }
+    for row in rows.rows {
+        let is_tz = auth_row_text(row, 0) == Option.Some("t".clone())
+        if is_tz {
+            return "to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')".clone()
+        }
+        return "to_char(${column}, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')".clone()
+    }
+    "to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')".clone()
+}
+
+// Minimal {id,email,created_at} JSON for a dashboard user (upstream
+// me-get/dash-get embed the full instant-user record; the contract pins this
+// subset). Field order matches upstream's map serialization.
+fn dash_user_json(u: DashUser) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, u.id)
+    out.push_str(",\"email\":")
+    json_escape_into(mut out, u.email)
+    out.push_str(",\"created_at\":")
+    json_escape_into(mut out, u.created_at)
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+// Upstream instant-user-model/get-by-email. Emails are stored coerced
+// (trimmed, lowercased), so the lookup parameter must already be coerced.
+fn dash_find_user_by_email(mut storage: Storage, email_addr: str) -> Option<DashUser> needs { std.sys.Net, std.sys.Poll } {
+    let ts = dash_users_ts_expr(mut storage, "created_at".clone())
+    let rows = storage.conn.query(
+        "SELECT id::text, email, ${ts} FROM instant_users WHERE email=$1::text",
+        [pg.Param.text(email_addr)],
+        861,
+        .Auto,
+    ) catch {
+        _ => return Option.None<DashUser>,
+    }
+    for row in rows.rows {
+        let id = match auth_row_text(row, 0) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        let email = match auth_row_text(row, 1) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        let created = match auth_row_text(row, 2) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        return Option.Some(DashUser { id, email, created_at: created })
+    }
+    Option.None<DashUser>
+}
+
+// Upstream instant-user-model/get-by-id! shape for the verify response.
+fn dash_user_by_id(mut storage: Storage, user_id: str) -> Option<DashUser> needs { std.sys.Net, std.sys.Poll } {
+    let uid = match auth_uuid_param(user_id) {
+        .Some(v) => v,
+        .None => return Option.None<DashUser>,
+    }
+    let ts = dash_users_ts_expr(mut storage, "created_at".clone())
+    let rows = storage.conn.query(
+        "SELECT id::text, email, ${ts} FROM instant_users WHERE id=$1::uuid",
+        [pg.Param.uuid(uid)],
+        869,
+        .Auto,
+    ) catch {
+        _ => return Option.None<DashUser>,
+    }
+    for row in rows.rows {
+        let id = match auth_row_text(row, 0) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        let email = match auth_row_text(row, 1) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        let created = match auth_row_text(row, 2) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        return Option.Some(DashUser { id, email, created_at: created })
+    }
+    Option.None<DashUser>
+}
+
+// Upstream instant-user-model/ensure shape: fetch, else insert (the email is
+// UNIQUE on both the upstream and Blood schemas, so a concurrent insert
+// loses the race gracefully) and re-read. `email_addr` must be coerced.
+fn dash_find_or_create_user(mut storage: Storage, email_addr: str) -> Option<DashUser> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let existing = dash_find_user_by_email(mut storage, email_addr.clone())
+    if existing.is_some() { return existing }
+    let new_id = match auth_new_uuid_text() {
+        .Some(v) => v,
+        .None => return Option.None<DashUser>,
+    }
+    let nid = match auth_uuid_param(new_id) {
+        .Some(v) => v,
+        .None => return Option.None<DashUser>,
+    }
+    let _ = storage.conn.exec(
+        "INSERT INTO instant_users(id, email) VALUES($1::uuid, $2::text) ON CONFLICT (email) DO NOTHING",
+        [pg.Param.uuid(nid), pg.Param.text(email_addr.clone())],
+        862,
+        .Auto,
+    ) catch {
+        _ => return Option.None<DashUser>,
+    }
+    dash_find_user_by_email(mut storage, email_addr)
+}
+
+// Dashboard one-time code creation (upstream instant-user-magic-code-model/
+// create!): a fresh row per send, code stored as its SHA-256 hex (Blood
+// hash-at-rest; upstream stores plaintext — documented deviation that keeps
+// verification behavior identical). Returns the plaintext code for the
+// rendered email only.
+fn dash_create_magic_code(mut storage: Storage, user_id: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let uid = match auth_uuid_param(user_id) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let row_id = match auth_new_uuid_text() {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let rid = match auth_uuid_param(row_id.clone()) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let code = match new_magic_code() {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let hashed = match hash_magic_code(code.clone()) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let inserted = storage.conn.exec(
+        "INSERT INTO instant_user_magic_codes(id, code, user_id) VALUES($1::uuid, $2::text, $3::uuid)",
+        [pg.Param.uuid(rid), pg.Param.text(hashed), pg.Param.uuid(uid)],
+        863,
+        .Auto,
+    ) catch {
+        _ => return Option.None<str>,
+    }
+    if inserted != 1 { return Option.None<str> }
+    Option.Some(code)
+}
+
+// Atomic consume (upstream instant-user-magic-code-model/consume!): delete
+// every magic-code row matching the hashed code and coerced email, then
+// decide expiry from the deleted row's created_at INSIDE the same statement
+// (the interval floor is computed by Postgres, so naive-timestamp rows from
+// upstream migrations and timestamptz rows from Blood both compare). Like
+// upstream, an expired code is burned by the delete before the expiry
+// verdict, and a wrong code matches nothing. Storage failures fail closed as
+// NotFound; the caller renders the same envelope upstream's assert-record!
+// produces. The user id travels in the struct so callers never match payload
+// variants.
+fn dash_consume_magic_code(mut storage: Storage, email_addr: str, code: str) -> DashConsume needs { std.sys.Net, std.sys.Poll } {
+    let missing = DashConsume { kind: DashMagicKind.NotFound, user_id: "".clone() }
+    let hashed = match hash_magic_code(code) {
+        .Some(v) => v,
+        .None => return missing,
+    }
+    let rows = storage.conn.query(
+        "DELETE FROM instant_user_magic_codes m USING instant_users u WHERE m.user_id=u.id AND m.code=$1::text AND u.email=$2::text RETURNING u.id::text, (m.created_at > now() - ('${DASH_MAGIC_CODE_EXPIRY_MINUTES} minutes')::interval)",
+        [pg.Param.text(hashed), pg.Param.text(email_addr)],
+        864,
+        .Auto,
+    ) catch {
+        _ => return missing,
+    }
+    for row in rows.rows {
+        let user_id = match auth_row_text(row, 0) {
+            .Some(v) => v,
+            .None => return missing,
+        }
+        let fresh = auth_row_text(row, 1) == Option.Some("t".clone())
+        if fresh {
+            return DashConsume { kind: DashMagicKind.Consumed, user_id }
+        }
+        return DashConsume { kind: DashMagicKind.Expired, user_id: "".clone() }
+    }
+    missing
+}
+
+// Session token mint (upstream instant-user-refresh-token-model/create!):
+// the opaque client-visible token IS the fresh row id, stored plaintext like
+// upstream. Blood models no refresh rotation yet: one row = one session.
+fn dash_create_refresh_token(mut storage: Storage, user_id: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let uid = match auth_uuid_param(user_id) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let row_id = match auth_new_uuid_text() {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let rid = match auth_uuid_param(row_id.clone()) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let inserted = storage.conn.exec(
+        "INSERT INTO instant_user_refresh_tokens(id, user_id) VALUES($1::uuid, $2::uuid)",
+        [pg.Param.uuid(rid), pg.Param.uuid(uid)],
+        865,
+        .Auto,
+    ) catch {
+        _ => return Option.None<str>,
+    }
+    if inserted != 1 { return Option.None<str> }
+    Option.Some(row_id)
+}
+
+// Resolve a session token to its user (upstream
+// instant-user-model/get-by-refresh-token). The token is the row id; unknown
+// or malformed tokens yield None and the caller maps them to the upstream
+// envelopes.
+fn dash_resolve_refresh_token(mut storage: Storage, token: str) -> Option<DashUser> needs { std.sys.Net, std.sys.Poll } {
+    let tid = match auth_uuid_param(token) {
+        .Some(v) => v,
+        .None => return Option.None<DashUser>,
+    }
+    let ts = dash_users_ts_expr(mut storage, "u.created_at".clone())
+    let rows = storage.conn.query(
+        "SELECT u.id::text, u.email, ${ts} FROM instant_users u JOIN instant_user_refresh_tokens t ON u.id=t.user_id WHERE t.id=$1::uuid",
+        [pg.Param.uuid(tid)],
+        866,
+        .Auto,
+    ) catch {
+        _ => return Option.None<DashUser>,
+    }
+    for row in rows.rows {
+        let id = match auth_row_text(row, 0) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        let email = match auth_row_text(row, 1) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        let created = match auth_row_text(row, 2) {
+            .Some(v) => v,
+            .None => return Option.None<DashUser>,
+        }
+        return Option.Some(DashUser { id, email, created_at: created })
+    }
+    Option.None<DashUser>
+}
+
+// Index just past the LAST "Bearer " occurrence at/after `start` (upstream
+// string/split #"Bearer " takes everything after the final separator).
+// Recursion is bounded by the header length.
+fn dash_bearer_scan(raw: str, start: u64, last: Option<u64>) -> Option<u64> {
+    if start >= raw.len() { return last }
+    let slice = raw[start..raw.len()].clone()
+    let rel = slice.find("Bearer ") catch { std.NotFound {} => return last }
+    dash_bearer_scan(raw, start + rel + 7, Option.Some(start + rel))
+}
+
+// Pure Bearer extraction for dashboard routes. The token is everything
+// after the last case-sensitive "Bearer " occurrence, trimmed (upstream
+// split semantics, including its quirks: "Bearer A Bearer B" -> "B",
+// "bearer x" -> the whole trimmed value, "Bearer " -> ""). None means the
+// header itself was absent — the caller renders upstream's param-missing
+// 400.
+fn dash_bearer_token(value: Option<str>) -> Option<str> {
+    let raw = match value {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    match dash_bearer_scan(raw.clone(), 0, Option.None<u64>) {
+        .Some(i) => Option.Some(raw[i + 7..raw.len()].clone().trim()),
+        .None => Option.Some(raw.clone().trim()),
+    }
+}
+
+// Full dashboard session resolution for Bearer-authenticated GETs: absent
+// header -> MissingBearer, non-UUID token -> MalformedBearer (upstream's
+// uuid coercion throws param-malformed), unknown token -> UnknownToken
+// (upstream asserts the record with :auth? true, which wrap-errors upgrades
+// to 401).
+fn dash_resolve_session(mut storage: Storage, authorization: Option<str>) -> DashSession needs { std.sys.Net, std.sys.Poll } {
+    let token = match dash_bearer_token(authorization) {
+        .Some(v) => v,
+        .None => return DashSession { kind: DashSessionKind.MissingBearer, user: Option.None<DashUser> },
+    }
+    if auth_uuid_param(token.clone()).is_none() {
+        return DashSession { kind: DashSessionKind.MalformedBearer, user: Option.None<DashUser> }
+    }
+    match dash_resolve_refresh_token(mut storage, token) {
+        .Some(u) => DashSession { kind: DashSessionKind.Ok, user: Option.Some(u) },
+        .None => DashSession { kind: DashSessionKind.UnknownToken, user: Option.None<DashUser> },
+    }
+}
+
+// Upstream email/coerce: trim + ASCII lowercase, then the shape check.
+// None when the value cannot be an email at all (the route answers 400
+// param-malformed; storage/delivery failures surface as 500 later, so the
+// two classes stay distinguishable).
+fn dash_coerce_email(maybe_email: str) -> Option<str> {
+    let coerced = std.text.ascii_lower_str(std.text.trim(maybe_email))
+    if valid_email(coerced.clone()) {
+        return Option.Some(coerced)
+    }
+    Option.None<str>
+}
+
+// "24 hours"/"10 minutes" expiry phrasing shared by the app-scoped and
+// dashboard email renderers (upstream formats the same values).
+fn friendly_expiry_text(minutes: i64) -> str {
+    if minutes >= 60 {
+        let hours = minutes / 60
+        if hours > 1 { "${hours} hours".clone() } else { "1 hour".clone() }
+    } else {
+        if minutes > 1 { "${minutes} minutes".clone() } else { "1 minute".clone() }
+    }
+}
+
+// Dashboard email sender identity (upstream config/dashboard-email-sender
+// defaults). Blood does not plumb the INSTANT_DASHBOARD_EMAIL_SENDER_*
+// environment variables yet, so the upstream defaults are pinned here.
+pub const DASH_MAGIC_CODE_SENDER_NAME: str = "Instant"
+pub const DASH_MAGIC_CODE_SENDER_EMAIL: str = "verify@dash-pm.instantdb.com"
+
+// Renders the dashboard magic-code email (upstream dash/routes
+// magic-code-email): the sender NAME doubles as the "app title", the
+// standard-body wrapper carries the Welcome paragraph, and the expiry copy
+// reads "10 minutes" (DASH_MAGIC_CODE_EXPIRY_MINUTES through
+// friendly_expiry_text). app_id stays empty — there is no app to attribute —
+// so the spool renders an empty X-Instant-App-Id header (documented). The
+// plaintext code appears only in subject/body_html, exactly as mailed.
+fn render_dash_magic_code_email(to: str, code: str) -> MagicCodeEmail {
+    let title = DASH_MAGIC_CODE_SENDER_NAME.clone()
+    let expiration = friendly_expiry_text(DASH_MAGIC_CODE_EXPIRY_MINUTES)
+    let subject = "${code} is your verification code for ${title}"
+    let body = "<div style='background:#f6f6f6;font-family:Helvetica,Arial,sans-serif;line-height:1.6;font-size:18px'><div style='max-width:650px;margin:0 auto;background:white;padding:20px'><p><strong>Welcome,</strong></p><p>You asked to join ${title}. To complete your registration, use this verification code:</p><h2 style=\"text-align: center\"><strong>${code}</strong></h2><p>Copy and paste this into the confirmation box, and you'll be on your way.</p><p>Note: This code will expire in ${expiration}, and can only be used once. If you didn't request this code, please reply to this email.</p></div></div>"
+    MagicCodeEmail {
+        app_id: "".clone(),
+        to: to.clone(),
+        from_email: DASH_MAGIC_CODE_SENDER_EMAIL.clone(),
+        from_name: DASH_MAGIC_CODE_SENDER_NAME.clone(),
+        subject,
+        body_html: body,
+    }
+}
+
+// Dashboard magic-code send (upstream dash send-magic-code-post minus rate
+// limiting and the signup-closure flags, which Blood does not model yet —
+// documented deviations; upstream defaults leave signups open). Coerced
+// email in, find-or-create the instant user, mint the one-time hashed code,
+// hand the rendered email to MagicCodeMail. False on any storage or delivery
+// failure; the plaintext code never leaves the email.
+pub fn dash_send_magic_code(mut storage: Storage, email_addr: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, MagicCodeMail } {
+    let user = match dash_find_or_create_user(mut storage, email_addr.clone()) {
+        .Some(u) => u,
+        .None => return false,
+    }
+    let code = match dash_create_magic_code(mut storage, user.id.clone()) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let email = render_dash_magic_code_email(email_addr.clone(), code)
+    MagicCodeMail.send(email)
+}
+
+// Dashboard "apps" list (upstream app-model/get-all-for-user, narrowed to
+// the contract subset {id,title,created_at}): apps the user created plus
+// apps owned by any org they belong to. apps.created_at is timestamptz on
+// both the upstream and Blood schemas, so the UTC render is unconditional.
+fn dash_apps_json_for_user(mut storage: Storage, user_id: str) -> Option<str> needs { std.sys.Net, std.sys.Poll } {
+    let uid = match auth_uuid_param(user_id) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let rows = storage.conn.query(
+        "SELECT DISTINCT a.id::text, a.title, to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM apps a LEFT JOIN org_members om ON om.org_id=a.org_id WHERE a.creator_id=$1::uuid OR om.user_id=$1::uuid ORDER BY 3, 1",
+        [pg.Param.uuid(uid)],
+        867,
+        .Auto,
+    ) catch {
+        _ => return Option.None<str>,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for row in rows.rows {
+        if !first { out.push_str(",") }
+        first = false
+        let id = match auth_row_text(row, 0) {
+            .Some(v) => v,
+            .None => return Option.None<str>,
+        }
+        let title = match auth_row_text(row, 1) {
+            .Some(v) => v,
+            .None => return Option.None<str>,
+        }
+        out.push_str("{\"id\":")
+        json_escape_into(mut out, id)
+        out.push_str(",\"title\":")
+        json_escape_into(mut out, title)
+        out.push_str(",\"created_at\":")
+        match auth_row_text(row, 2) {
+            .Some(ts) => json_escape_into(mut out, ts),
+            .None => out.push_str("null"),
+        }
+        out.push_byte(0x7d)
+    }
+    out.push_str("]")
+    Option.Some(out.to_str() ?? "[]")
+}
+
+// Dashboard "orgs" list (upstream org-model/get-all-for-user, narrowed to
+// {id,title,created_at,role}): orgs the user holds a membership in, with the
+// membership role. orgs.created_at is timestamptz on both schemas.
+fn dash_orgs_json_for_user(mut storage: Storage, user_id: str) -> Option<str> needs { std.sys.Net, std.sys.Poll } {
+    let uid = match auth_uuid_param(user_id) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let rows = storage.conn.query(
+        "SELECT o.id::text, o.title, to_char(o.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), om.role FROM orgs o JOIN org_members om ON om.org_id=o.id WHERE om.user_id=$1::uuid ORDER BY o.created_at, o.id",
+        [pg.Param.uuid(uid)],
+        868,
+        .Auto,
+    ) catch {
+        _ => return Option.None<str>,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for row in rows.rows {
+        if !first { out.push_str(",") }
+        first = false
+        let id = match auth_row_text(row, 0) {
+            .Some(v) => v,
+            .None => return Option.None<str>,
+        }
+        let title = match auth_row_text(row, 1) {
+            .Some(v) => v,
+            .None => return Option.None<str>,
+        }
+        let role = match auth_row_text(row, 3) {
+            .Some(v) => v,
+            .None => return Option.None<str>,
+        }
+        out.push_str("{\"id\":")
+        json_escape_into(mut out, id)
+        out.push_str(",\"title\":")
+        json_escape_into(mut out, title)
+        out.push_str(",\"created_at\":")
+        match auth_row_text(row, 2) {
+            .Some(ts) => json_escape_into(mut out, ts),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"role\":")
+        json_escape_into(mut out, role)
+        out.push_byte(0x7d)
+    }
+    out.push_str("]")
+    Option.Some(out.to_str() ?? "[]")
+}
+
+// GET /dash payload (upstream dash-get, narrowed to the contract subset):
+// minimal app/org records, null profile and empty invites (profiles and
+// member invites are not modeled), superuser false with no
+// instant_config_app_id (the instant config app is not modeled), and the
+// static sunset defaults upstream's flags resolve to unset.
+fn dash_payload_json(mut storage: Storage, user: DashUser) -> Option<str> needs { std.sys.Net, std.sys.Poll } {
+    let apps = match dash_apps_json_for_user(mut storage, user.id.clone()) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let orgs = match dash_orgs_json_for_user(mut storage, user.id.clone()) {
+        .Some(v) => v,
+        .None => return Option.None<str>,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"apps\":")
+    out.push_str(apps)
+    out.push_str(",\"superuser\":false,\"orgs\":")
+    out.push_str(orgs)
+    out.push_str(",\"profile\":null,\"invites\":[],\"user\":")
+    out.push_str(dash_user_json(user))
+    out.push_str(",\"sunset\":{\"stage\":\"none\",\"app-creation-allowed\":true,\"billing-closed\":false,\"paid-features-free\":false}}")
+    Option.Some(out.to_str() ?? "{}")
 }
