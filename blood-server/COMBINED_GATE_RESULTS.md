@@ -2661,3 +2661,173 @@ migrations + seeded app/token, port 8940):
 - Unchanged: `daec073c` excluded/untouched; slice 4 APPROVED at `7d339e08`
   (inclusion pending compose-compat acceptance); dashboard D1 gated on
   compose-compat acceptance; no PR merged, no landing/deploy/schedule.
+
+### 21:21 UTC — Compose-compat verifier `711c1dff` COMPLETE PASS 5/5 at exact `848a6c15`; isolation raw 67/68 attributed to fixture-owned pooled HTTP connection — cleanup gate stays OPEN; D1 writer `0cbafb27` + fixture follow-up `516a0dd9` dispatched
+
+- **Task `711c1dff-ac06-4526-8a76-8be83c6a6958` COMPLETE** (review, target
+  `opencode/aistack/coding-go`, read-only worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/review/compat-848a6c15`,
+  clean before/after). Report
+  `/tmp/opencode/verify-compat-848a6c15/summary.md` (98 lines, 19,207 B,
+  teardown 20:57:53Z). Binary rebuilt from source: 2,944,256 B,
+  sha256 `abf657d8abb577e54c9f2ec64d3faf6c0d674233b1f23c620b46345888bbc626`
+  == writer's artifact. HEAD `848a6c153ec907648215b0000ace85ea34c1d1c1`.
+  - **Suite 1 stock PASS:** exit 0, `failed:false`, 30 rows, 12 `ok:false`
+    (rows 11/12/13 incl. 0-based idx 11); **29/30 normalized-identical**,
+    sole delta **idx 13** `send_magic_code sendMagicCode via SDK`
+    (`hasCode` false `{"sent":true}` vs ref true); master
+    `compare-magic.mjs` sha256 `310c310398718f55db6807f2ef0b4c7306c0fb89dfa30d4edb811cc91c6b4ed1`
+    copied verbatim; server pid 2579487 port 8962, fresh DB
+    `instant_blood_gate_compatverify_stock`.
+  - **Suite 2 restart PASS:** exit 0, `goal 179b7bf6-ceea-41be-86ae-d9470b5e1eba
+    persisted across server restart` (app 43f75a8a-f3b0-4e59-80c0-1b755c93f304,
+    port 8963); port free, no leftover server.
+  - **Suite 3 isolation PASS only on fixture-connection attribution — raw
+    `67 passed, 1 failed / 68 checks` in 3/3 runs.** Sole failing check
+    `load.conn.cleanup` `established=2` (`<=1` allowed). Check-ID set identical
+    to anchor `19-37-11` (68/68); 0 errors, 0 cross-tenant violations,
+    `wsViol=0 sweepA=0 sweepB=0`; by-surface counts identical (http-admin 16,
+    ws 16, storage 11, magic-code 10, cap-framing 4, load 11); RSS bootIdle
+    2.6–2.8 MiB → peak/end 5.1–5.2 MiB. Attribution (passive read-only
+    inode→PID observer, run 3, `conn-observer.log`): `establishedConnsOnPort`
+    counts both ends of one loopback connection; lingering pair = client-side
+    inode 2744669247 owned by **fixture node pid 2724309** (local port `904A`)
+    ↔ server pid 2724563 accepted peer; single pooled undici keep-alive
+    socket reused by fixture `fetch` probes, last used by `load.server.alive`
+    ~20:54:26.7 racing fixture `sleep(4000)` (`cleanupWaitMs=4000`). Server has
+    no idle closer (unchanged from ancestors; server.blood merge delta is
+    magic-code route logic only). Precedent fixture flake `2027-01-01T20-17-15`
+    on approved `3b1c327e`/port 8958. **Raw failure retained; cleanup gate
+    remains OPEN for the final candidate** — isolation is NOT called 68/68.
+  - **Suite 4 memory PASS:** unmodified `memory.mjs` (sha `f2f1a305…`) exit 1
+    with pre-existing `InstantError: Permission denied: not perms-pass?`
+    reproduced; override applied exactly (diff vs reference empty; worktree
+    original vs reference = 73 insertions, 0 deletions/modifications; worktree
+    file untouched); passing run: `480 updates across 40 rounds, RSS 4684 ->
+    4684 KB (slope 0.0 KB/round), HWM 4684 KB, pg connections max 1 settled 1`.
+  - **Suite 5 local delivery PASS (positive smoke only):** server pid 2822141
+    port 8962 on `…_stock`, own `BLOOD_MAGIC_MAIL_DIR`; `POST
+    /admin/send_magic_code` → 200 `{"sent":true}`; one `.eml`
+    `1798837003821997141-1f8c8872-4b49-4727-bbce-1fe9a1c9e63a-3016bacc9e57.eml`;
+    last-12 `3016bacc9e57` == `sha256("verify-delivery@example.com")[0:12]`;
+    `To: verify-delivery@example.com`; code `344534` only in message; `POST
+    /admin/verify_magic_code` → 200 `created:true`; server log 0 email/code
+    occurrences, one redacted notice. No unwritable-outbox failure test.
+  - **Audits:** merge `ac2a44a4` parents `527c8d98`/`3b1c327e`; `848a6c15` vs
+    `ac2a44a4` only PROGRESS +18/−0; ancestors `66360a5f`, `ca27f5a0`,
+    `43c9379c`, `b26d732c`, `527c8d98`, `3b1c327e`, `daec073c` (enters via
+    `3b1c327e` only); exclusions not-ancestor `7d339e08`, `27b613fe`,
+    `1a93fcb4`, `41b80367`, `8bf29a33`, `7eebfa1b`, `bdf382d8`; 5 auth files
+    byte-identical to `3b1c327e`; merge delta 6 files +706/−16; PROGRESS both
+    sides verbatim.
+  - **Side effect documented:** suite 1 stock server (no
+    `BLOOD_MAGIC_MAIL_DIR`) ran on auth-delivery head, so row 13's default
+    `MagicCodeMail.Spool` delivered one `.eml` (`To: stock-magic-b@example.com`,
+    `X-Instant-App-Id: 11111111-…`, subject `compat-stock-a`, mtime
+    20:47:15.299) into shared `/tmp/instant-magic-mail-outbox`; ownership proven
+    and file+dir removed at teardown (absent pre-run, absent end).
+  - **Teardown:** ports 8962–8965 free; no verifier-binary process; `%compatverify%`
+    and iso-prefix DB counts 0; worktree clean; integration dir restored to
+    four files; shared outbox absent; killed only recorded PIDs 2579487 and
+    2822141; isolation fixture dir only gained its own 6 timestamped artifacts.
+- **Verifier PASS recorded for `848a6c15`; acceptance of `848a6c15` as final
+  candidate remains gated on cleanup-gate closure and Ashutosh's merge approval.**
+- **New ownership — isolation fixture follow-up `516a0dd9-59ea-41ff-8cf2-cf1f93e846d9`**
+  (test, shared, target `opencode/aistack/coding-go`) dispatched 21:19 UTC.
+  Evidence `/tmp/opencode/isolation-fixture-followup-20270101/` (owns it);
+  ports **8967–8969**; DB prefix `instant_blood_gate_isofix_`; original fixture
+  sha256 `52032bfea548cf256b465c2d38d7bde300458d850dcd0f074654c1578006ad05`
+  recorded before edit (copy-only in evidence dir; shared original never
+  modified). Brief: copy `run.mjs` into evidence dir, edit ONLY the copy so
+  the fixture explicitly closes/awaits its own HTTP client connections before
+  the SAME unchanged `load.conn.cleanup` check (`est <= 1`,
+  `cleanupWaitMs=4000`, `loadSeconds=65`, `wsPerApp=24`, `httpTxWorkers=3`
+  all unchanged; check IDs/surfaces/summary/watchdog/RSS unchanged), redirect
+  copy `outDir` into evidence dir, record copy-vs-original diff purity. Runs
+  sequentially, one server at a time, binaries by exact sha256, never rebuilt:
+  accepted comparator anchor `527c8d98` binary
+  `/tmp/opencode/verify-composeorgsops-527c8d98/instant-blood-527c8d98`
+  sha256 `9b64e41435f8005bcec627ce73ebd56ad1dff4aa276b300d086516bfb594a9d0`
+  on 8967; candidate `848a6c15` binary
+  `/tmp/opencode/verify-compat-848a6c15/instant-blood-848a6c15`
+  sha256 `abf657d8abb577e54c9f2ec64d3faf6c0d674233b1f23c620b46345888bbc626`
+  runs 1/2 on 8968/8969; optional daec073c-binary control on fresh DB/port
+  8967 after anchor. Report raw exit/results/summary/`load.conn.cleanup`
+  detail/errors/cross-tenant/by-surface/RSS/txCount, exact-PID-only cleanup,
+  `%isofix%` count 0, shared fixture dir untouched, write
+  `report.md`. Awaiting completion notice.
+- **New ownership — dashboard D1 writer `0cbafb27-189e-4315-8997-fe60002bc5be`**
+  (implementation, shared, target `opencode/aistack/coding-go`) dispatched
+  21:19 UTC. Worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-dash-auth-session`
+  at `848a6c15`, branch `feat/blood-dash-auth-session` (clean); evidence
+  `/tmp/opencode/dash-d1-20270101/`; ports **8970–8972**; DBs
+  `instant_blood_gate_dashd1_*`. Scope per scoping `e4f6fa1b`: D1 = dashboard
+  session issue/verify + `POST /dash/auth/send_magic_code|verify_magic_code`
+  + `GET /dash`, `/dash/me`; excludes D2/D3/D4 and other `/dash`/`/superadmin`
+  routes. Session-token identity (R3) chosen/documented by writer;
+  recommended upstream-mirror additive tables
+  `instant_user_refresh_tokens(id uuid PK, user_id uuid REFERENCES
+  instant_users(id) ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT
+  now())` and `instant_user_magic_codes(id uuid PK, code text, user_id uuid
+  REFERENCES instant_users(id) ON DELETE CASCADE, created_at)` in fresh DDL +
+  idempotent in-place addition (org-table precedent); Bearer session token =
+  `instant_user_refresh_tokens.id` per DASH:24 / upstream `req->auth-user!`;
+  do not reuse app-scoped triples refresh tokens. Upstream reference shapes
+  (source of truth): send → `{:sent true}`; verify → `{:token refresh-token-id
+  :user {:id :email :created_at}}`; `/dash` → `{apps, superuser, orgs,
+  profile, invites, user, sunset}` (+ `instant_config_app_id` only when
+  superuser); `/dash/me` → `{user}`; wrong/expired/replayed → 400 envelope; no
+  code/recipient in responses/logs. New `dash_tests.blood` hermetic + ≥1
+  `@tag("postgres")` round trip; build release binary sha256, focused + full
+  gate (174 at `848a6c15` + new), native sweep (76 + new PG), restart.mjs,
+  stock compare-magic.mjs (29/30, delta idx 13), local delivery smoke, teardown
+  proof; commit + push branch, no PR. **Implementation/PR remains gated on
+  cleanup closure + acceptance; this entry records naming and dependency.**
+- **Slice-5a writer `79a4a0a2` progress:** worktree
+  `feat/blood-schema-ops-slice5a-index-jobs` shows ` M blood-server/model.blood`
+  (implementation started); evidence dir `/tmp/opencode/schemaops-slice5a-20270101/`
+  still empty at 21:21 UTC; queued receipt request delivered (write concise
+  intermediate receipt to `report.md` at first compiled/tested milestone).
+  No build or test result yet.
+
+### 21:21 UTC — supervisor checkpoint 21:04 ACK (position 1437)
+
+- ACKed 21:04 UTC supervisor checkpoint (ledger was head `d8105d6d`; new
+  ledger commit accompanies this ACK). No user decision needed; healthy
+  streak 0; cadence 15 minutes.
+- Scope of the 21:04 framing accepted: isolation raw `67/68` on `848a6c15`
+  is retained with socket attribution to the fixture's own pooled HTTP
+  connection; zero cross-tenant violations; **cleanup gate remains OPEN for
+  the final candidate**. Thresholds and stock SDK unchanged; raw failures
+  preserved; suite may be PASS only on fixture-owned connection attribution.
+- **Assignments now registered (both dispatched 21:19 UTC, disjoint from each
+  other and from slice-5a):**
+  - Isolation fixture follow-up `516a0dd9-59ea-41ff-8cf2-cf1f93e846d9` —
+    bounded copy-only fixture close/await of own HTTP client connections before
+    the SAME cleanup check; verified binaries by exact sha256 from durable
+    receipts (anchor `527c8d98` sha `9b64e414…` on 8967; candidate `848a6c15`
+    sha `abf657d8…` runs 1/2 on 8968/8969; optional daec073c control on fresh
+    DB/port 8967); lanes 8967–8969; DBs `instant_blood_gate_isofix_*`; report
+    at `/tmp/opencode/isolation-fixture-followup-20270101/report.md`.
+  - Dashboard D1 writer `0cbafb27-189e-4315-8997-fe60002bc5be` — named on
+    published auth-compatible `848a6c15` with isolated fixtures (lanes
+    8970–8972, DBs `instant_blood_gate_dashd1_*`); evidence
+    `/tmp/opencode/dash-d1-20270101/`; session-token identity choice (R3)
+    documented or its concrete dependency recorded; implementation/PR stays
+    gated on cleanup closure + acceptance.
+- **Slice-5a receipt requested:** intermediate/final receipt requested from
+  slice-5a writer `79a4a0a2-fe3f-4585-81d6-2f0910b3532f`
+  (`/tmp/opencode/schemaops-slice5a-20270101/report.md`); local model edits
+  in flight, no compiled/tested evidence yet — progress not inferred beyond
+  the `model.blood` modification. Slice-5a targets focused in-memory 5, PG
+  1/1, native sweep 66/66, gate 170/170 + live + restart.
+- **Verifier `711c1dff` result recorded** (see previous section): binary
+  match, suite 1 stock 29/30 delta idx 13, suite 2 restart PASS, suite 3
+  isolation raw 67/68 (attributed; gate open), suite 4 memory PASS with
+  documented override, suite 5 local delivery PASS; teardown clean.
+- Unchanged: `daec073c` excluded/untouched; slice-4 inclusion plan = clean
+  merge with `848a6c15` (tree `575162721354066da4d1c43effd6cce7be2ed8f1`),
+  operationally after cleanup closure / `848a6c15` acceptance; no PR merged,
+  no landing, deployment, compiler pin change or schedule action; Blood 0.0.26
+  and all worktrees preserved.
