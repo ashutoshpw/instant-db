@@ -1,0 +1,367 @@
+namespace instant_blood
+
+// Pure authorization decision core for the dashboard slice (contract §4).
+//
+// No I/O, no headers, no DB access: callers resolve a `Caller` (token kind,
+// acting user, scopes, bound app) plus an `AppRef` and optional org
+// memberships, then ask the decision functions. Role resolution only trusts
+// the caller identity and `apps.creator_id`; the `app-id` / `as-*` headers of
+// a request are never inputs here, so they can never grant authority on
+// their own.
+
+// ---------------------------------------------------------------------------
+// Token kinds and scopes
+// ---------------------------------------------------------------------------
+
+pub enum TokenType {
+    DashboardSession,    // refresh-token session (Authorization: Bearer <refresh-token id>)
+    AppAdminToken,       // per-app admin token, bound to exactly one app
+    PersonalAccessToken, // user-scoped PAT with a scope set
+    OAuthAccessToken,    // OAuth access token with a scope set
+}
+
+pub const SCOPE_APPS_READ: str = "apps/read"
+pub const SCOPE_APPS_WRITE: str = "apps/write"
+pub const SCOPE_DATA_READ: str = "data/read"
+pub const SCOPE_DATA_WRITE: str = "data/write"
+pub const SCOPE_STORAGE_READ: str = "storage/read"
+pub const SCOPE_STORAGE_WRITE: str = "storage/write"
+
+pub struct Caller {
+    pub user_id: str,
+    pub token_type: TokenType,
+    pub scopes: Vec<str>,
+    pub bound_app_id: Option<str>,
+}
+
+pub fn has_scope_in(scopes: Vec<str>, scope: str) -> bool {
+    for s in scopes {
+        if s == scope {
+            return true
+        }
+    }
+    false
+}
+
+// Scope check for PAT/OAuth callers, e.g. has_scope(token, "apps/read").
+// Consumes the caller; dashboard sessions and app-admin tokens carry no
+// scopes, so any scope check on them is false.
+pub fn has_scope(caller: Caller, scope: str) -> bool {
+    let scopes = caller.scopes
+    has_scope_in(scopes, scope)
+}
+
+// ---------------------------------------------------------------------------
+// Role model: owner | admin | collaborator | none
+// ---------------------------------------------------------------------------
+
+pub enum AppRole {
+    Owner,
+    Admin,
+    Collaborator,
+    NoRole,
+}
+
+fn app_role_rank(r: AppRole) -> u64 {
+    let out = 0
+    match r {
+        AppRole.Owner => { out = 3 },
+        AppRole.Admin => { out = 2 },
+        AppRole.Collaborator => { out = 1 },
+        _ => { out = 0 },
+    }
+    out
+}
+
+fn rank_to_app_role(rank: u64) -> AppRole {
+    let r = AppRole.NoRole
+    if rank == 3 {
+        r = AppRole.Owner
+    }
+    if rank == 2 {
+        r = AppRole.Admin
+    }
+    if rank == 1 {
+        r = AppRole.Collaborator
+    }
+    r
+}
+
+// Membership role strings as stored upstream: org "owner"/"admin" rank as app
+// admin, per-app "collaborator" ranks as collaborator, plain org "member"
+// (without the collaborator role) ranks as none for app actions.
+fn membership_role_rank(role: str) -> u64 {
+    let out = 0
+    if role == "owner" || role == "admin" {
+        out = 2
+    }
+    if role == "collaborator" {
+        if out == 0 {
+            out = 1
+        }
+    }
+    out
+}
+
+pub struct Membership {
+    pub user_id: str,
+    pub org_id: str,
+    pub role: str,
+}
+
+pub struct AppRef {
+    pub id: str,
+    pub creator_id: str,
+    pub org_id: Option<str>, // .None => personal app
+}
+
+// Resolve the caller's role against the path app. Owner iff the caller is the
+// app creator (apps.creator_id); admin/collaborator come from org memberships
+// (org admins/owners are app admins; per-app collaborators are collaborators;
+// plain org members are none). App-admin tokens carry no user identity, so
+// they resolve to none here — their authority is the token binding, checked
+// separately via check_admin_token_binding.
+pub fn resolve_app_role(caller: Caller, app: AppRef, memberships: Vec<Membership>) -> AppRole {
+    if caller.user_id.len() == 0 {
+        return AppRole.NoRole
+    }
+    if caller.user_id == app.creator_id {
+        return AppRole.Owner
+    }
+    let org_opt = app.org_id
+    let org = match org_opt {
+        .Some(o) => o,
+        .None => return AppRole.NoRole,
+    }
+    let best = 0
+    for m in memberships {
+        if m.user_id == caller.user_id && m.org_id == org {
+            let rank = membership_role_rank(m.role)
+            if rank > best {
+                best = rank
+            }
+        }
+    }
+    rank_to_app_role(best)
+}
+
+// ---------------------------------------------------------------------------
+// Upstream error envelope: {type, message, hint?}
+// ---------------------------------------------------------------------------
+
+pub const ADMIN_TOKEN_MISMATCH_TYPE: str = "admin-token-mismatch"
+
+pub struct ErrorEnvelope {
+    pub status: u64,
+    pub etype: str,
+    pub message: str,
+    pub hint: Option<str>,
+}
+
+// Render the upstream JSON envelope shape. The `hint` field is omitted when
+// absent.
+pub fn envelope_to_json(e: ErrorEnvelope) -> str {
+    let t = json_str(e.etype.clone())
+    let m = json_str(e.message.clone())
+    let h_opt = e.hint
+    let hint_json = "".clone()
+    let has_hint = false
+    match h_opt {
+        .Some(h) => {
+            hint_json = json_str(h)
+            has_hint = true
+        },
+        .None => { has_hint = false },
+    }
+    let suffix = "}".clone()
+    if has_hint {
+        suffix = ",\"hint\":${hint_json}}"
+    }
+    "{\"type\":${t},\"message\":${m}${suffix}"
+}
+
+pub struct Decision {
+    pub allowed: bool,
+    pub denial: Option<ErrorEnvelope>,
+}
+
+fn az_allow() -> Decision {
+    Decision { allowed: true, denial: .None }
+}
+
+fn az_deny(status: u64, etype: str, message: str, hint: Option<str>) -> Decision {
+    Decision { allowed: false, denial: .Some(ErrorEnvelope { status: status, etype: etype, message: message, hint: hint }) }
+}
+
+fn az_deny_unauthorized(message: str) -> Decision {
+    az_deny(401, "unauthorized", message, .None)
+}
+
+fn az_deny_missing_scope(scope: str) -> Decision {
+    let message = "Token is missing the required scope: ${scope}"
+    let scope_hint = scope.clone()
+    let hint = "Request a token with the ${scope_hint} scope"
+    az_deny(403, "missing-scope", message, .Some(hint))
+}
+
+// True for PAT/OAuth tokens, which carry an explicit scope set. Dashboard
+// sessions and app-admin tokens are governed by role/binding instead.
+fn caller_is_scoped_token(caller: Caller) -> bool {
+    let scoped = false
+    match caller.token_type {
+        TokenType.PersonalAccessToken => { scoped = true },
+        TokenType.OAuthAccessToken => { scoped = true },
+        _ => { scoped = false },
+    }
+    scoped
+}
+
+// ---------------------------------------------------------------------------
+// App-admin token binding
+// ---------------------------------------------------------------------------
+
+// An app-admin token authorizes only its bound app. A token bound to app A
+// used against app B is denied with the upstream JSON envelope tagged
+// admin-token-mismatch (400 validation-style error). Non-admin token kinds
+// are not subject to binding and yield .None.
+pub fn admin_token_mismatch(bound_app_id: str, requested_app_id: str) -> Option<ErrorEnvelope> {
+    if bound_app_id == requested_app_id {
+        return .None
+    }
+    let message = "Admin token is bound to app ${bound_app_id}, not app ${requested_app_id}"
+    let requested_hint = requested_app_id.clone()
+    let hint = "Send the admin token issued for app ${requested_hint}"
+    .Some(ErrorEnvelope {
+        status: 400,
+        etype: ADMIN_TOKEN_MISMATCH_TYPE,
+        message: message,
+        hint: .Some(hint),
+    })
+}
+
+// Check a caller's app-admin token binding against the path app id. Returns
+// the mismatch envelope when the token is bound to a different app (or is an
+// admin token with no binding at all). Cross-app attempts surface this
+// envelope as 400; requests without a matching token never fall through to
+// header-derived authority.
+pub fn check_admin_token_binding(caller: Caller, requested_app_id: str) -> Option<ErrorEnvelope> {
+    let is_admin = false
+    match caller.token_type {
+        TokenType.AppAdminToken => { is_admin = true },
+        _ => { is_admin = false },
+    }
+    if !is_admin {
+        return .None
+    }
+    let bound_opt = caller.bound_app_id
+    let bound = match bound_opt {
+        .Some(id) => id,
+        .None => "".clone(),
+    }
+    admin_token_mismatch(bound, requested_app_id)
+}
+
+// ---------------------------------------------------------------------------
+// Decision functions (contract §4 authz matrix)
+// ---------------------------------------------------------------------------
+
+// Read app, list via dashboard: owner/admin/collaborator yes; org members
+// without the collaborator role no. Scoped tokens additionally need apps/read.
+pub fn decide_read_app(caller: Caller, role: AppRole) -> Decision {
+    let rank = app_role_rank(role)
+    if rank == 0 {
+        return az_deny_unauthorized("You do not have access to this app")
+    }
+    let scopes = caller.scopes
+    if caller_is_scoped_token(caller) {
+        if !has_scope_in(scopes, SCOPE_APPS_READ) {
+            return az_deny_missing_scope(SCOPE_APPS_READ)
+        }
+    }
+    az_allow()
+}
+
+// Create/rename app, read/write schema, push rules: collaborator and above,
+// with the write scope for scoped tokens (apps/write).
+pub fn decide_write_schema_rules(caller: Caller, role: AppRole) -> Decision {
+    let rank = app_role_rank(role)
+    if rank == 0 {
+        return az_deny_unauthorized("You do not have access to this app")
+    }
+    let scopes = caller.scopes
+    if caller_is_scoped_token(caller) {
+        if !has_scope_in(scopes, SCOPE_APPS_WRITE) {
+            return az_deny_missing_scope(SCOPE_APPS_WRITE)
+        }
+    }
+    az_allow()
+}
+
+// Create an app inside an org: requires org collaborator or better; plain org
+// members cannot create org apps. Scoped tokens need apps/write.
+pub fn decide_create_org_app(caller: Caller, org_role: AppRole) -> Decision {
+    decide_write_schema_rules(caller, org_role)
+}
+
+// Regenerate admin token: admin and above (collaborators denied).
+pub fn decide_regenerate_admin_token(caller: Caller, role: AppRole) -> Decision {
+    let rank = app_role_rank(role)
+    if rank < 2 {
+        return az_deny_unauthorized("Only the app owner or an org admin can regenerate the admin token")
+    }
+    let scopes = caller.scopes
+    if caller_is_scoped_token(caller) {
+        if !has_scope_in(scopes, SCOPE_APPS_WRITE) {
+            return az_deny_missing_scope(SCOPE_APPS_WRITE)
+        }
+    }
+    az_allow()
+}
+
+// Delete an org app: admin and above (collaborators denied).
+pub fn decide_delete_org_app(caller: Caller, role: AppRole) -> Decision {
+    let rank = app_role_rank(role)
+    if rank < 2 {
+        return az_deny_unauthorized("Only the app owner or an org admin can delete this app")
+    }
+    let scopes = caller.scopes
+    if caller_is_scoped_token(caller) {
+        if !has_scope_in(scopes, SCOPE_APPS_WRITE) {
+            return az_deny_missing_scope(SCOPE_APPS_WRITE)
+        }
+    }
+    az_allow()
+}
+
+// Delete a personal app: owner ONLY — org admins and collaborators are denied.
+pub fn decide_delete_personal_app(caller: Caller, role: AppRole) -> Decision {
+    let rank = app_role_rank(role)
+    if rank != 3 {
+        return az_deny_unauthorized("Only the app owner can delete a personal app")
+    }
+    let scopes = caller.scopes
+    if caller_is_scoped_token(caller) {
+        if !has_scope_in(scopes, SCOPE_APPS_WRITE) {
+            return az_deny_missing_scope(SCOPE_APPS_WRITE)
+        }
+    }
+    az_allow()
+}
+
+// /superadmin SDK routes: scoped PAT/OAuth tokens only — dashboard sessions
+// and app-admin tokens are never allowed. Read routes need apps/read, write
+// routes need apps/write.
+pub fn decide_superadmin_route(caller: Caller, write: bool) -> Decision {
+    if !caller_is_scoped_token(caller) {
+        return az_deny_unauthorized("Superadmin SDK routes require a personal access or OAuth token")
+    }
+    let scopes = caller.scopes
+    let needed = SCOPE_APPS_READ
+    if write {
+        needed = SCOPE_APPS_WRITE
+    }
+    if !has_scope_in(scopes, needed) {
+        return az_deny_missing_scope(needed)
+    }
+    az_allow()
+}
