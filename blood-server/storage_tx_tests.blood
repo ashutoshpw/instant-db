@@ -1057,3 +1057,116 @@ test "schema_ops_postgres_restore_attr_ident_collision_rolls_back" {
         assert snap4.triples.len() == 1
     }
 }
+
+@tag("postgres")
+test "schema_ops_postgres_required_commit_rollback_keeps_tx_id" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let aid = new_uuid()?
+        defer cleanup_app(mut storage, aid)?
+
+        let aid_u = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_id = new_uuid()?
+        let ident_id = new_uuid()?
+        let attr_title = new_uuid()?
+        let ident_title = new_uuid()?
+        let entity = new_uuid()?
+        let attr_id_u = try { pg.decode_uuid(attr_id.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_title_u = try { pg.decode_uuid(attr_title.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let entity_u = try { pg.decode_uuid(entity.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+
+        // Seed one complete entity through a plan: goal.id (unique) and
+        // goal.title (required). The catalog attrs load with this app's
+        // snapshot too, so the commit gate sees the same live state the
+        // server sees.
+        let a_id = Attr {
+            id: attr_id.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_id.clone(), etype: "goal".clone(), label: "id".clone() },
+            reverse: .None,
+            unique: true,
+            index: true,
+            required: false,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
+        }
+        let a_title = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: true,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
+        }
+        let seed_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [a_id.clone(), a_title.clone()],
+            attrs_delete: [],
+            attrs_soft_delete: [],
+            triples_upsert: [
+                Triple { e: entity.clone(), a: attr_id.clone(), v: test_json_str("\"${entity}\""), t: 1 },
+                Triple { e: entity.clone(), a: attr_title.clone(), v: test_json_str("\"ship\""), t: 1 },
+            ],
+            triples_delete: [],
+        }
+        let _ = Storage.commit_plan(mut storage, aid.clone(), seed_plan)?
+
+        let tx_count_sql = "SELECT count(*)::text FROM transactions WHERE app_id=$1"
+        let tx_max_sql = "SELECT coalesce(max(id),0)::text FROM transactions WHERE app_id=$1"
+        let baseline = q_text(mut storage, tx_max_sql, [pg.Param.uuid(aid_u)], 380)?
+        let tx_count1 = q_text(mut storage, tx_count_sql, [pg.Param.uuid(aid_u)], 381)?
+        assert tx_count1 == "1"
+
+        // Retracting the entity's last required title passes every step but
+        // fails at the commit-time gate with RequiredAttr. The gate runs
+        // inside apply_tx_steps, so commit_plan is never reached: no rows
+        // change and the durable tx id stays exactly where it was.
+        let snap = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        let db = AppDb.from_snapshot(snap)
+        let next = db.clone()
+        let retract = tx_json("[[\"retract-triple\",\"${entity}\",\"${attr_title}\",\"ship\"]]")
+        let err = try {
+            apply_tx_steps(mut next, retract, 5000)?
+            ""
+        } catch {
+            ModelError.RequiredAttr { attr_id, entity_id } => "${attr_id}/${entity_id}"
+            _ => "unexpected error"
+        }
+        assert err == "${attr_title}/${entity}"
+        let tx_count2 = q_text(mut storage, tx_count_sql, [pg.Param.uuid(aid_u)], 382)?
+        assert tx_count2 == "1"
+        let unchanged = q_text(mut storage, tx_max_sql, [pg.Param.uuid(aid_u)], 383)?
+        assert unchanged == baseline
+        let req_state = q_text(mut storage, "SELECT is_required::int::text FROM attrs WHERE app_id=$1 AND id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_title_u)], 384)?
+        assert req_state == "1"
+        let title_rows = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(attr_title_u)], 385)?
+        assert title_rows == "1"
+
+        // The delete-entity path is exempt from the requirement, so the same
+        // gate lets the tx through and the durable tx id strictly advances.
+        let next2 = db.clone()
+        let del = tx_json("[[\"delete-entity\",\"${entity}\"]]")
+        apply_tx_steps(mut next2, del, 6000)?
+        let del_plan = TransactionPlan.between(db, next2.clone())
+        let _ = Storage.commit_plan(mut storage, aid.clone(), del_plan)?
+        let tx_count3 = q_text(mut storage, tx_count_sql, [pg.Param.uuid(aid_u)], 386)?
+        assert tx_count3 == "2"
+        let advanced = q_text(mut storage, "SELECT (coalesce(max(id),0) > $2::bigint)::int::text FROM transactions WHERE app_id=$1", [pg.Param.uuid(aid_u), pg.Param.text(baseline)], 387)?
+        assert advanced == "1"
+        let entity_rows = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND entity_id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u)], 388)?
+        assert entity_rows == "0"
+    }
+}

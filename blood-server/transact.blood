@@ -16,8 +16,90 @@ pub fn apply_tx_steps(mut db: AppDb, steps: std.json.Value, now_ms: i64) -> i64 
         apply_tx_step(mut db, step, now_ms)?
         i += 1
     }
+    // Commit-time phase 2 (phase3 schema-ops spec, sections 4 and 7): after
+    // every step has applied to the staged copy, before tx_id is incremented
+    // or any storage plan is committed. A failure here discards the whole
+    // transaction: no tx_id bump in memory and, on storage-backed servers,
+    // commit_plan is never reached, so no rows and no durable tx id.
+    validate_required_at_commit(db)?
     db.tx_id += 1
     db.tx_id
+}
+
+// ---- commit-time required validation (phase3 schema-ops spec, section 4) ----
+
+// Reserved `$...` etypes cannot carry required=true outside the system
+// catalog app (same rule as storage.md migration 92's
+// prevent_required_on_reserved_attrs trigger): the check covers every live
+// attr of the committed state, so both add-attr and update-attr required
+// patches surface as BadAttr and the whole tx is discarded. The shared
+// catalog attrs load into every app's snapshot, so they are excluded by
+// their well-known ids rather than by app id.
+priv fn commit_rejects_reserved_required_attr(db: AppDb, a: Attr) -> bool {
+    a.required
+        && std.text.starts_with(a.forward.etype.clone(), "$")
+        && !is_system_catalog_attr_id(a.id.clone())
+        && db.id != SYSTEM_CATALOG_APP
+}
+
+// Validates the committed state: for every live attr with required=true,
+// every live entity of the attr's etype must hold at least one non-null
+// value. Null triples (index-job placeholders, spec section 5) neither
+// satisfy required nor keep an entity alive, and soft-deleted attrs are
+// invisible to the scan, so their preserved triples impose no requirement
+// and do not keep their entities alive. delete-entity is exempt because a
+// deleted entity has no live triples left, and deleting a required attr
+// clears its requirement before this runs (soft_delete_attr resets the
+// flag). Cardinality-one attrs hold at most one triple per entity by
+// construction (add_triple replaces), so "at least one" also enforces
+// exactly one. Validating the whole live state subsumes the upstream
+// affected-entity and update-attr-required checks (triple-model
+// validate-required! and attr-model validate-update-required!): any entity
+// the tx regressed fails, and turning required=true over entities that
+// lack values fails. Failures carry the first missing (attr, entity) pair.
+priv fn validate_required_at_commit(db: AppDb) fails { ModelError } {
+    let reqs: Vec<Attr> = []
+    let ids = db.attrs.keys()
+    for id in ids {
+        match db.attrs.lookup(id) {
+            .Some(a) => {
+                if !attr_is_live(a.clone()) { continue }
+                if commit_rejects_reserved_required_attr(db, a.clone()) {
+                    fail .BadAttr { message: "${a.forward.etype}.${a.forward.label} is a reserved system attr: required_set_on_reserved_attrs" }
+                }
+                if a.required {
+                    reqs.push(a.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    for req in reqs {
+        let etype = req.forward.etype.clone()
+        // One scan collects the etype's live entities (non-null triples of
+        // live attrs of this etype) and the entities satisfied on this attr.
+        let alive: Vec<str> = []
+        let satisfied: Vec<str> = []
+        for t in db.triples {
+            if t.v.is_null() { continue }
+            if t.a == req.id && !satisfied.contains(t.e.clone()) {
+                satisfied.push(t.e.clone())
+            }
+            match db.attrs.lookup(t.a.clone()) {
+                .Some(a) => {
+                    if attr_is_live(a.clone()) && a.forward.etype == etype && !alive.contains(t.e.clone()) {
+                        alive.push(t.e.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        for e in alive {
+            if !satisfied.contains(e.clone()) {
+                fail .RequiredAttr { attr_id: req.id.clone(), entity_id: e.clone() }
+            }
+        }
+    }
 }
 
 priv fn triple_step_op(step: std.json.Value) -> Option<str> {

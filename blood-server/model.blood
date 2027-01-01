@@ -60,6 +60,7 @@ pub enum ModelError {
     UnknownAttr { id: str },
     UniqueConflict { attr_id: str },
     Cardinality { attr_id: str },
+    RequiredAttr { attr_id: str, entity_id: str },
     MissingEntity { id: str },
     BadLookup { message: str },
     BadStep { message: str },
@@ -832,6 +833,7 @@ pub fn model_error_message(e: ModelError) -> str {
         .UnknownAttr { id } => "unknown attr $id"
         .UniqueConflict { attr_id } => "unique constraint violated for $attr_id"
         .Cardinality { attr_id } => "cardinality constraint violated for $attr_id"
+        .RequiredAttr { attr_id, entity_id } => "Missing required attribute ${attr_id}: ${entity_id}"
         .MissingEntity { id } => "missing entity $id"
         .BadLookup { message } => message.clone()
         .BadStep { message } => message.clone()
