@@ -469,6 +469,29 @@ limit, and upload staging under `TMPDIR`.
   upstream-migrated test databases using environment overrides. Main's baseline
   is 54/54 tests plus live and restart integration against a fresh database.
 
+## Slice 2: live wiring, recovery, two-server gate (phase3-scaling)
+
+- `server.blood` resolves `INSTANT_BLOOD_PG_NOTIFY_CHANNEL` /
+  `INSTANT_BLOOD_PROCESS_ID` via `scaling_resolve_env`; unset/empty stays
+  byte-identical single-node (R1); in-memory+channel and invalid channels fail
+  fast; `scaling_notify_open_for_serve` opens the dedicated LISTEN conn before
+  the loop in the storage-open failure style.
+- `handle_frame` emits the refresh envelope through `scaling_notify_emit`
+  after `broadcast_refresh` queues local replies (R2/R3); emission failure
+  discards the emitter conn and never fails the request.
+- The serve loop ticks `scaling_notify_tick` beside `tls_sweep`: bounded
+  non-blocking drain, self/invalid payload drops, storage reload + replay for
+  cross-origin refreshes (R4-R6, R10), and dead-conn close/reopen with capped
+  100ms..5s backoff and re-LISTEN (R8).
+- `integration/scaling.mjs` (wired into `scripts/test.sh`): two binaries on
+  free ports sharing one Postgres DB with the channel enabled — transact on A,
+  refresh-ok delivers committed data to B's WS client; 12-reader/8-round
+  fan-out with RSS sampling (bounded memory, fds back to baseline); disabled-
+  channel control proves unset env keeps processes isolated.
+- `scaling_tests.blood`: `NotifyConn.drain` reports liveness; new focused
+  `@tag("postgres")` test covers emit -> tick -> reload/replay, self-echo
+  suppression, and re-LISTEN recovery.
+
 ## Queued follow-up pieces
 
 - [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch
