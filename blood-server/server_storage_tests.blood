@@ -294,3 +294,26 @@ test "in-memory server protocol still transacts without storage" {
         assert db.triples.len() == 2
     }
 }
+
+@tag("postgres")
+test "ready reports 200 with live database and 503 when database is unreachable" {
+    provide { std.sys.Host } {
+        let mem: Option<Storage> = Option.None<Storage>
+        let (mem_status, mem_body) = ready_response(move mem)
+        assert mem_status == 200
+        assert mem_body == "{\"ready\":true}"
+
+        let live = srv_open_storage()?
+        let (live_status, live_body) = ready_response(Option.Some(move live))
+        assert live_status == 200
+        assert live_body == "{\"ready\":true}"
+
+        let dead = srv_open_storage()?
+        let _ = dead.conn.simple_query("SELECT pg_terminate_backend(pg_backend_pid())") catch {
+            _ => []
+        }
+        let (dead_status, dead_body) = ready_response(Option.Some(move dead))
+        assert dead_status == 503
+        assert dead_body == "{\"ready\":false,\"reason\":\"database unavailable\"}"
+    }
+}

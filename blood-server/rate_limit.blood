@@ -360,4 +360,5 @@ pub fn ready_json(ready: bool, reason: str) -> str {
     out.to_str() ?? "{\"ready\":false}"
 }
 
-pub const WS_CLOSE_PAYLOAD: [u8; 2] = [17, 74]
+// Big-endian encoding of WS_CLOSE_RATE_LIMITED (4429 == 0x114D).
+pub const WS_CLOSE_PAYLOAD: [u8; 2] = [17, 77]
