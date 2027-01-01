@@ -1474,3 +1474,53 @@ migrations + seeded app/token, port 8940):
 - Teardown clean: own PIDs gone, ports 8950/8951 free, own DBs dropped
   `WITH (FORCE)`, no DBs outside `roomsreview` touched; diff patches + logs
   in `/tmp/opencode/rooms-review-20270101/`.
+
+### 19:04 UTC supervisor checkpoint — org gate discrepancy under attribution; combined overlap check dispatched
+
+- Supervisor checkpoint 19:04 UTC recorded (cadence 15 min, healthy streak 0,
+  no user decision; ledger `74bd3a7d` verified on origin). No duplicate
+  writers or idle stall. No landing, deployment or schedule action.
+- **Org-schema review `ff356c6e` in progress — org head NOT verified.**
+  Owner gate 154/154 at `25270187`; independent reviewer's repeat full gate
+  returned `151/154` with `StorageError` on 3 migrated-schema cases
+  (`migrated schema resolves Instant-format refresh token on init`,
+  `migrated schema supports org relations and org-owned apps`,
+  `upstream migrations schema supports commit_plan and restore_app with
+  bigint created_at`); fresh/upgrade/refusal checks positive. Reviewer's
+  scratch repro shows cold serial pass, 4-test parallel race reproduces 3
+  failures; actual Postgres error text still being captured. Preserve
+  failures; do not treat `25270187` as verified or base a dashboard route
+  gate on it.
+- **Org review extended by steer** (message
+  `891567cf-7fd9-415c-a28d-9b4e647ef669`, same reviewer `ff356c6e`): compare
+  cold parallel starts of parent `a0b6671d` vs candidate `25270187` on
+  isolated equivalent migrated fixtures alongside sequential positive
+  controls, record actual Postgres error text + commands/SQL/log paths under
+  `/tmp/opencode/orgreview-20270101/`, give go/no-go, and if branch-specific
+  identify failing delta/hunk and recommend one fix owner after review (no
+  fixes in review worktree, own DBs/port 8952, teardown clean).
+- **Schemaops slice 3 + F1 `ed330cca` in progress (no poll, not published)**:
+  uncommitted edits in `admin.blood`, `model.blood`, `storage.blood`,
+  `storage_tx_tests.blood`, `transact.blood`, `transact_tests.blood` on
+  `feat/blood-schema-ops-slice3` (base `6dcc26fa`); evidence dir holds built
+  binary `instant-blood-check` (2,878,464 B, 19:00 UTC). Supervisor reports
+  focused native collision/rollback test returns `StorageError` on its fresh
+  fixture; writer diagnosing; no publish or slice-3 pass yet. Slice 4–8
+  remain unstarted; keep single writer.
+- **Auth-lifecycle slice 1 `81285d20` in progress (no poll, not published)**:
+  uncommitted edits in `auth.blood`, `auth_tests.blood`, `main.blood`,
+  `server.blood`, `specs/auth.md` on `feat/blood-auth-lifecycle` (base
+  `66360a5f`); supervisor reports send-route/delivery seam + consume-expiry
+  changes with 9/9 focused tests, preparing commits. Full gate, review and
+  delivery/runtime parity remain open; #24 throttling and remaining
+  auth/OAuth coverage outside this slice.
+- **Freed rooms review slot used for read-only combined-head dependency /
+  overlap check**: task `2eb75ab6-ca46-46fc-8d21-8752c2dc7d99` (role research)
+  with detached worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/review/combined-overlap-20270101`
+  at `66360a5f`; report `/tmp/opencode/combined-overlap-20270101/report.md`;
+  must name next composition base, exclusions, per-candidate ancestry/file
+  overlaps/conflict-likely hunks, owner sequencing and verification order
+  against GATE_PLAN §3. No edits/builds/DBs/ports by this task.
+- Active fixture DBs observed at 19:05 UTC include `orgreview_*`, `slice3_*`
+  and `authslice_*` (owned by their tasks); no listeners in `8940–8959`.

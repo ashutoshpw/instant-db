@@ -786,3 +786,31 @@ limit, and upload staging under `TMPDIR`.
   wrong/expired code mapping; throttling blocked on #24; dashboard session
   tokens + CLI ticket store + route slices; #13/#14 landing + CEL PR await
   user merge approval.
+
+### 19:04 UTC — supervisor checkpoint; org gate discrepancy attribution; overlap check
+
+- Supervisor checkpoint 19:04 UTC ACKed/recorded: cadence 15 min, healthy
+  streak 0, no user decision, ledger `74bd3a7d` verified on origin. No
+  duplicate writers or idle stall. No landing/deployment/schedule action.
+- Rooms slice 2 `27b613fe` confirmed independently APPROVED by `83d03fa7`
+  (ledger 18:56). Limitations retained: missed-leave/no TTL, redundant
+  no-op leave refresh note, writer/reviewer fingerprint difference.
+- Org-schema `25270187` NOT verified: independent repeat gate 151/154 with 3
+  migrated-schema StorageErrors; fresh/upgrade/refusal positive; cold serial
+  passes, parallel race reproduces. Existing reviewer `ff356c6e` steered to
+  compare parent `a0b6671d` vs candidate cold parallel starts on isolated
+  migrated fixtures + sequential controls, capture actual Postgres error,
+  give go/no-go, recommend fix owner only if branch-specific. Dashboard route
+  gates must not base on `25270187` until attributed.
+- Schemaops slice 3 + F1 `ed330cca` diagnosing native collision/rollback
+  StorageError on fresh fixture; uncommitted edits, binary check built; no
+  publish/slice-3 pass. Auth slice 1 `81285d20` has seam/consume-expiry
+  changes + 9/9 focused tests, preparing commits; full gate/review open.
+- Freed rooms review slot: read-only combined-head dependency/overlap check
+  `2eb75ab6` launched at detached worktree `review/combined-overlap-20270101`
+  (`66360a5f`), report `/tmp/opencode/combined-overlap-20270101/report.md`;
+  must name next base, exclusions and verification order.
+- Open: org attribution go/no-go; schemaops slice 3 pass then slices 4–8;
+  auth slice 1 commits/full gate/review; combined overlap report; dashboard
+  session tokens + CLI ticket store + route slices; #13/#14 landing + CEL PR
+  await user merge approval; full composed multi-server/compatibility/load.
