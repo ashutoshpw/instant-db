@@ -1,10 +1,11 @@
-// Two-process scaling integration (spec phase3-scaling, slice 2): spawns TWO
+// Two-process scaling integration (spec phase3-scaling, slices 1-2): spawns TWO
 // instant-blood binaries on separate ports sharing one Postgres database with
 // INSTANT_BLOOD_PG_NOTIFY_CHANNEL enabled, transacts on process A and proves
 // process B's WebSocket client receives the committed data via the cross-process
 // NOTIFY fan-out. Adds a sustained fan-out segment with RSS sampling (bounded
-// memory, no leaked connections) and a disabled-channel control proving unset
-// env keeps processes isolated (R1).
+// memory, no leaked connections), a rooms & presence segment proving joins,
+// client broadcasts and disconnects cross servers through the NOTIFY tick, and
+// disabled-channel controls proving unset env keeps processes isolated (R1).
 
 import 'fake-indexeddb/auto';
 import { spawn } from 'node:child_process';
@@ -40,6 +41,7 @@ const notifyChannel = `scaling_live_${randomUUID().replace(/-/g, '')}`;
 
 const servers = [];
 const clients = [];
+const roomSockets = [];
 
 const RSS_LIMIT_BYTES = 450 * 1024 * 1024;
 const RSS_GROWTH_LIMIT_BYTES = 64 * 1024 * 1024;
@@ -136,6 +138,74 @@ function closeClient(record) {
     record.db.shutdown();
   } catch {
     // Ignore shutdown errors during teardown.
+  }
+}
+
+// Raw room sockets speak the server's JSON frame protocol directly
+// (init -> join-room / set-presence / client-broadcast), which the query SDK
+// does not expose. Frames follow protocol.blood: replies carry op values like
+// `join-room-ok`; peer pushes arrive as `refresh-presence` / `server-broadcast`
+// with the peers keyed by session id under `data`.
+function openRoomSocket(wsURI, appId, label) {
+  const ws = new WebSocket(wsURI);
+  const record = {
+    ws,
+    label,
+    appId,
+    messages: [],
+    nextEventId: 0,
+    closed: false,
+    openPromise: new Promise((resolveOpen, rejectOpen) => {
+      ws.addEventListener('open', () => resolveOpen(), { once: true });
+      ws.addEventListener('error', (event) => rejectOpen(new Error(`${label} socket error: ${event.message || 'unknown'}`)), { once: true });
+    }),
+  };
+  ws.addEventListener('message', (event) => {
+    try {
+      record.messages.push(JSON.parse(String(event.data)));
+    } catch {
+      // Ignore non-JSON frames.
+    }
+  });
+  roomSockets.push(record);
+  return record;
+}
+
+function roomSend(record, payload) {
+  const eventId = `${record.label}-${(record.nextEventId += 1)}`;
+  record.ws.send(JSON.stringify({ ...payload, 'client-event-id': eventId }));
+  return eventId;
+}
+
+function roomMessages(record, op) {
+  return record.messages.filter((m) => m.op === op);
+}
+
+function roomHasPresenceNamed(record, name, fromIndex = 0) {
+  return record.messages.slice(fromIndex).some(
+    (m) =>
+      m.op === 'refresh-presence' &&
+      m.data &&
+      Object.values(m.data).some((v) => v && v.data && v.data.name === name),
+  );
+}
+
+function roomLacksPresenceNamed(record, name, fromIndex = 0) {
+  return record.messages.slice(fromIndex).some(
+    (m) =>
+      m.op === 'refresh-presence' &&
+      m.data &&
+      !Object.values(m.data).some((v) => v && v.data && v.data.name === name),
+  );
+}
+
+async function closeRoomSocket(record) {
+  if (!record || record.closed) return;
+  record.closed = true;
+  try {
+    record.ws.close();
+  } catch {
+    // Ignore close errors during teardown.
   }
 }
 
@@ -260,6 +330,7 @@ async function main() {
   try {
     await runPhases(appId);
   } finally {
+    for (const socket of roomSockets.slice().reverse()) await closeRoomSocket(socket);
     for (const client of clients.slice().reverse()) closeClient(client);
     for (const server of servers.slice().reverse()) await stopServer(server);
   }
@@ -363,6 +434,67 @@ async function runPhases(appId) {
     `phase 2 ok: ${STRESS_READERS} readers + ${STRESS_ROUNDS} rounds; rss peak ${Math.round(rssMax / 1048576)}MB, growth ${Math.round(rssGrowth / 1048576)}MB, fds ${fdBefore}->${fdAfter}`,
   );
 
+  // --- Phase 2.5: cross-process rooms & presence fan-out (slice 2) ---
+  // Two raw sockets on DIFFERENT servers join the same room id under the same
+  // app: joins, presence and client broadcasts must cross servers via the
+  // NOTIFY tick, and a socket close must remove the member on the peer.
+  const roomId = `lobby-${appId.slice(0, 8)}`;
+  const roomA = openRoomSocket(wsA, appId, 'room-a');
+  const roomB = openRoomSocket(wsB, appId, 'room-b');
+  await Promise.all([roomA.openPromise, roomB.openPromise]);
+  roomSend(roomA, { op: 'init', 'app-id': appId });
+  roomSend(roomB, { op: 'init', 'app-id': appId });
+  await waitFor(
+    () =>
+      roomMessages(roomA, 'init-ok').length > 0 && roomMessages(roomB, 'init-ok').length > 0,
+    10000,
+    'room sockets inited on servers A and B',
+  );
+
+  roomSend(roomA, { op: 'join-room', 'room-id': roomId, data: { name: 'a' } });
+  await waitFor(() => roomMessages(roomA, 'join-room-ok').length > 0, 10000, 'room-a join ok');
+
+  roomSend(roomB, { op: 'join-room', 'room-id': roomId, data: { name: 'b' } });
+  await waitFor(() => roomMessages(roomB, 'join-room-ok').length > 0, 10000, 'room-b join ok');
+
+  // Each server must learn the peer's join through the NOTIFY tick and push a
+  // refreshed presence map to its local member.
+  await waitFor(
+    () => roomHasPresenceNamed(roomA, 'b'),
+    10000,
+    'room-a seeing the cross-server join of b',
+  );
+  await waitFor(
+    () => roomHasPresenceNamed(roomB, 'a'),
+    10000,
+    'room-b seeing the cross-server join of a',
+  );
+
+  // client-broadcast on A crosses to B as a server-broadcast.
+  roomSend(roomA, { op: 'client-broadcast', 'room-id': roomId, topic: 'ping', data: { n: 1 } });
+  await waitFor(
+    () => roomMessages(roomA, 'client-broadcast-ok').length > 0,
+    10000,
+    'client-broadcast ok on A',
+  );
+  await waitFor(
+    () => roomMessages(roomB, 'server-broadcast').some((m) => m.topic === 'ping'),
+    10000,
+    'server-broadcast crossing to B with the topic',
+  );
+
+  // Closing room-a disconnects its session: B must apply the disconnect
+  // envelope and push room-b a refreshed map without member a.
+  const beforeClose = roomB.messages.length;
+  await closeRoomSocket(roomA);
+  await waitFor(
+    () => roomLacksPresenceNamed(roomB, 'a', beforeClose),
+    10000,
+    'room-b refreshed map without the disconnected member a',
+  );
+  await closeRoomSocket(roomB);
+  console.log('phase 2.5 ok: rooms join/broadcast/disconnect crossed servers via the notify tick');
+
   closeClient(writer);
   closeClient(reader);
   await stopServer(serverA);
@@ -396,13 +528,77 @@ async function runPhases(appId) {
   }
   console.log('phase 3 ok: unset channel keeps processes isolated (no cross-process refresh)');
 
+  // --- Phase 3b: disabled-channel rooms control (R1) ---
+  // Same room id on both control servers with no channel: each join stays
+  // local (join-ok from its own server only, no peer refresh frames), and a
+  // client-broadcast must never arrive on the peer as a server-broadcast.
+  const controlRoomId = `control-${controlApp.slice(0, 8)}`;
+  const controlRoomA = openRoomSocket(`ws://127.0.0.1:${portC}/runtime/session`, controlApp, 'control-room-a');
+  const controlRoomB = openRoomSocket(`ws://127.0.0.1:${portD}/runtime/session`, controlApp, 'control-room-b');
+  await Promise.all([controlRoomA.openPromise, controlRoomB.openPromise]);
+  roomSend(controlRoomA, { op: 'init', 'app-id': controlApp });
+  roomSend(controlRoomB, { op: 'init', 'app-id': controlApp });
+  await waitFor(
+    () =>
+      roomMessages(controlRoomA, 'init-ok').length > 0 &&
+      roomMessages(controlRoomB, 'init-ok').length > 0,
+    10000,
+    'control room sockets inited',
+  );
+
+  roomSend(controlRoomA, { op: 'join-room', 'room-id': controlRoomId, data: { name: 'a' } });
+  roomSend(controlRoomB, { op: 'join-room', 'room-id': controlRoomId, data: { name: 'b' } });
+  await waitFor(
+    () =>
+      roomMessages(controlRoomA, 'join-room-ok').length > 0 &&
+      roomMessages(controlRoomB, 'join-room-ok').length > 0,
+    10000,
+    'control room joins ok',
+  );
+  await delay(2000);
+  for (const record of [controlRoomA, controlRoomB]) {
+    const peerRefreshes = roomMessages(record, 'refresh-presence');
+    if (peerRefreshes.length > 0) {
+      // Even a locally fanned refresh must never show more than the single
+      // local member; anything wider means state crossed processes.
+      for (const frame of peerRefreshes) {
+        const memberCount = frame.data ? Object.keys(frame.data).length : 0;
+        if (memberCount > 1) {
+          throw new Error(
+            `disabled-channel rooms control failed: ${record.label} saw a ${memberCount}-member presence map without the notify channel`,
+          );
+        }
+      }
+    }
+  }
+
+  roomSend(controlRoomA, {
+    op: 'client-broadcast',
+    'room-id': controlRoomId,
+    topic: 'ping',
+    data: { n: 1 },
+  });
+  await waitFor(
+    () => roomMessages(controlRoomA, 'client-broadcast-ok').length > 0,
+    10000,
+    'control client-broadcast ok on its own server',
+  );
+  await delay(2000);
+  if (roomMessages(controlRoomB, 'server-broadcast').length > 0) {
+    throw new Error('disabled-channel rooms control failed: server-broadcast crossed processes without the notify channel');
+  }
+  console.log('phase 3b ok: unset channel keeps room presence and broadcasts isolated');
+
+  await closeRoomSocket(controlRoomA);
+  await closeRoomSocket(controlRoomB);
+
   closeClient(controlWriter);
   closeClient(controlReader);
   await stopServer(serverC);
   await stopServer(serverD);
 
   console.log(
-    `scaling integration ok: cross-process refresh, ${STRESS_READERS}-reader fan-out bounded, disabled-channel control isolated`,
+    `scaling integration ok: cross-process refresh, ${STRESS_READERS}-reader fan-out bounded, rooms fan-out crossed servers, disabled-channel control isolated`,
   );
 }
 

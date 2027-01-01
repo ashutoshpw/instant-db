@@ -387,3 +387,897 @@ test "postgres notify tick live path emits reloads replays and reconnects" {
         assert outbuf_has_recovered
     }
 }
+
+// ---- Cross-process rooms/presence fan-out (spec phase3-rooms-fanout) ----
+
+fn scal_a_string(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(0x61)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn scal_is_some_room(opt: Option<ScalingRoomEnvelope>) -> bool {
+    match opt {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn scal_vec_contains(v: Vec<str>, s: str) -> bool {
+    for item in v {
+        if item == s { return true }
+    }
+    false
+}
+
+fn scal_vec_not_contains(v: Vec<str>, s: str) -> bool {
+    if scal_vec_contains(v, s) { return false }
+    true
+}
+
+test "room envelope encode parse strict guards and oversize reduction" {
+    let app = "11111111-1111-4111-8111-111111111111"
+    let origin_a = "origin-a-aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let origin_b = "origin-b-bbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    // Encode: join-room round-trips with the canonical field order.
+    let ev_join = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "join-room".clone(),
+        topic: Option.None<str>,
+        data: Option.Some(std.json.Value.parse("{\"name\":\"alice\"}") ?? std.json.Value.Null),
+    }
+    let join_payload = match scaling_encode_room(ev_join, origin_a.clone()) {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    assert join_payload.contains("{\\\"v\\\":1") == false
+    assert join_payload.contains("\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_a}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"join-room\",\"data\":{\"name\":\"alice\"}}")
+    assert std.bytes.of_str(join_payload.clone()).len() <= SCALING_MAX_PAYLOAD
+    // Parse: self-echo dropped, cross-origin accepted with fields intact.
+    assert scal_is_some_room(scaling_parse_room(join_payload.clone(), origin_a.clone())) == false
+    let got_join = match scaling_parse_room(join_payload.clone(), origin_b.clone()) {
+        .Some(r) => {
+            r.app_id == app && r.room_id == "lobby" && r.session_id == "s1"
+                && r.op == "join-room" && r.origin == origin_a
+        }
+        .None => false,
+    }
+    assert got_join
+
+    // leave-room: 7 fields, no topic/data keys; parse accepts cross-origin.
+    let ev_leave = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "leave-room".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    let leave_payload = match scaling_encode_room(ev_leave, origin_a.clone()) {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    assert leave_payload.contains("\"op\":\"leave-room\"}")
+    assert leave_payload.contains("topic") == false
+    assert leave_payload.contains("data") == false
+    assert scal_is_some_room(scaling_parse_room(leave_payload, origin_b.clone()))
+
+    // set-presence: 8 fields with data.
+    let ev_presence = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "set-presence".clone(),
+        topic: Option.None<str>,
+        data: Option.Some(std.json.Value.parse("{\"status\":\"busy\"}") ?? std.json.Value.Null),
+    }
+    let presence_payload = match scaling_encode_room(ev_presence, origin_a.clone()) {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    assert presence_payload.contains("\"op\":\"set-presence\",\"data\":{\"status\":\"busy\"}}")
+    assert scal_is_some_room(scaling_parse_room(presence_payload, origin_b.clone()))
+
+    // client-broadcast: 9 fields incl topic; parse round-trips the topic.
+    let ev_broadcast = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "client-broadcast".clone(),
+        topic: Option.Some("ping".clone()),
+        data: Option.Some(std.json.Value.parse("{\"n\":1}") ?? std.json.Value.Null),
+    }
+    let broadcast_payload = match scaling_encode_room(ev_broadcast, origin_a.clone()) {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    assert broadcast_payload.contains("\"op\":\"client-broadcast\",\"topic\":\"ping\",\"data\":{\"n\":1}}")
+    let got_broadcast = match scaling_parse_room(broadcast_payload.clone(), origin_b.clone()) {
+        .Some(r) => {
+            let topic_ok = match r.topic {
+                .Some(t) => t == "ping",
+                .None => false,
+            }
+            let data_ok = match r.data {
+                .Some(d) => d.encode().contains("1"),
+                .None => false,
+            }
+            topic_ok && data_ok
+        }
+        .None => false,
+    }
+    assert got_broadcast
+
+    // Encode guards: identity/bounds/shape problems emit nothing.
+    let ev_bad_app = RoomEvent {
+        app_id: "not-a-uuid".clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "join-room".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    assert scal_is_some_room_encode_none(ev_bad_app, origin_a.clone())
+    let ev_bad_op = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "refresh-presence".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    assert scal_is_some_room_encode_none(ev_bad_op, origin_a.clone())
+    let ev_empty_room = RoomEvent {
+        app_id: app.clone(),
+        room_id: "".clone(),
+        session_id: "s1".clone(),
+        op: "join-room".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    assert scal_is_some_room_encode_none(ev_empty_room, origin_a.clone())
+    let big_id = scal_a_string(257)
+    let ev_big_room = RoomEvent {
+        app_id: app.clone(),
+        room_id: big_id.clone(),
+        session_id: "s1".clone(),
+        op: "join-room".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    assert scal_is_some_room_encode_none(ev_big_room, origin_a.clone())
+    let ev_big_topic = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "client-broadcast".clone(),
+        topic: Option.Some(big_id.clone()),
+        data: Option.None<std.json.Value>,
+    }
+    assert scal_is_some_room_encode_none(ev_big_topic, origin_a.clone())
+    let ev_topic_on_join = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "join-room".clone(),
+        topic: Option.Some("ping".clone()),
+        data: Option.None<std.json.Value>,
+    }
+    assert scal_is_some_room_encode_none(ev_topic_on_join, origin_a.clone())
+    let ev_data_on_leave = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "leave-room".clone(),
+        topic: Option.None<str>,
+        data: Option.Some(std.json.Value.parse("{}") ?? std.json.Value.Null),
+    }
+    assert scal_is_some_room_encode_none(ev_data_on_leave, origin_a.clone())
+    let ev_broadcast_no_topic = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "client-broadcast".clone(),
+        topic: Option.None<str>,
+        data: Option.Some(std.json.Value.parse("{}") ?? std.json.Value.Null),
+    }
+    assert scal_is_some_room_encode_none(ev_broadcast_no_topic, origin_a.clone())
+    let ev_empty_origin = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "join-room".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    assert scal_is_some_room_encode_none(ev_empty_origin, "".clone())
+
+    // Oversize reduction (§2): a join with a huge presence payload is
+    // re-encoded with data {} and still parses; the raw data never ships.
+    // The marker token must not collide with app/origin/room identifiers.
+    let big_json = std.json.Value.parse("{\"n\":\"${scal_a_string(9000)}\",\"t\":\"never-ship-this-token\"}") ?? std.json.Value.Null
+    let ev_big_data = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "join-room".clone(),
+        topic: Option.None<str>,
+        data: Option.Some(big_json),
+    }
+    let reduced = match scaling_encode_room(ev_big_data, origin_a.clone()) {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    assert std.bytes.of_str(reduced.clone()).len() <= SCALING_MAX_PAYLOAD
+    assert reduced.contains("\"data\":{}}")
+    assert reduced.contains("never-ship-this-token") == false
+    assert scal_is_some_room(scaling_parse_room(reduced, origin_b.clone()))
+    // An oversize client-broadcast emits nothing: a reduced payload would be
+    // a wrong event (§2).
+    let ev_big_broadcast = RoomEvent {
+        app_id: app.clone(),
+        room_id: "lobby".clone(),
+        session_id: "s1".clone(),
+        op: "client-broadcast".clone(),
+        topic: Option.Some("ping".clone()),
+        data: Option.Some(std.json.Value.parse("{\"n\":\"${scal_a_string(9000)}\"}") ?? std.json.Value.Null),
+    }
+    assert scal_is_some_room_encode_none(ev_big_broadcast, origin_a.clone())
+
+    // Parse guards (§0/§4): strict per-op field sets and validation.
+    let join_ok = "{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"join-room\",\"data\":{}}"
+    assert scal_is_some_room(scaling_parse_room(join_ok, origin_a.clone()))
+    // v/kind/shape
+    assert scal_is_some_room(scaling_parse_room("{\"v\":2,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"join-room\",\"data\":{}}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"refresh\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\"}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("garbage", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("", origin_a.clone())) == false
+    // wrong per-op counts
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"join-room\"}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"leave-room\",\"data\":{}}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"set-presence\"}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"client-broadcast\",\"topic\":\"t\"}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"join-room\",\"data\":{},\"extra\":1}", origin_a.clone())) == false
+    // empty topic on the one op that carries one
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"client-broadcast\",\"topic\":\"\",\"data\":{}}", origin_a.clone())) == false
+    // topic present on ops that must not carry it
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"join-room\",\"topic\":\"t\",\"data\":{}}", origin_a.clone())) == false
+    // identity validation
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"not-a-uuid\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"join-room\",\"data\":{}}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"\",\"room_id\":\"lobby\",\"session_id\":\"s1\",\"op\":\"join-room\",\"data\":{}}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"${big_id}\",\"session_id\":\"s1\",\"op\":\"join-room\",\"data\":{}}", origin_a.clone())) == false
+    assert scal_is_some_room(scaling_parse_room("{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"room_id\":\"lobby\",\"session_id\":\"\",\"op\":\"join-room\",\"data\":{}}", origin_a.clone())) == false
+    // self echo and oversize payloads
+    assert scal_is_some_room(scaling_parse_room(join_ok, origin_b.clone())) == false
+    let oversize = "{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_b}\",\"pad\":\"${scal_a_string(9000)}\"}"
+    assert scal_is_some_room(scaling_parse_room(oversize, origin_a.clone())) == false
+}
+
+fn scal_is_some_room_encode_none(ev: RoomEvent, origin: str) -> bool {
+    match scaling_encode_room(ev, origin) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+test "room shadow apply joins leaves heals presence and enforces bounds" {
+    let app = "11111111-1111-4111-8111-111111111111"
+    let store = Store.new()
+
+    // Shadow join mirrors a remote member with data.
+    store.rooms.shadow_join(app.clone(), "alice".clone(), "lobby".clone(), Option.Some(std.json.Value.parse("{\"name\":\"alice\"}") ?? std.json.Value.Null))?
+    assert scal_vec_contains(store.rooms.members_of_room(app.clone(), "lobby".clone()), "alice".clone())
+    let refresh1 = match store.rooms.room_refresh_json(app.clone(), "lobby".clone()) {
+        .Some(t) => t,
+        .None => "".clone(),
+    }
+    assert refresh1.contains("alice") && refresh1.contains("\"name\":\"alice\"")
+
+    // Rejoin is idempotent: new data does NOT overwrite existing presence.
+    store.rooms.shadow_join(app.clone(), "alice".clone(), "lobby".clone(), Option.Some(std.json.Value.parse("{\"name\":\"eve\"}") ?? std.json.Value.Null))?
+    let refresh2 = match store.rooms.room_refresh_json(app.clone(), "lobby".clone()) {
+        .Some(t) => t,
+        .None => "".clone(),
+    }
+    assert refresh2.contains("\"name\":\"alice\"")
+    assert refresh2.contains("eve") == false
+
+    // A second remote member joins; both appear.
+    store.rooms.shadow_join(app.clone(), "bob".clone(), "lobby".clone(), Option.None<std.json.Value>)?
+    let refresh3 = match store.rooms.room_refresh_json(app.clone(), "lobby".clone()) {
+        .Some(t) => t,
+        .None => "".clone(),
+    }
+    assert refresh3.contains("alice") && refresh3.contains("bob")
+
+    // set-presence heals a member the join envelope missed (create-if-absent).
+    store.rooms.shadow_set_presence(app.clone(), "carol".clone(), "lobby".clone(), std.json.Value.parse("{\"status\":\"busy\"}") ?? std.json.Value.Null)?
+    let refresh4 = match store.rooms.room_refresh_json(app.clone(), "lobby".clone()) {
+        .Some(t) => t,
+        .None => "".clone(),
+    }
+    assert refresh4.contains("carol") && refresh4.contains("busy")
+    // ...and updates an existing member's data.
+    store.rooms.shadow_set_presence(app.clone(), "carol".clone(), "lobby".clone(), std.json.Value.parse("{\"status\":\"away\"}") ?? std.json.Value.Null)?
+    let refresh5 = match store.rooms.room_refresh_json(app.clone(), "lobby".clone()) {
+        .Some(t) => t,
+        .None => "".clone(),
+    }
+    assert refresh5.contains("away")
+    assert refresh5.contains("busy") == false
+
+    // Shadow leave removes only the envelope's room; other rooms survive
+    // (disconnect removes per room).
+    store.rooms.shadow_join(app.clone(), "alice".clone(), "cellar".clone(), Option.None<std.json.Value>)?
+    store.rooms.shadow_leave(app.clone(), "alice".clone(), "lobby".clone())?
+    assert scal_vec_not_contains(store.rooms.members_of_room(app.clone(), "lobby".clone()), "alice".clone())
+    assert scal_vec_contains(store.rooms.members_of_room(app.clone(), "cellar".clone()), "alice".clone())
+    // Leaving a room the session never joined is a silent no-op.
+    store.rooms.shadow_leave(app.clone(), "ghost".clone(), "nowhere".clone())?
+    assert store.rooms.room_refresh_json(app.clone(), "nowhere".clone()) is .None
+    // Bob leaves: refresh now lists carol only; carol leaves: room removed.
+    store.rooms.shadow_leave(app.clone(), "bob".clone(), "lobby".clone())?
+    let refresh6 = match store.rooms.room_refresh_json(app.clone(), "lobby".clone()) {
+        .Some(t) => t,
+        .None => "".clone(),
+    }
+    assert refresh6.contains("carol") && refresh6.contains("bob") == false
+    store.rooms.shadow_leave(app.clone(), "carol".clone(), "lobby".clone())?
+    assert store.rooms.room_refresh_json(app.clone(), "lobby".clone()) is .None
+
+    // Bounds are enforced on shadow applies (silent envelope drop upstream).
+    let big_id = scal_a_string(257)
+    let too_big_room = try {
+        store.rooms.shadow_join(app.clone(), "sneak".clone(), big_id.clone(), Option.None<std.json.Value>)?
+        false
+    } catch {
+        e => {
+            let _ = e
+            true
+        }
+    }
+    assert too_big_room
+    let too_big_data = try {
+        store.rooms.shadow_set_presence(app.clone(), "sneak".clone(), "lobby".clone(), std.json.Value.parse("{\"n\":\"${scal_a_string(20000)}\"}") ?? std.json.Value.Null)?
+        false
+    } catch {
+        e => {
+            let _ = e
+            true
+        }
+    }
+    assert too_big_data
+
+    // Capacity guards are bypassed: more shadow members than the local
+    // ROOM_MAX_MEMBERS cap fit, sharing the local registry budget.
+    let over_app = "22222222-2222-4222-8222-222222222222"
+    let i: u64 = 0
+    while i < 520 {
+        store.rooms.shadow_join(over_app.clone(), "s${std.text.show(i)}".clone(), "full".clone(), Option.None<std.json.Value>)?
+        i += 1
+    }
+    assert store.rooms.members_of_room(over_app.clone(), "full".clone()).len() == 520
+}
+
+test "room apply routes frames to local app room members excluding the sender" {
+    let appx = "11111111-1111-4111-8111-111111111111"
+    let appy = "22222222-2222-4222-8222-222222222222"
+    let store = Store.new()
+    // Local members m1/m2 of appx "lobby"; n1 uninitialized member; y1 joined
+    // the SAME room id under appy.
+    let _ = store.rooms.join(appx.clone(), "m1".clone(), "lobby".clone(), Option.None<std.json.Value>)?
+    let _ = store.rooms.join(appx.clone(), "m2".clone(), "lobby".clone(), Option.None<std.json.Value>)?
+    let _ = store.rooms.join(appy.clone(), "y1".clone(), "lobby".clone(), Option.None<std.json.Value>)?
+    let s_m1 = Session { id: "m1".clone(), app_id: appx.clone(), inited: true, queries: [], user: Option.None<User>, admin: false }
+    let s_m2 = Session { id: "m2".clone(), app_id: appx.clone(), inited: true, queries: [], user: Option.None<User>, admin: false }
+    let s_n1 = Session { id: "n1".clone(), app_id: appx.clone(), inited: true, queries: [], user: Option.None<User>, admin: false }
+    let s_y1 = Session { id: "y1".clone(), app_id: appy.clone(), inited: true, queries: [], user: Option.None<User>, admin: false }
+    let conns: Vec<Conn> = [
+        scal_conn_for(s_m1.clone(), 1),
+        scal_conn_for(s_m2.clone(), 2),
+        scal_conn_for(s_n1.clone(), 3),
+        scal_conn_for(s_y1.clone(), 4),
+    ]
+
+    // A cross-process join-room from m1: m2 gets the post-apply room map, the
+    // sender's local conn is excluded, non-members and other-app conns are
+    // silent (R6).
+    let env_join = ScalingRoomEnvelope {
+        app_id: appx.clone(),
+        origin: "remote-origin".clone(),
+        room_id: "lobby".clone(),
+        session_id: "m1".clone(),
+        op: "join-room".clone(),
+        topic: Option.None<str>,
+        data: Option.Some(std.json.Value.parse("{\"k\":1}") ?? std.json.Value.Null),
+    }
+    scaling_apply_room_envelope(mut store, mut conns, env_join)
+    assert scal_outbuf_contains(conns[1].outbuf.view_of(), std.bytes.of_str("refresh-presence"))
+    assert scal_outbuf_contains(conns[1].outbuf.view_of(), std.bytes.of_str("m1"))
+    assert conns[0].outbuf.len() == 0
+    assert conns[2].outbuf.len() == 0
+    assert conns[3].outbuf.len() == 0
+
+    // client-broadcast fan-out queues server-broadcast (never a room map).
+    let m2_before = conns[1].outbuf.len()
+    let env_bc = ScalingRoomEnvelope {
+        app_id: appx.clone(),
+        origin: "remote-origin".clone(),
+        room_id: "lobby".clone(),
+        session_id: "m1".clone(),
+        op: "client-broadcast".clone(),
+        topic: Option.Some("ping".clone()),
+        data: Option.Some(std.json.Value.parse("{\"n\":1}") ?? std.json.Value.Null),
+    }
+    scaling_apply_room_envelope(mut store, mut conns, env_bc)
+    assert scal_outbuf_contains(conns[1].outbuf.view_of(), std.bytes.of_str("server-broadcast"))
+    assert scal_outbuf_contains(conns[1].outbuf.view_of(), std.bytes.of_str("ping"))
+    assert conns[1].outbuf.len() > m2_before
+    assert conns[0].outbuf.len() == 0
+    assert conns[2].outbuf.len() == 0
+    assert conns[3].outbuf.len() == 0
+
+    // set-presence from m2: m1 receives the map, the sender conn stays silent.
+    let env_presence = ScalingRoomEnvelope {
+        app_id: appx.clone(),
+        origin: "remote-origin".clone(),
+        room_id: "lobby".clone(),
+        session_id: "m2".clone(),
+        op: "set-presence".clone(),
+        topic: Option.None<str>,
+        data: Option.Some(std.json.Value.parse("{\"status\":\"live\"}") ?? std.json.Value.Null),
+    }
+    scaling_apply_room_envelope(mut store, mut conns, env_presence)
+    assert scal_outbuf_contains(conns[0].outbuf.view_of(), std.bytes.of_str("refresh-presence"))
+    assert scal_outbuf_contains(conns[0].outbuf.view_of(), std.bytes.of_str("live"))
+    let m2_after_presence = conns[1].outbuf.len()
+    let m1_after_presence = conns[0].outbuf.len()
+
+    // disconnect from m1 while m2 is still a member: m2 gets the reduced map
+    // and m1 leaves the local store. The sender conn gets nothing.
+    let env_disc = ScalingRoomEnvelope {
+        app_id: appx.clone(),
+        origin: "remote-origin".clone(),
+        room_id: "lobby".clone(),
+        session_id: "m1".clone(),
+        op: "disconnect".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    scaling_apply_room_envelope(mut store, mut conns, env_disc)
+    assert scal_vec_not_contains(store.rooms.members_of_room(appx.clone(), "lobby".clone()), "m1".clone())
+    assert scal_outbuf_contains(conns[1].outbuf.view_of(), std.bytes.of_str("refresh-presence"))
+    assert conns[1].outbuf.len() > m2_after_presence
+    assert conns[0].outbuf.len() == m1_after_presence
+
+    // App isolation (R6): an appy envelope from a remote sender reaches only
+    // appy conns — local appy member y1 receives the map, every appx conn
+    // stays silent.
+    let x0 = conns[0].outbuf.len()
+    let x1 = conns[1].outbuf.len()
+    let x2 = conns[2].outbuf.len()
+    let env_y = ScalingRoomEnvelope {
+        app_id: appy.clone(),
+        origin: "remote-origin".clone(),
+        room_id: "lobby".clone(),
+        session_id: "y2".clone(),
+        op: "join-room".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    scaling_apply_room_envelope(mut store, mut conns, env_y)
+    assert scal_outbuf_contains(conns[3].outbuf.view_of(), std.bytes.of_str("refresh-presence"))
+    assert conns[0].outbuf.len() == x0
+    assert conns[1].outbuf.len() == x1
+    assert conns[2].outbuf.len() == x2
+
+    // leave-room from m2 empties the room: no fan-out target remains, and
+    // m2 leaves the local store.
+    let x0b = conns[0].outbuf.len()
+    let env_leave = ScalingRoomEnvelope {
+        app_id: appx.clone(),
+        origin: "remote-origin".clone(),
+        room_id: "lobby".clone(),
+        session_id: "m2".clone(),
+        op: "leave-room".clone(),
+        topic: Option.None<str>,
+        data: Option.None<std.json.Value>,
+    }
+    scaling_apply_room_envelope(mut store, mut conns, env_leave)
+    assert scal_vec_not_contains(store.rooms.members_of_room(appx.clone(), "lobby".clone()), "m2".clone())
+    assert store.rooms.room_refresh_json(appx.clone(), "lobby".clone()) is .None
+    assert conns[0].outbuf.len() == x0b
+    assert conns[1].outbuf.len() == x1
+}
+
+@tag("postgres")
+test "postgres room envelopes fan out across processes via notify tick" {
+    provide { std.sys.Host } {
+        let app = "11111111-1111-4111-8111-111111111111"
+        let origin_a = scaling_random_process_id()?
+        let origin_b = scaling_random_process_id()?
+        let channel = "scal_room_${origin_a}"
+        let url = scal_database_url()
+        let env_a = Option.Some(ScalingEnv { channel: Option.Some(channel.clone()), process_id: origin_a.clone() })
+        let env_b = Option.Some(ScalingEnv { channel: Option.Some(channel.clone()), process_id: origin_b.clone() })
+
+        let nc_a0 = NotifyConn.open(url.clone(), channel.clone())?
+        let notify_a: Option<NotifyConn> = Option.Some(nc_a0)
+        defer scaling_notify_close(move notify_a)
+        let notify_b: Option<NotifyConn> = Option.None<NotifyConn>
+        defer scaling_notify_close(move notify_b)
+        let backoff_b: u64 = SCALING_BACKOFF_INITIAL_MS
+        let next_retry_b: u64 = 0
+        let no_storage = Option.None<Storage>
+        defer scal_close_opt(move no_storage)
+
+        // B: one room member conn on the shared app, one conn on another app
+        // joined to the same room id there (app isolation, R6).
+        let store_b = Store.new()
+        let sess_b = Session.new("scal-b")
+        let _ = handle_message(mut store_b, mut sess_b, "{\"op\":\"init\",\"app-id\":\"${app}\",\"client-event-id\":\"b1\"}", 1)
+        let join_b = handle_message(mut store_b, mut sess_b, "{\"op\":\"join-room\",\"room-id\":\"lobby\",\"client-event-id\":\"b2\",\"data\":{\"who\":\"b\"}}", 2)
+        assert join_b.replies[0].contains("join-room-ok")
+        let s_y = Session { id: "scal-y".clone(), app_id: "22222222-2222-4222-8222-222222222222".clone(), inited: true, queries: [], user: Option.None<User>, admin: false }
+        let _ = handle_message(mut store_b, mut s_y, "{\"op\":\"init\",\"app-id\":\"22222222-2222-4222-8222-222222222222\",\"client-event-id\":\"b3\"}", 3)
+        let join_y = handle_message(mut store_b, mut s_y, "{\"op\":\"join-room\",\"room-id\":\"lobby\",\"client-event-id\":\"b4\",\"data\":{}}", 4)
+        assert join_y.replies[0].contains("join-room-ok")
+        let conns_b: Vec<Conn> = [
+            scal_conn_for(sess_b.clone(), 1),
+            scal_conn_for(s_y.clone(), 2),
+        ]
+        let other_base = conns_b[1].outbuf.len()
+
+        // Bring B's listener up before A emits.
+        scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+
+        // A joins the room through the real handler; the resulting RoomEvent
+        // fans out through the real emit hook.
+        let store_a = Store.new()
+        let sess_a = Session.new("scal-a")
+        let _ = handle_message(mut store_a, mut sess_a, "{\"op\":\"init\",\"app-id\":\"${app}\",\"client-event-id\":\"a1\"}", 5)
+        let join_a = handle_message(mut store_a, mut sess_a, "{\"op\":\"join-room\",\"room-id\":\"lobby\",\"client-event-id\":\"a2\",\"data\":{\"who\":\"a\"}}", 6)
+        assert join_a.replies[0].contains("join-room-ok")
+        let ev_a = match join_a.room_event {
+            .Some(e) => e,
+            .None => fail StorageError.Codec { message: "join produced no room event" },
+        }
+        scaling_notify_emit_room(mut notify_a, env_a.clone(), ev_a)
+
+        // B applies the join and fans out the post-apply room map to its local
+        // member only.
+        let saw_join = false
+        let tries: u64 = 0
+        while tries < 150 {
+            scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+            if scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("refresh-presence"))
+                && scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("scal-a"))
+                && scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("who")) {
+                saw_join = true
+                tries = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries += 1
+            }
+        }
+        assert saw_join
+        assert scal_vec_contains(store_b.rooms.members_of_room(app.clone(), "lobby".clone()), "scal-a".clone())
+        assert conns_b[1].outbuf.len() == other_base
+
+        // Oversize join data (valid locally, > 8000 bytes as an envelope) is
+        // reduced to data {} but the membership still converges.
+        let big_msg = "{\"op\":\"join-room\",\"room-id\":\"big\",\"client-event-id\":\"a3\",\"data\":{\"n\":\"${scal_a_string(9000)}\"}}"
+        let join_big = handle_message(mut store_a, mut sess_a, big_msg, 7)
+        assert join_big.replies[0].contains("join-room-ok")
+        let ev_big = match join_big.room_event {
+            .Some(e) => e,
+            .None => fail StorageError.Codec { message: "big join produced no room event" },
+        }
+        scaling_notify_emit_room(mut notify_a, env_a.clone(), ev_big)
+        let saw_big = false
+        let tries_big: u64 = 0
+        while tries_big < 150 {
+            scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+            if store_b.rooms.members_of_room(app.clone(), "big".clone()).len() == 1 {
+                saw_big = true
+                tries_big = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries_big += 1
+            }
+        }
+        assert saw_big
+        let big_refresh = match store_b.rooms.room_refresh_json(app.clone(), "big".clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert big_refresh.contains("scal-a")
+        assert big_refresh.contains("aaaa") == false
+
+        // set-presence from A converges B's presence view.
+        let presence_a = handle_message(mut store_a, mut sess_a, "{\"op\":\"set-presence\",\"room-id\":\"lobby\",\"client-event-id\":\"a4\",\"data\":{\"status\":\"busy\"}}", 8)
+        assert presence_a.replies[0].contains("set-presence-ok")
+        let ev_presence = match presence_a.room_event {
+            .Some(e) => e,
+            .None => fail StorageError.Codec { message: "unchanged presence produced no room event" },
+        }
+        scaling_notify_emit_room(mut notify_a, env_a.clone(), ev_presence)
+        let saw_busy = false
+        let tries_busy: u64 = 0
+        while tries_busy < 150 {
+            scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+            let lobby_refresh = match store_b.rooms.room_refresh_json(app.clone(), "lobby".clone()) {
+                .Some(t) => t,
+                .None => "".clone(),
+            }
+            if lobby_refresh.contains("busy") {
+                saw_busy = true
+                tries_busy = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries_busy += 1
+            }
+        }
+        assert saw_busy
+
+        // client-broadcast from A queues a server-broadcast frame to B's
+        // member conn; the other-app conn stays silent.
+        let bc_a = handle_message(mut store_a, mut sess_a, "{\"op\":\"client-broadcast\",\"room-id\":\"lobby\",\"client-event-id\":\"a5\",\"topic\":\"ping\",\"data\":{\"n\":1}}", 9)
+        assert bc_a.replies[0].contains("client-broadcast-ok")
+        let ev_bc = match bc_a.room_event {
+            .Some(e) => e,
+            .None => fail StorageError.Codec { message: "broadcast produced no room event" },
+        }
+        assert conns_b[0].outbuf.len() > 0
+        let b_before_bc = conns_b[0].outbuf.len()
+        scaling_notify_emit_room(mut notify_a, env_a.clone(), ev_bc)
+        let saw_bc = false
+        let tries_bc: u64 = 0
+        while tries_bc < 150 {
+            scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+            if conns_b[0].outbuf.len() > b_before_bc
+                && scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("server-broadcast"))
+                && scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("ping")) {
+                saw_bc = true
+                tries_bc = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries_bc += 1
+            }
+        }
+        assert saw_bc
+        assert conns_b[1].outbuf.len() == other_base
+
+        // Self-echo: B emitting its own room envelope changes nothing (R4).
+        let b_before_echo = conns_b[0].outbuf.len()
+        scaling_notify_emit_room(mut notify_b, env_b.clone(), RoomEvent {
+            app_id: app.clone(),
+            room_id: "lobby".clone(),
+            session_id: "scal-b".clone(),
+            op: "client-broadcast".clone(),
+            topic: Option.Some("echo".clone()),
+            data: Option.Some(std.json.Value.parse("{\"e\":1}") ?? std.json.Value.Null),
+        })
+        scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+        assert conns_b[0].outbuf.len() == b_before_echo
+        assert store_b.rooms.members_of_room(app.clone(), "lobby".clone()).len() == 2
+
+        // A malformed cross-origin envelope (7-field join) is dropped silently.
+        let held_a = std.mem.replace(mut notify_a, Option.None<NotifyConn>)
+        match move held_a {
+            .None => {}
+            .Some(nc) => {
+                let _ = NotifyConn.emit(mut nc, "{\"v\":1,\"kind\":\"room\",\"app_id\":\"${app}\",\"origin\":\"${origin_a}\",\"room_id\":\"lobby\",\"session_id\":\"scal-a\",\"op\":\"join-room\"}")
+                let old = std.mem.replace(mut notify_a, Option.Some(move nc))
+                match move old {
+                    .None => {}
+                    .Some(stale) => NotifyConn.close(move stale),
+                }
+            }
+        }
+        let b_before_bad = conns_b[0].outbuf.len()
+        scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+        assert conns_b[0].outbuf.len() == b_before_bad
+
+        // Disconnect: A enumerates its rooms BEFORE removal and emits one
+        // envelope per room (§3); B removes the member from each and drops the
+        // emptied room, still keeping its own membership in lobby.
+        let was_in = store_a.rooms.rooms_of_session(app.clone(), "scal-a".clone())
+        assert was_in.len() == 2
+        let _ = store_a.rooms.disconnect(app.clone(), "scal-a".clone())
+        let di: u64 = 0
+        while di < was_in.len() {
+            scaling_notify_emit_room(mut notify_a, env_a.clone(), RoomEvent {
+                app_id: app.clone(),
+                room_id: was_in[di].clone(),
+                session_id: "scal-a".clone(),
+                op: "disconnect".clone(),
+                topic: Option.None<str>,
+                data: Option.None<std.json.Value>,
+            })
+            di += 1
+        }
+        let saw_gone = false
+        let tries_gone: u64 = 0
+        while tries_gone < 150 {
+            scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+            if scal_vec_not_contains(store_b.rooms.members_of_room(app.clone(), "lobby".clone()), "scal-a".clone())
+                && store_b.rooms.members_of_room(app.clone(), "big".clone()).len() == 0 {
+                saw_gone = true
+                tries_gone = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries_gone += 1
+            }
+        }
+        assert saw_gone
+        assert scal_vec_contains(store_b.rooms.members_of_room(app.clone(), "lobby".clone()), "scal-b".clone())
+        assert store_b.rooms.room_refresh_json(app.clone(), "big".clone()) is .None
+        assert conns_b[1].outbuf.len() == other_base
+
+        // Channel-unset no-op (R1): emitting with env None is a no-op and the
+        // notify slot stays empty.
+        let notify_none: Option<NotifyConn> = Option.None<NotifyConn>
+        defer scaling_notify_close(move notify_none)
+        scaling_notify_emit_room(mut notify_none, Option.None<ScalingEnv>, RoomEvent {
+            app_id: app.clone(),
+            room_id: "lobby".clone(),
+            session_id: "scal-a".clone(),
+            op: "join-room".clone(),
+            topic: Option.None<str>,
+            data: Option.None<std.json.Value>,
+        })
+        assert notify_none is .None
+    }
+}
+
+@tag("postgres")
+test "postgres notify tick dispatches room and refresh kinds on one channel" {
+    provide { std.sys.Host } {
+        let app = "11111111-1111-4111-8111-111111111111"
+        let origin_a = scaling_random_process_id()?
+        let origin_b = scaling_random_process_id()?
+        let channel = "scal_mix_${origin_a}"
+        let url = scal_database_url()
+        let env_a = Option.Some(ScalingEnv { channel: Option.Some(channel.clone()), process_id: origin_a.clone() })
+        let env_b = Option.Some(ScalingEnv { channel: Option.Some(channel.clone()), process_id: origin_b.clone() })
+
+        let nc_a0 = NotifyConn.open(url.clone(), channel.clone())?
+        let notify_a: Option<NotifyConn> = Option.Some(nc_a0)
+        defer scaling_notify_close(move notify_a)
+        let notify_b: Option<NotifyConn> = Option.None<NotifyConn>
+        defer scaling_notify_close(move notify_b)
+        let backoff_b: u64 = SCALING_BACKOFF_INITIAL_MS
+        let next_retry_b: u64 = 0
+        let no_storage = Option.None<Storage>
+        defer scal_close_opt(move no_storage)
+
+        let store_b = Store.new()
+        let sess_b = Session.new("mix-b")
+        let _ = handle_message(mut store_b, mut sess_b, "{\"op\":\"init\",\"app-id\":\"${app}\",\"client-event-id\":\"x1\"}", 1)
+        let join_b = handle_message(mut store_b, mut sess_b, "{\"op\":\"join-room\",\"room-id\":\"lobby\",\"client-event-id\":\"x2\",\"data\":{}}", 2)
+        assert join_b.replies[0].contains("join-room-ok")
+        let conns_b: Vec<Conn> = [scal_conn_for(sess_b.clone(), 1)]
+
+        scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+
+        // Three payloads on ONE channel, in order: a malformed room envelope
+        // (missing fields), a refresh envelope, a valid room envelope.
+        let held_a = std.mem.replace(mut notify_a, Option.None<NotifyConn>)
+        match move held_a {
+            .None => {}
+            .Some(nc) => {
+                let _ = NotifyConn.emit(mut nc, "{\"v\":1,\"kind\":\"room\",\"garbage\":true}")
+                let old = std.mem.replace(mut notify_a, Option.Some(move nc))
+                match move old {
+                    .None => {}
+                    .Some(stale) => NotifyConn.close(move stale),
+                }
+            }
+        }
+        scaling_notify_emit(mut notify_a, env_a.clone(), app.clone())
+        scaling_notify_emit_room(mut notify_a, env_a.clone(), RoomEvent {
+            app_id: app.clone(),
+            room_id: "lobby".clone(),
+            session_id: "mix-a".clone(),
+            op: "join-room".clone(),
+            topic: Option.None<str>,
+            data: Option.Some(std.json.Value.parse("{\"who\":\"a\"}") ?? std.json.Value.Null),
+        })
+
+        // Drain all three raw and classify each by kind: exactly one parses as
+        // refresh, one as room, one as neither.
+        let got: Vec<str> = []
+        let drain_alive = true
+        let tries: u64 = 0
+        while tries < 150 {
+            let held = std.mem.replace(mut notify_b, Option.None<NotifyConn>)
+            match move held {
+                .None => {}
+                .Some(nc) => {
+                    let drained = NotifyConn.drain(mut nc, 16, mut drain_alive)
+                    for p in drained {
+                        got.push(p.clone())
+                    }
+                    let old = std.mem.replace(mut notify_b, Option.Some(move nc))
+                    match move old {
+                        .None => {}
+                        .Some(stale) => NotifyConn.close(move stale),
+                    }
+                }
+            }
+            if got.len() >= 3 {
+                tries = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries += 1
+            }
+        }
+        assert got.len() == 3
+        let n_refresh: u64 = 0
+        let n_room: u64 = 0
+        let n_other: u64 = 0
+        for p in got {
+            if scal_is_some_str(scaling_parse_payload(p, origin_b.clone())) {
+                n_refresh += 1
+            } else {
+                if scal_is_some_room(scaling_parse_room(p, origin_b.clone())) {
+                    n_room += 1
+                } else {
+                    n_other += 1
+                }
+            }
+        }
+        assert n_refresh == 1
+        assert n_room == 1
+        assert n_other == 1
+
+        // The raw drain consumed the first trio; emit a fresh one and let the
+        // TICK dispatch them: the room envelope applies (its map reaches the
+        // local member conn), the malformed head is dropped, and the refresh
+        // envelope with no storage skips its replay without failing (R10).
+        let held_a = std.mem.replace(mut notify_a, Option.None<NotifyConn>)
+        match move held_a {
+            .None => {}
+            .Some(nc) => {
+                let _ = NotifyConn.emit(mut nc, "{\"v\":1,\"kind\":\"room\",\"garbage2\":true}")
+                let old = std.mem.replace(mut notify_a, Option.Some(move nc))
+                match move old {
+                    .None => {}
+                    .Some(stale) => NotifyConn.close(move stale),
+                }
+            }
+        }
+        scaling_notify_emit(mut notify_a, env_a.clone(), app.clone())
+        scaling_notify_emit_room(mut notify_a, env_a.clone(), RoomEvent {
+            app_id: app.clone(),
+            room_id: "lobby".clone(),
+            session_id: "mix-a".clone(),
+            op: "join-room".clone(),
+            topic: Option.None<str>,
+            data: Option.Some(std.json.Value.parse("{\"who\":\"a2\"}") ?? std.json.Value.Null),
+        })
+        let saw_room = false
+        let tries2: u64 = 0
+        while tries2 < 150 {
+            scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut no_storage)?
+            if scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("refresh-presence"))
+                && scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("mix-a")) {
+                saw_room = true
+                tries2 = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries2 += 1
+            }
+        }
+        assert saw_room
+        assert scal_vec_contains(store_b.rooms.members_of_room(app.clone(), "lobby".clone()), "mix-a".clone())
+    }
+}

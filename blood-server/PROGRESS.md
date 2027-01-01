@@ -492,6 +492,42 @@ limit, and upload staging under `TMPDIR`.
   `@tag("postgres")` test covers emit -> tick -> reload/replay, self-echo
   suppression, and re-LISTEN recovery.
 
+## Slice 2: cross-process rooms/presence fan-out (phase3-rooms-fanout)
+
+Branch `feat/blood-rooms-fanout` (stacked on `feat/blood-scaling` bdf382d8);
+spec `blood-server/specs/phase3-rooms-fanout.md`.
+
+- `protocol.blood`: `HandleResult.room_event: Option<RoomEvent>` — join /
+  leave / set-presence (only when `update.changed`) / client-broadcast fill
+  it; errors, `refresh-presence` and patch replies stay `None`. No client
+  wire change.
+- `scaling.blood`: strict `kind:"room"` envelope (`RoomEvent` /
+  `ScalingRoomEnvelope`), per-op field-count table (join 8 / leave 7 /
+  set-presence 8 / broadcast 9 / disconnect 7), canonical payload builder,
+  `scaling_encode_room` with the ≤8000-byte guard (join/presence oversize
+  re-encodes `"data":{}`; oversize broadcast emits nothing),
+  `scaling_parse_room` (self-echo + strict guards), `scaling_notify_emit_room`,
+  `scaling_room_shadow_apply`, `scaling_apply_room_envelope` (post-apply
+  `room_refresh_json` / `server_broadcast_json` fan-out to local members,
+  sender-excluded, app-isolated), and the tick's `kind` dispatch (refresh
+  path unchanged).
+- `rooms.blood`: `rooms_of_session` + `shadow_join` / `shadow_leave` /
+  `shadow_set_presence` — bounds enforced, capacity guards bypassed, shadow
+  members share the local capacity budget; no persistence.
+- `server.blood`: emit hook in `handle_frame` after local queuing;
+  `cleanup_closed_rooms` enumerates the closing session's rooms **before**
+  removal and emits one `disconnect` envelope per room (covers rooms that
+  empty locally).
+- Tests: 3 hermetic (encode/parse guards + oversize reduction, shadow apply
+  semantics, apply routing) and 2 `@tag("postgres")` (two-process fan-out
+  incl. oversize/disconnect/self-echo/app-isolation/env-None no-op; mixed
+  refresh/room/malformed dispatch on one channel) in `scaling_tests.blood`.
+- `integration/scaling.mjs`: rooms segment on two servers (raw sockets: joins
+  cross via the tick, `client-broadcast` -> `server-broadcast`, socket close
+  -> refreshed map without the disconnected member) plus a disabled-channel
+  rooms control (1-member maps only, no `server-broadcast`); RSS/fd segments
+  unchanged and green.
+
 ## Queued follow-up pieces
 
 - [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch

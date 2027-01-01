@@ -7,11 +7,12 @@ cross-process realtime fan-out, opt-in via env, while the single-node default
 stays byte-identical to today. `feat/blood-scaling` is stacked on `feat/blood-tls`
 (7eebfa1b) and ships in slices:
 
-1. **Cross-process live-query refresh** (this slice): a committed transact that
+1. **Cross-process live-query refresh** (slice 1, landed): a committed transact that
    yields `refresh_app` in process A makes every other process B replay
    `refresh-ok` to its upgraded sessions subscribed to that app.
-2. **Cross-process rooms/presence** (next slice, spec'd here for the wire
-   contract only): room/presence/client-broadcast mutations fan out the same way.
+2. **Cross-process rooms/presence** (slice 2, landed on
+   `feat/blood-rooms-fanout`): room/presence/client-broadcast mutations fan
+   out the same way — spec'd in `specs/phase3-rooms-fanout.md`.
 
 ## Upstream behavior and transport choice
 
@@ -59,9 +60,10 @@ One JSON object per NOTIFY on the configured channel, UTF-8, total payload
 ```
 
 - `v`: protocol version, currently `1`.
-- `kind`: `"refresh"` in this slice; reserved room kinds in the next slice are
+- `kind`: `"refresh"` (slice 1); the reserved room kind landed in slice 2 as
   `"room"` (same envelope: `v`, `kind`, `app_id`, `origin`, plus `room_id`,
-  `session_id`, `op`, and bounded data) — no other kinds are accepted.
+  `session_id`, `op`, and bounded data — see
+  `specs/phase3-rooms-fanout.md`) — no other kinds are accepted.
 - `app_id`: the affected app, validated to be a canonical UUID text form before
   emission and on receipt.
 - `origin`: the emitting process id (`INSTANT_BLOOD_PROCESS_ID`).
@@ -114,7 +116,8 @@ One JSON object per NOTIFY on the configured channel, UTF-8, total payload
 - **R9 — channel reserved for cross-process refresh (and later room fan-out):**
   the channel transports only the versioned JSON envelope above; it is not a
   public client surface and has no HTTP route. Room/presence replication is NOT
-  part of this slice; its kinds are reserved in the envelope.
+  part of this slice; its kinds are reserved in the envelope (slice 2 uses
+  `kind:"room"`, see `specs/phase3-rooms-fanout.md`).
 - **R10 — resilience:** malformed JSON, wrong version, unknown kind, invalid
   `app_id`, oversized payload, or own-origin payloads are ignored with no crash
   and no client output. A storage reload error while handling a refresh is
@@ -131,7 +134,8 @@ One JSON object per NOTIFY on the configured channel, UTF-8, total payload
    event log; correctness on missed notifications is eventual via storage reload.
 3. Origin suppression uses a per-process id (not Postgres backend pid/`pg_pid`),
    so processes sharing a pooled backend still distinguish origins.
-4. Rooms/presence cross-process fan-out is deferred to the next slice.
+4. Rooms/presence cross-process fan-out is deferred to slice 2
+   (`specs/phase3-rooms-fanout.md`, landed on `feat/blood-rooms-fanout`).
 
 ## Where it hooks in (`blood-server/server.blood` on this base)
 
