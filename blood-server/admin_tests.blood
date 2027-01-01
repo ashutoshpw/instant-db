@@ -363,12 +363,12 @@ test "postgres admin perm checks plan without committing and reject admin impers
         let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 716)?
         assert n == 1
 
-        // Query perms check as an anonymous guest (as-guest header, no
-        // admin token) with no rules: no rules installed means no checks
-        // are reported and the result is unfiltered (CEL task G).
+        // Query perms check as an anonymous guest (as-guest header, with
+        // the admin token) with no rules: all three keys are present and
+        // every check is default-allow.
         let g1 = adm_new_uuid()?
         let qp_body = "{\"query\":{\"goal\":{}}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), qp_body)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_guest(), qp_body)
         assert r.status == 200
         assert r.body.contains("\"check-results\":[]")
         assert r.body.contains("\"result\":{\"goal\":[]}")
@@ -380,7 +380,7 @@ test "postgres admin perm checks plan without committing and reject admin impers
         let attr_id = adm_new_uuid()?
         let ident_id = adm_new_uuid()?
         let tx_body = "{\"steps\":[[\"add-attr\",{\"id\":\"${attr_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_id}\",\"goal\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${g1}\",\"${attr_id}\",\"ship\"]]}"
-        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), tx_body)
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_guest(), tx_body)
         assert r.status == 200
         assert r.body.contains("\"tx-id\":")
         assert !r.body.contains("\"tx-id\":\"")
@@ -462,48 +462,45 @@ test "postgres admin schema renders catalog and as-email/as-token/as-guest heade
         // Impersonation matrix (header-based, matching
         // @instantdb/admin's withImpersonation).
 
-        // as-email resolves the seeded user WITH an admin token and
-        // requires one: no token is the exact invalid body.
+        // as-email resolves the seeded user WITH an admin token (and
+        // requires one: no token is the exact invalid body), but
+        // impersonated query fails closed until permission enforcement.
         let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_email(email.clone()), "{\"query\":{\"goal\":{}}}")
-        assert r.status == 200
-        assert r.body.contains(g1.clone())
+        assert r.status == 403
+        assert r.body.contains("permission-denied")
         let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_email(email.clone()), "{\"query\":{\"goal\":{}}}")
         assert r.status == 400
         assert r.body == adm_invalid_body()
 
-        // as-token (a valid refresh token) needs NO authorization header
-        // and queries read as that user.
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(refresh.clone()), "{\"query\":{\"goal\":{}}}")
-        assert r.status == 200
-        assert r.body.contains(g1.clone())
+        // as-token (a valid refresh token) requires the admin token and
+        // impersonated query fails closed until permission enforcement.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_token(refresh.clone()), "{\"query\":{\"goal\":{}}}")
+        assert r.status == 403
+        assert r.body.contains("permission-denied")
 
         // A non-UUID as-token value is the malformed-param error shape.
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token("not-a-uuid".clone()), "{\"query\":{\"goal\":{}}}")
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_token("not-a-uuid".clone()), "{\"query\":{\"goal\":{}}}")
         assert r.status == 400
         assert r.body.contains("\"type\":\"malformed-param\"")
 
-        // as-guest needs NO authorization header: a guest query on an
-        // empty etype returns [] and a guest transact commits a
-        // guest-visible triple.
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"widget\":{}}}")
-        assert r.status == 200
-        assert r.body == "{\"widget\":[]}"
+        // as-guest requires the admin token too, and impersonated
+        // query/transact fail closed until permission enforcement.
         let g2 = adm_new_uuid()?
         let guest_tx = "{\"steps\":[[\"add-triple\",\"${g2}\",\"${attr_id}\",\"guest\"]]}"
-        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), guest_tx)
-        assert r.status == 200
-        assert r.body.contains("\"tx-id\":")
-        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"goal\":{}}}")
-        assert r.status == 200
-        assert r.body.contains(g2.clone())
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_guest(), "{\"query\":{\"widget\":{}}}")
+        assert r.status == 403
+        assert r.body.contains("permission-denied")
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_guest(), guest_tx)
+        assert r.status == 403
+        assert r.body.contains("permission-denied")
 
         // Precedence: as-token wins over as-email when both are set (an
         // email-first resolution would fail on the unknown email). The
         // admin token is required here because as-email is present.
         let both = AdminImpersonation { email: Option.Some("nobody@example.com".clone()), token: Option.Some(refresh.clone()), guest: Option.None<str> }
         let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), both, "{\"query\":{\"goal\":{}}}")
-        assert r.status == 200
-        assert r.body.contains(g1.clone())
+        assert r.status == 403
+        assert r.body.contains("permission-denied")
 
         // as-email combined with as-guest and NO authorization header
         // still requires the admin token: the exact invalid body, not
@@ -526,7 +523,7 @@ test "postgres admin schema renders catalog and as-email/as-token/as-guest heade
         let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), "{\"query\":{\"goal\":{}}}")
         assert r.status == 400
         assert r.body.contains("Cannot test perms as admin")
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), "{\"query\":{\"goal\":{}}}")
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_guest(), "{\"query\":{\"goal\":{}}}")
         assert r.status == 200
         assert r.body.contains("\"check-results\":[]")
 
@@ -535,8 +532,70 @@ test "postgres admin schema renders catalog and as-email/as-token/as-guest heade
         assert r.status == 400
         assert r.body.contains("\"type\":\"param-missing\"")
         let unknown_token = adm_new_uuid()?
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(unknown_token), "{\"query\":{\"goal\":{}}}")
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_token(unknown_token), "{\"query\":{\"goal\":{}}}")
         assert r.status == 400
         assert r.body.contains("\"type\":\"param-missing\"")
+    }
+}
+
+@tag("postgres")
+test "postgres admin routes require admin token and impersonated query/transact fail closed" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 718)?
+        assert n == 1
+
+        let user_id = adm_new_uuid()?
+        let email = "imp-reg-${app_id}@example.com"
+        let refresh = adm_new_uuid()?
+        let s = adm_take(mut opt)?
+        let ok = create_app_user(mut s, app_id.clone(), user_id.clone(), .Some(email.clone()), "user".clone(), .None)
+        let rhash = create_refresh_token(mut s, app_id.clone(), user_id.clone(), refresh.clone())
+        adm_restore(mut opt, move s)
+        assert ok
+        assert rhash.is_some()
+
+        let q_body = "{\"query\":{\"goal\":{}}}"
+        let tx_body = "{\"steps\":[]}"
+
+        // All /admin/* routes require the admin token, including as-token
+        // and as-guest impersonation paths that used to be token-less.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(refresh.clone()), q_body.clone())
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(refresh.clone()), tx_body.clone())
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), q_body.clone())
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_guest(), tx_body.clone())
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, adm_imp_token(refresh.clone()), q_body.clone())
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+        let r = admin_handle_schema(mut opt, Option.Some(app_id.clone()), Option.None<str>)
+        assert r.status == 400
+        assert r.body == adm_invalid_body()
+
+        // With the admin token, impersonated query/transact fail closed
+        // until permission rules are enforced for impersonated callers.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_token(refresh.clone()), q_body.clone())
+        assert r.status == 403
+        assert r.body.contains("\"type\":\"permission-denied\"")
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_token(refresh.clone()), tx_body.clone())
+        assert r.status == 403
+        assert r.body.contains("\"type\":\"permission-denied\"")
+
+        // The admin principal without impersonation still works.
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), q_body)
+        assert r.status == 200
     }
 }
