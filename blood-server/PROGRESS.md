@@ -894,8 +894,25 @@ limit, and upload staging under `TMPDIR`.
   `instant_blood_gate_slice4_*`): commit-time required validation + 5 exact
   in-memory tests + `schema_ops_postgres_required_commit_rollback_keeps_tx_id`;
   slices 5–8/F3 out of scope; no PR/merge.
-- In flight (no poll): org fix `2203dcb4`, slice-3 review `2d5d9d53`,
-  slice-4 writer `5ac745aa`.
+- **19:34 UTC supervisor checkpoint observed**; launched independent
+  auth-lifecycle stock/isolation/RSS verifier `3ae2ff8b` (test-only, async,
+  target `opencode/aistack/coding-pro`) in detached clean worktree
+  `review/authverify-daec073c` at `daec073c`, binary sha `6aa6ab3e…`
+  (2,859,200 B), fence ports 8952/8956/8958 + DBs
+  `instant_blood_gate_verifyauth_*`, evidence
+  `/tmp/opencode/verify-authlifecycle-daec073c/`; no source edits. Result
+  pending.
+- **Schemaops slice 3 + F1/F4 independent review `2d5d9d53` COMPLETE:
+  APPROVE at `b26d732c`** (zero blockers; report
+  `/tmp/opencode/slice3-review-20270101/review.md`). Independent gate
+  159/159 uncached + live/restart, focused 5/5 in-memory, native 2/2,
+  repo-wide native sweep 64/64, binary 2,878,464 B sha `83e13f6e…`
+  byte-identical to writer (prior F2 resolved), E2E adversarial probe
+  12+ scenarios (F1/F4/restore/schema-doc) all correct, teardown clean.
+  Non-blocking: F3 deferred, N1–N4 cosmetic/pre-existing. Slice 3
+  `b26d732c` eligible for composition; slices 4–8 still open.
+- In flight (no poll): org fix `2203dcb4`, slice-4 writer `5ac745aa`,
+  auth verifier `3ae2ff8b`.
 - Open: org fix + re-review; slice-3 verdict; slices 4–8; next composition
   dispatch after org fix verified + slice-3 review; auth remaining
   (throttling blocked on #24, runtime/OAuth); dashboard prerequisites

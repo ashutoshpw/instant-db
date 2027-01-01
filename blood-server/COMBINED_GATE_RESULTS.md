@@ -1800,3 +1800,76 @@ migrations + seeded app/token, port 8940):
 - Rooms slice 2 merge, org-schema merge (after fix + recheck), approved auth
   slice 1, schemaops slices 1–3, `66360a5f`, #13/#14/#28 and the CEL PR all
   still await explicit user merge approval; no PR merged, no deploy.
+
+### 19:34 UTC supervisor checkpoint — auth-lifecycle stock/isolation/RSS verifier launched
+
+- Supervisor checkpoint 19:34 UTC observed (cadence 15 min, healthy streak 0,
+  no user decision; supervisor confirmed slice-3 reviewer reproduced 159/159
+  live/restart, native 64/64 and focused 5/5 + 2/2 on `b26d732c` with a
+  fixture-only follow-up probe correction pending; slice-4 writer adding
+  acceptance tests; org fix owner scoped guards + parallel fixture). No
+  landing, deployment or schedule action.
+- **Auth-lifecycle `daec073c` stock/isolation/RSS verifier launched**
+  `3ae2ff8b-7820-4a43-92a4-76f1549424ea` (test/verification-only, async,
+  target `opencode/aistack/coding-pro`, inherited variant high — dispatched
+  via `delegate_task` per supervisor suggestion to use the free auth reviewer
+  slot; model recorded here explicitly) — read-only detached worktree
+  `review/authverify-daec073c` at `daec073c` (clean), evidence
+  `/tmp/opencode/verify-authlifecycle-daec073c/`, exact-head binary copy
+  sha256 `6aa6ab3e79870f94fc37246a5ed348556cfda2fbb1be947aa7d07830af2ec5b6`
+  (2,859,200 B); exclusive fence ports 8952 (stock) / 8956 (isolation) / 8958
+  (steady-state) + DBs `instant_blood_gate_verifyauth_*`; replicates the
+  three 66360a5f PASS suites (stock `compare-magic.mjs` 30 rows incl. the one
+  classified `$attrs` divergence, isolation/restart 68/68 + magic-code 10/10
+  + cap-framing 4/4, memory.mjs unmodified then documented seed-only patch),
+  comparing against `/tmp/opencode/verify-compose-rss-66360a5f/`. Verifies
+  exact approved head; no source edits/commits/merges; teardown proof
+  required. Result pending.
+- In flight at 19:34 (no poll): org fix `2203dcb4`, slice-3 review
+  `2d5d9d53`, slice-4 writer `5ac745aa`, auth verifier `3ae2ff8b`.
+
+### Schemaops slice 3 + F1/F4 independent review `2d5d9d53` COMPLETE: APPROVE at `b26d732c`
+
+- **Verdict APPROVE, zero blocking findings** at head
+  `b26d732c414dca53a394c0e4975dcb31381638ca` (`feat/blood-schema-ops-slice3`,
+  diff `6dcc26fa..b26d732c` 6 files +669/−51, two linear commits, no PR;
+  report `/tmp/opencode/slice3-review-20270101/review.md`, evidence
+  `evidence/`). Reviewer verified in read-only detached worktree
+  `review/slice3-b26d732c` and gated/built from a byte-identical `git archive`
+  scratch copy, fence port 8948 + DBs `instant_blood_gate_slice3review_{test,
+  mig_test}` @5433, no TLS envs.
+- **Independent reproduction**: full uncached gate exit 0
+  `picked=159 executed=159 passed=159 refused=0` + live.mjs + restart.mjs;
+  focused in-memory 5/5 (4 restore + F4); focused native PG 2/2; repo-wide
+  native `@tag("postgres")` sweep **64/64** (actual count 64; one initial
+  env-only failure of raw-TCP body-cap test without a live server, passes with
+  server as in `scripts/test.sh`); release binary rebuilt **2,878,464 B sha256
+  `83e13f6e8c095e7abe7d082be85d10cb22c4615f93fd6688f41866456844bcdf`**
+  byte-identical to writer's claim and evidence binary (prior-review F2
+  resolved for this head). End-to-end adversarial probe (PG-backed server,
+  real admin API, 12+ scenarios incl. F1-A/F1-B/F4 add+update, restore
+  collision/happy/second/cross-app, restore→delete net state, schema-doc
+  leak check): all as specified.
+- **Spec conformance**: `restore_attr`/`restored_attr_snapshot`/
+  `untombstone_ident_name` (`model.blood:336/349/377`), apply branch
+  (`transact.blood:485`), optimistic restore (`transact.blood:173-179`);
+  F1 tombstone load (`storage.blood:155-156`) all consumers live-gated
+  (verified `/admin/schema` hides tombstones, exact tombstoned-pair add/update
+  → 400 "already used" BadAttr); F4 self-pair (`model.blood:450-455`) shared
+  by add/update/restore; 7 required tests present, substantive, deterministic;
+  updated PG soft-delete test strengthened not weakened; scope clean (no
+  slices 4–8 artifacts, F3 deferred).
+- **Non-blocking**: prior F1/F2 RESOLVED; F3 (cursor-label tombstone leak,
+  cosmetic) deferred; N1 `entities_of` fallback (pre-existing slices-1–2
+  corner, no visible leak); N2 dead catch in `untombstone_ident_name`; N3
+  restore→delete commits fresh tx row with empty plan (spec-consistent); N4
+  epoch-0 mark maps None (negligible). Declared debt slices 4–8 + F3.
+- **Teardown clean**: both review DBs dropped `WITH (FORCE)` (0 rows),
+  port 8948 free, no stray processes, reviewed worktree pristine at
+  `b26d732c`; other lanes untouched.
+- **Slice 3 `b26d732c` now eligible** for composition (pending org deadlock
+  fix + independent recheck and composition dispatch); slice 4 remains
+  dependent on `b26d732c` — writer `5ac745aa` should rebase/carry slice-3
+  review corrections if any (none blocking; no source change requested).
+- Still in flight (no poll): org fix `2203dcb4`, slice-4 writer `5ac745aa`,
+  auth verifier `3ae2ff8b`.
