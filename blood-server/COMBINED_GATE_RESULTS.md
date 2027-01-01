@@ -2279,3 +2279,56 @@ migrations + seeded app/token, port 8940):
   row, restart ok on 8953, isolation 68/68 exit 0 tracked PID `2086898`
   self-dropped DB, memory 480/40 rounds flat 4524→4524 KB; summary pending);
   slice-4 reviewer `296a7f8c` (own E2E probe 23/25; attribution pending).
+
+### 20:30 UTC — Composition verifier `3355c7a8` COMPLETE at `527c8d98`: PASS (all four suites green; exact-head acceptance)
+
+- Task `3355c7a8-98b2-42e1-ae5d-ed6e0ab6a710` COMPLETE (review, target
+  `opencode/aistack/coding-go`). Report
+  `/tmp/opencode/verify-composeorgsops-527c8d98/summary.md`, evidence same dir
+  (`binary-sha.txt`, `build.log`, `instant-blood-527c8d98`, `stock-harness/`,
+  `stock-527c8d98.json`, `stock-run.log`, `restart-run.log`, `iso-run-console.log`,
+  `iso-checkids-{mine,ref}.txt`, `iso-fixture-{before,after}.txt`,
+  `memory-verify.mjs`, `memory-run-{unmodified,pass}.log`, `memory-report.json`).
+  Worktree `review/composeorgsops-527c8d98` clean at
+  `527c8d980736fdc31cdf4fb324d041a7d05c2c18` before and after; writer receipts
+  NOT trusted — binary rebuilt from source, all suites re-run.
+- **Binary identity CONFIRMED**: independently built 2,894,656 B, sha256
+  `9b64e41435f8005bcec627ce73ebd56ad1dff4aa276b300d086516bfb594a9d0`, matches
+  writer report exactly.
+- **Ancestry / scope audit PASS**: `66360a5f` (base), `ca27f5a0` (org fix incl.
+  `43c9379c` authz core), `b26d732c` (slice 3) are ancestors; all eight
+  exclusions (`7d339e08` slice 4, `27b613fe` rooms, `daec073c` auth-fail,
+  `1a93fcb4` rate-limit, `41b80367` streams, `8bf29a33` sync, `7eebfa1b` TLS,
+  `bdf382d8` scaling) confirmed NOT ancestors.
+- **Suite 1 stock client (unmodified `compare-magic.mjs`) PASS**: exit 0,
+  `failed:false`, 30 rows, **0 row-by-row deltas vs `66360a5f` baseline**
+  (`stock-66360a5f.json`); sole `unexpected` row is the classified `$attrs`
+  divergence, identical to reference; 12 expected `ok:false` rows match.
+  Stock server pid 2039338 (own, recorded) killed; port 8952 free; DB dropped.
+- **Suite 2 restart/recovery PASS**: exit 0, goal
+  `bf6515c9-476c-45a9-bbc4-5765ae296815` persisted across server restart (port
+  8953), no leftover pid, port free.
+- **Suite 3 isolation fixture PASS**: exit 0, **68/68** (http-admin 16/16, ws
+  16/16, storage 11/11, magic-code 10/10, cap-framing 4/4, load 11/11), 0
+  cross-tenant violations, check-ID set byte-identical to reference
+  `2027-01-01T17-53-48-results.json`; RSS bootIdle 2.7 MiB → loadStart 4.7 MiB
+  → peak 5.0 MiB → end 5.0 MiB. Own fixture artifacts
+  `/tmp/opencode/isolation-fixture/2027-01-01T20-26-01-results.json` +
+  `-run.log`; fixture tracked pid `2086898`, self-dropped DB; 8954 free.
+- **Suite 4 sustained load/RSS PASS**: exit 0, 480 updates/40 rounds, RSS
+  4524→4524 KB, slope **0.0 KB/round**, PG conns max 1 settled 1. Unmodified
+  `memory.mjs` independently reproduced to fail (`Permission denied:
+  not perms-pass?`, pre-existing CEL task-F harness staleness inherited from
+  base); documented override copy verified 73 insertions/0 deletions and
+  identical to reference `memory-verify.mjs`; worktree file untouched.
+- **Teardown clean**: all `instant_blood_gate_composeverify_*` DBs dropped
+  (count 0), ports 8952/8953/8954/8959 free, only recorded PID killed (no
+  name-wide kill), slice-4 (`instant_blood_gate_slice4review_*`) and
+  auth-delivery resources untouched, shared fixture dir only two own files
+  added.
+- **Blocking findings: none.** Overall verdict: **PASS at exact `527c8d98`**.
+  Composed head `527c8d98` (base + org-schema `ca27f5a0` + schema-ops slice 3
+  `b26d732c`) is independently accepted; its writer receipts 169/169 gate +
+  73/73 native sweep + live/restart on 8946 are consistent. Auth-compatible
+  candidate `feat/blood-compose-auth-delivery` (writer `7181bab1`, merging
+  PASSED `3b1c327e`) is the next composition to validate at its exact head.
