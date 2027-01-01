@@ -440,7 +440,7 @@ BEGIN
       ('96653230-13ff-ffff-2a34-21a24fffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,true,'string',NULL,'96653231-03ff-ffff-2a34-21a24fffffff',NULL,'$files','content-disposition',NULL,NULL,NULL),
       ('96653230-13ff-ffff-2a34-b40fffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,'string',NULL,'96653231-03ff-ffff-2a34-b40fffffffff',NULL,'$files','location-id',NULL,NULL,true),
       ('96653230-13ff-ffff-2a34-aaffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'number',NULL,'96653231-03ff-ffff-2a34-aaffffffffff',NULL,'$files','key-version',NULL,NULL,NULL),
-      ('96653230-13ff-ffff-2a35-48afffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'string',NULL,'96653231-03ff-ffff-2a35-48afffffffff',NULL,'$files','url',NULL,NULL,NULL,
+      ('96653230-13ff-ffff-2a35-48afffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,false,'string',NULL,'96653231-03ff-ffff-2a35-48afffffffff',NULL,'$files','url',NULL,NULL,NULL),
       ('96653230-13ff-ffff-60b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-60b4-81ffffffffff',NULL,'$magicCodes','id',NULL,NULL,NULL),
       ('96653230-13ff-ffff-60b4-270c87048fff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,true,'string',NULL,'96653231-03ff-ffff-60b4-270c87048fff',NULL,'$magicCodes','codeHash',NULL,NULL,NULL),
       ('96653230-13ff-ffff-60b4-46010bffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',false,true,'string',NULL,'96653231-03ff-ffff-60b4-46010bffffff',NULL,'$magicCodes','email',NULL,NULL,NULL),
@@ -462,7 +462,7 @@ BEGIN
       ('96653231-03ff-ffff-2a34-21a24fffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-2a34-21a24fffffff','$files','content-disposition'),
       ('96653231-03ff-ffff-2a34-b40fffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-2a34-b40fffffffff','$files','location-id'),
       ('96653231-03ff-ffff-2a34-aaffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-2a34-aaffffffffff','$files','key-version'),
-      ('96653231-03ff-ffff-2a35-48afffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-2a35-48afffffffff','$files','url',
+      ('96653231-03ff-ffff-2a35-48afffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-2a35-48afffffffff','$files','url'),
       ('96653231-03ff-ffff-60b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-60b4-81ffffffffff','$magicCodes','id'),
       ('96653231-03ff-ffff-60b4-270c87048fff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-60b4-270c87048fff','$magicCodes','codeHash'),
       ('96653231-03ff-ffff-60b4-46010bffffff','a1111111-1111-1111-1111-111111111ca7','96653230-13ff-ffff-60b4-46010bffffff','$magicCodes','email'),
@@ -498,11 +498,6 @@ BEGIN
 CREATE TABLE instant_users(id uuid PRIMARY KEY, email text NOT NULL UNIQUE, created_at timestamptz DEFAULT now());
 INSERT INTO instant_users(id,email) VALUES('e1111111-1111-1111-1111-111111111ca7','system-catalog-user@instantdb.com') ON CONFLICT DO NOTHING;
 CREATE TABLE apps(id uuid PRIMARY KEY, creator_id uuid NOT NULL REFERENCES instant_users(id) ON DELETE CASCADE, title text NOT NULL, created_at timestamptz DEFAULT now());
-CREATE TABLE app_admin_tokens(
-  token uuid PRIMARY KEY,
-  app_id uuid NOT NULL UNIQUE REFERENCES apps(id) ON DELETE CASCADE,
-  created_at timestamptz DEFAULT now()
-);
 CREATE TABLE attrs(
   id uuid PRIMARY KEY,
   app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
