@@ -257,3 +257,54 @@ test "postgres migrated schema resolves Instant-format refresh token on init" {
         }
     }
 }
+
+@tag("postgres")
+test "postgres migrated bigint created_at verifies fresh and rejects expired magic codes" {
+    provide { std.sys.Host } {
+        mct_seed_instant_catalog()?
+        let storage = mct_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = mct_new_uuid()?
+        defer mct_cleanup_app(mut storage, app_id.clone())
+        let aid = try { pg.decode_uuid(app_id.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let creator = try { pg.decode_uuid(SYSTEM_CREATOR.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let app_rows = mct_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'migrated-magic-expiry')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 813)?
+        assert app_rows == 1
+
+        // Regression: consume_magic_code must compare created_at against a
+        // bigint epoch-ms expiry floor on the upstream-migrated schema, where
+        // triples.created_at is bigint rather than timestamptz.
+        let data_type = mct_q_text(mut storage, "SELECT data_type::text FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='created_at'", [], 814)?
+        assert data_type == "bigint"
+
+        // mct_seed_instant_catalog seeds the hidden $magicCodes attrs that
+        // create_magic_code joins on (the JOIN is by attr id, app-independent).
+        let attr_count = mct_q_text(mut storage, "SELECT count(*)::text FROM attrs WHERE id IN ('${SYSTEM_MAGIC_CODES_ID_ATTR}'::uuid,'${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid,'${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid)", [], 815)?
+        assert attr_count == "3"
+
+        let email = "magic-expiry@example.com"
+
+        // A fresh code (created_at defaults to now in epoch ms) verifies.
+        let fresh_code = match create_magic_code(mut storage, app_id.clone(), email.clone()) {
+            .Some(c) => c,
+            .None => fail StorageError.Codec { message: "failed to create fresh magic code" },
+        }
+        let fresh_created = mct_q_text(mut storage, "SELECT count(*) FILTER (WHERE created_at > 1000000000000)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND value=to_jsonb($2::text)", [pg.Param.uuid(aid), pg.Param.text(email.clone())], 817)?
+        assert fresh_created == "1"
+        assert consume_magic_code(mut storage, app_id.clone(), email.clone(), fresh_code.clone())
+
+        // An expired code (created_at = now_ms - 1441 minutes) is rejected the
+        // same way an expired code is on the timestamptz schema.
+        let stale_code = match create_magic_code(mut storage, app_id.clone(), email.clone()) {
+            .Some(c) => c,
+            .None => fail StorageError.Codec { message: "failed to create stale magic code" },
+        }
+        let stale_hash = match hash_magic_code(stale_code.clone()) {
+            .Some(h) => h,
+            .None => fail StorageError.Codec { message: "failed to hash stale magic code" },
+        }
+        let backdated = mct_exec(mut storage, "UPDATE triples SET created_at = extract(epoch from now())::bigint * 1000 - 1441 * 60 * 1000 WHERE app_id=$1 AND entity_id IN (SELECT entity_id FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND value=to_jsonb($2::text))", [pg.Param.uuid(aid), pg.Param.text(stale_hash.clone())], 818)?
+        assert backdated == 3
+        assert !consume_magic_code(mut storage, app_id.clone(), email.clone(), stale_code.clone())
+    }
+}

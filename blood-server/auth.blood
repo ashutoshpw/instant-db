@@ -90,6 +90,25 @@ fn auth_has_column(mut storage: Storage, table: str, column: str) -> bool needs 
     true
 }
 
+// True when the deployment keeps triples.created_at as a bigint of epoch
+// milliseconds (upstream migrations) rather than timestamptz (Blood's
+// bootstrap schema); defaults to false when the catalog lookup fails so
+// callers fall back to the Blood-style comparison.
+fn auth_triples_created_at_ms(mut storage: Storage) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let rows = storage.conn.query(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='created_at' AND data_type='bigint')",
+        [],
+        643,
+        .Auto,
+    ) catch {
+        _ => return false,
+    }
+    for row in rows.rows {
+        return auth_row_text(row, 0) == Option.Some("t".clone())
+    }
+    false
+}
+
 // Test/helper insertion of an app-scoped user as system-catalog triples.
 // Returns false on invalid ids, duplicate keys, or database errors so callers
 // fail closed.
@@ -313,7 +332,16 @@ pub fn consume_magic_code(mut storage: Storage, app_id: str, email: str, code: s
     let t_del = if auth_has_column(mut storage, "triples", "deletion") { " AND NOT t.deletion" } else { "" }
     let e_del = if auth_has_column(mut storage, "triples", "deletion") { " AND NOT e.deletion" } else { "" }
     let h_del = if auth_has_column(mut storage, "triples", "deletion") { " AND NOT h.deletion" } else { "" }
-    let sql = "WITH m AS (SELECT e.entity_id FROM triples e JOIN triples h ON h.app_id=e.app_id AND h.entity_id=e.entity_id AND h.attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND h.value=to_jsonb($2::text)${h_del} WHERE e.app_id=$1::uuid AND e.attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND e.value=to_jsonb($3::text)${e_del} AND e.created_at > now() - ('${MAGIC_CODE_EXPIRY_MINUTES} minutes')::interval) DELETE FROM triples t USING m WHERE t.app_id=$1::uuid AND t.entity_id=m.entity_id${t_del} RETURNING t.entity_id"
+    // Upstream keeps triples.created_at as bigint epoch milliseconds; Blood's
+    // bootstrap schema uses timestamptz. Compare against the expiry floor with
+    // whichever representation the deployment uses (upstream
+    // app-user-magic-code-model compares epoch-ms).
+    let expiry_floor = if auth_triples_created_at_ms(mut storage) {
+        "extract(epoch from now()) * 1000 - extract(epoch from ('${MAGIC_CODE_EXPIRY_MINUTES} minutes')::interval) * 1000".clone()
+    } else {
+        "now() - ('${MAGIC_CODE_EXPIRY_MINUTES} minutes')::interval".clone()
+    }
+    let sql = "WITH m AS (SELECT e.entity_id FROM triples e JOIN triples h ON h.app_id=e.app_id AND h.entity_id=e.entity_id AND h.attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND h.value=to_jsonb($2::text)${h_del} WHERE e.app_id=$1::uuid AND e.attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND e.value=to_jsonb($3::text)${e_del} AND e.created_at > ${expiry_floor}) DELETE FROM triples t USING m WHERE t.app_id=$1::uuid AND t.entity_id=m.entity_id${t_del} RETURNING t.entity_id"
     let res = storage.conn.query(
         sql,
         [pg.Param.uuid(aid), pg.Param.text(hashed), pg.Param.text(email)],
