@@ -538,6 +538,11 @@ test "postgres storage delete records a durable transaction row with exact upstr
         let token = "46799aab-dddd-4eee-8fff-000000000003"
         assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
 
+        // RETUNED (CEL task G composition): `$files` is deny-by-default
+        // without a rules row, so the upload and delete below need explicit
+        // allow rules.
+        let _ = sft_put_rules(mut storage, app_id.clone(), r#"{"$files":{"allow":{"create":"true","delete":"true"}}}"#)?
+
         // Upload with content-type and disposition headers so the entity
         // carries 7 triples (strings and numbers round-trip through the
         // delete-key selection).

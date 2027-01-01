@@ -312,7 +312,7 @@ test "postgres admin query perms check filters with rules-override and reports p
         // admin authorization needed for that header): u1 sees only their
         // own todos, and each entity gets one view check entry.
         let body = "{\"query\":{\"todos\":{}},\"rules-override\":{\"todos\":{\"allow\":{\"view\":\"data.owner == auth.id\"}}}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_token(u1_token.clone()), body)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_token(u1_token.clone()), body)
         assert r.status == 200
         assert r.body.contains("\"result\":{\"todos\":[")
         let rt = cpc_result_text(r.body.clone(), "todos")
@@ -346,7 +346,7 @@ test "postgres admin query perms check filters with rules-override and reports p
 
         // The wrapped {"app_id","code"} override shape behaves the same.
         let wrapped = "{\"query\":{\"todos\":{}},\"rules-override\":{\"app_id\":\"${app_id}\",\"code\":{\"todos\":{\"allow\":{\"view\":\"data.owner == auth.id\"}}}}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_token(u1_token.clone()), wrapped)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_token(u1_token.clone()), wrapped)
         assert r.status == 200
         let rt = cpc_result_text(r.body.clone(), "todos")
         assert rt.contains("alpha")
@@ -355,7 +355,7 @@ test "postgres admin query perms check filters with rules-override and reports p
         // `$$ruleParams` from the query object binds into the programs: as
         // a guest with owner == u2, only todo 3 survives.
         let rp_body = "{\"query\":{\"$$$$ruleParams\":{\"owner\":\"${user2_id}\"},\"todos\":{}},\"rules-override\":{\"todos\":{\"allow\":{\"view\":\"data.owner == ruleParams.owner\"}}}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), rp_body)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), rp_body)
         assert r.status == 200
         let rt = cpc_result_text(r.body.clone(), "todos")
         assert rt.contains("gamma")
@@ -365,17 +365,17 @@ test "postgres admin query perms check filters with rules-override and reports p
         // a field access on a string) is the exact upstream message in the
         // param-missing envelope.
         let broken = "{\"query\":{\"todos\":{}},\"rules-override\":{\"todos\":{\"allow\":{\"view\":\"data.owner.nope == 'x'\"}}}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_token(u1_token.clone()), broken)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_token(u1_token.clone()), broken)
         assert r.status == 400
         assert r.body == r#"{"type":"param-missing","message":"Could not evaluate permission rule for `todos.view`. You may have a typo. Debug this in the sandbox and then update your permission rules."}"#
 
         // Malformed override shapes are param-missing 400s too.
         let bad_code = "{\"query\":{\"todos\":{}},\"rules-override\":{\"app_id\":\"x\",\"code\":\"nope\"}}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), bad_code)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), bad_code)
         assert r.status == 400
         assert r.body == "{\"type\":\"param-missing\",\"message\":\"The rules-override.code value must be a JSON object.\"}"
         let not_object = "{\"query\":{\"todos\":{}},\"rules-override\":5}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), not_object)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), not_object)
         assert r.status == 400
         assert r.body == "{\"type\":\"param-missing\",\"message\":\"The rules-override value must be a JSON object.\"}"
     }
@@ -408,7 +408,7 @@ test "postgres admin query perms check honors stored rules and binds ip-override
 
         // Matching ip-override: allowed, with the check reported.
         let body = "{\"query\":{\"todos\":{}},\"ip-override\":\"10.9.8.7\"}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), body)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), body)
         assert r.status == 200
         assert cpc_result_text(r.body.clone(), "todos").contains("alpha")
         let parsed = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
@@ -417,7 +417,7 @@ test "postgres admin query perms check honors stored rules and binds ip-override
 
         // Different ip-override: filtered out, check false.
         let body = "{\"query\":{\"todos\":{}},\"ip-override\":\"10.0.0.1\"}"
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), body)
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), body)
         assert r.status == 200
         assert cpc_result_text(r.body.clone(), "todos") == "[]"
         let parsed = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
@@ -427,7 +427,7 @@ test "postgres admin query perms check honors stored rules and binds ip-override
         // No ip-override binds request.ip as null, so a null-comparison
         // rule admits the request.
         let _ = cpc_put_rules(mut opt, app_id.clone(), r#"{"todos":{"allow":{"view":"request.ip == null"}}}"#)?
-        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), "{\"query\":{\"todos\":{}}}")
+        let r = admin_handle_query_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), "{\"query\":{\"todos\":{}}}")
         assert r.status == 200
         assert cpc_result_text(r.body.clone(), "todos").contains("alpha")
         let parsed = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
@@ -458,7 +458,7 @@ test "postgres admin transact perms check plans dry-run verdicts without committ
         // step fails, the overall gate is false, and nothing commits.
         let e1 = cpc_new_uuid()?
         let deny = "{\"steps\":[[\"add-triple\",\"${e1}\",\"${title_attr}\",\"ship\"]],\"rules-override\":{\"todos\":{\"allow\":{\"create\":\"false\"}}}}"
-        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), deny)
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), deny)
         assert r.status == 200
         assert r.body.contains("\"tx-id\":")
         assert !r.body.contains("\"tx-id\":\"")
@@ -474,7 +474,7 @@ test "postgres admin transact perms check plans dry-run verdicts without committ
         // Allowing create flips the step verdict and the overall gate —
         // and the dry run still writes nothing.
         let allow = "{\"steps\":[[\"add-triple\",\"${e1}\",\"${title_attr}\",\"ship\"]],\"rules-override\":{\"todos\":{\"allow\":{\"create\":\"true\"}}}}"
-        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), allow)
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), allow)
         assert r.status == 200
         assert r.body.contains("\"all-checks-ok?\":true")
         assert r.body.contains("\"committed?\":false")
@@ -486,7 +486,7 @@ test "postgres admin transact perms check plans dry-run verdicts without committ
         // An override rule that compiles but fails at evaluation is the
         // exact upstream message in the param-missing envelope.
         let broken = "{\"steps\":[[\"add-triple\",\"${e1}\",\"${title_attr}\",\"ship\"]],\"rules-override\":{\"todos\":{\"allow\":{\"create\":\"data.title.nope == 'x'\"}}}}"
-        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.None<str>, cpc_imp_guest(), broken)
+        let r = admin_handle_transact_perms_check(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), cpc_imp_guest(), broken)
         assert r.status == 400
         assert r.body == r#"{"type":"param-missing","message":"Could not evaluate permission rule for `todos.create`. You may have a typo. Debug this in the sandbox and then update your permission rules."}"#
     }
