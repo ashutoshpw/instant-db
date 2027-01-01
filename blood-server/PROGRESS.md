@@ -59,7 +59,7 @@ Open PRs against `main` (not merged; never count as available):
 | #17 | `docs/blood-load-evidence@e65451a2` | Docs only: independent sustained-load evidence | `LOAD_EVIDENCE.md` |
 | #18 | `docs/blood-pr-review@606ebd41` | Docs only: phase 3 PR review and blockers | `reviews/phase3-pr-review.md` |
 | #19 | `docs/blood-parity-inventory@7e83dd8e` | Docs only: parity inventory, progress ledger | `PARITY.md` |
-| #20 | `feat/blood-cascades@6efd94aa` | `on-delete` cascades, ref-aware attr schema | `specs/instaql-tx.md` |
+| #20 | `feat/blood-cascades@13268221` | `on-delete` cascades, ref-aware attr schema, backup/restore cascade policy preservation | `specs/instaql-tx.md` |
 | #21 | `docs/blood-dashboard-contract@73f146a9` | Docs only: dashboard route/client contract | `DASHBOARD_CONTRACT.md` |
 | #22 | `docs/blood-combined-gate@05d6216b` | Docs only: combined-head integrated gate plan | `GATE_PLAN.md` |
 | #23 | `docs/blood-schema-ops-spec@ce8050c4` | Docs only: schema ops + indexing contract | `specs/phase3-schema-ops.md` |
@@ -85,8 +85,8 @@ tasks A–G plus local merges of #13/#14, queued on both merging);
 | Auth parity (magic codes) | `feat/blood-auth-parity` from `main` | `7bd263ef` (cancelled, no diff) → `75aee323` (fresh owner) | Active; magic-code send/verify slice first; OAuth, admin tokens, revocation queued after |
 | Streams (`StreamStore`) | `feat/blood-streams` from `main` | `c1b33c8f` (cancelled, no diff) → `9a3e0ece` (fresh owner) | Active; bounded `StreamStore` + lifecycle first |
 | Ops hardening (rate limits + `/ready`) | `feat/blood-rate-limit` from `main` | `958f4de5` (limiter), `4211809e` (wiring; replaced failed `1b2e08fa`) | Active; owns `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` global default coordinated with #13/#14 fixes; limiter committed `09da085c` |
-| M2 cascades + ref-aware attrs | `feat/blood-cascades` (PR #20) | `748e8c59` (completed `6efd94aa`); independent gate 123/123 passed; review `e8844bfc` (`b657bea6`, approve with nits, tied to `6efd94aa`) | Open PR #20, approved with nits; independent review posted on PR |
-| Cascade backup/restore recovery | `feat/blood-cascade-recovery` from `6efd94aa` | `57c2caa1` (completed `13268221`); new-head review `2567a270` | Pushed `13268221` (`fix(blood): preserve cascade policies in backup restore`, +196-line postgres round-trip regression, gate 124/124 on port 8926); independent new-head review in progress on `docs/review-pr20-cascades-recovery`; prior review `e8844bfc` stays tied to `6efd94aa`; no PR yet |
+| M2 cascades + ref-aware attrs | `feat/blood-cascades` (PR #20) | `748e8c59` (completed `6efd94aa`); independent gate 123/123 passed; review `e8844bfc` (`b657bea6`, approve with nits, tied to `6efd94aa`) | Open PR #20; head advanced to `13268221` with recovery fix, re-reviewed `2567a270` (`5de0c2ae`, approve) and gate 124/124 (port 8927); original approval stays tied to `6efd94aa` |
+| Cascade backup/restore recovery | `feat/blood-cascades` (PR #20 head `13268221`, from `6efd94aa`) | `57c2caa1` (completed `13268221`); new-head review `2567a270` (completed `5de0c2ae`, approve) | PR #20 head `13268221` (`fix(blood): preserve cascade policies in backup restore`, +196-line postgres round-trip regression); independent gate on exact head 124/124 (port 8927); review file `reviews/pr20-cascades-recovery-review.md` on `docs/review-pr20-cascades-recovery`; review comment posted |
 | Schema/indexing contract | `docs/blood-schema-ops-spec` (PR #23) from `main` | `62194093` (completed `ce8050c4`) | Open docs PR #23; implementation depends on contract + merged #13/#14 |
 | Combined-head gate plan | `docs/blood-combined-gate` (PR #22) from `main` | `661cad0c` (completed `2f4d9e2c`); orchestration reconcile `5526725a` | Open docs PR #22 (`GATE_PLAN.md`); §8 current state, §10 CEL tracking + owners |
 | CEL permissions | `feat/blood-cel-permissions@4d8879d4` | completed, no PR | Blocked on user merging PRs #13/#14 |
@@ -582,7 +582,7 @@ limit, and upload staging under `TMPDIR`.
   no PR, queued on #13/#14 merging. Not merged.
 - [ ] **Scaling slice 1** — spec only on local unpushed `feat/blood-scaling@d37a2d85`
   (stacked on TLS). No code or tests.
-- [ ] **Not started** — cascade `on-delete`, schema migrations, indexing jobs
+- [x] cascade `on-delete` + ref-aware attrs + backup/restore policy round-trip (PR #20 head `13268221`, independently reviewed `2567a270` approve); [ ] schema migrations, indexing jobs (contract PR #23, implementation unowned)
   (`feat/blood-auth-parity`, `feat/blood-streams`, `feat/blood-rate-limit`,
   `feat/blood-query-parity` are empty local branches); `/dash/*` routes; streams;
   frame remaining missing gaps from the M1–M7 matrix above.
