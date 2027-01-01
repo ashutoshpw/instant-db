@@ -668,3 +668,33 @@ limit, and upload staging under `TMPDIR`.
   slices; auth lifecycle (mail delivery, throttling, wrong/expired code
   mapping); slices 3–8 blocked on schemaops review; #13/#14 + CEL landing
   await user approval. No PR merged/deployed; Blood 0.0.26 preserved.
+
+### 18:09 UTC — integrated verification PASS + schemaops fixture sequencing
+
+- `verify-compose-rss-66360a5f` (`...3c3154f5`) COMPLETE — **PASS all
+  three suites** on exact `66360a5f`, binary full sha256
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`
+  matched independently. Stock: exit 0, `failed:false`, 30 rows, 0
+  unclassified/unexpected, byte-identical to compose28 reference.
+  Isolation: 68/68 (check-ID set identical), magic-code 10/10,
+  cap-framing 4/4, 0 cross-tenant violations, 0 leftover connections,
+  RSS peak/end 5.0 MiB. Sustained-load: unmodified `memory.mjs` failed
+  from pre-existing harness staleness (predates CEL task F `94cea25c`
+  ws add-attr admin-only); copied `memory-verify.mjs` with only
+  `bootstrapAppSchema`-style seeding override passed: 480 writes / 40
+  rounds, RSS flat 4440→4440 KB, slope 0, PG 1/1. Both workloads
+  retained (steady-state 4440 KB vs independent large-frame 75.78 MiB).
+  Teardown clean (all `instant_blood_gate_verify_*` DBs dropped, ports
+  8942/8944/8947 free, own PIDs gone).
+- Schemaops review (`ddcf8896`): live permission denial traced to
+  reviewer fixture sequencing (first ws touch cached empty app; admin
+  transact does not refresh stale AppDb cache). Clean rerun reproduced
+  writer integration-ok and restart persistence; 153/153; same-tx
+  step-order probes underway; verdict pending.
+- Rooms slice 2 (`aff714a9`): stray-paren parse error fixed; two runtime
+  assertion failures under probe tests; not yet pushed.
+- Org-schema/authz (`6847130f`): recon of authz/restore/model and
+  upstream org role strings underway; no commit yet.
+- Auth-lifecycle first disjoint slice: owner to be named after schemaops
+  verdict; dependency = independent verdict; base `66360a5f` own
+  worktree. No PR merged/deployed; Blood 0.0.26 preserved.

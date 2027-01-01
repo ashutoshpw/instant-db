@@ -1197,3 +1197,61 @@ migrations + seeded app/token, port 8940):
   `DASHBOARD_CONTRACT.md`). Auth lifecycle coverage remains open (mail
   delivery, route throttling, wrong/expired code mapping). No landing
   decision or cadence change requested; no PR merged/deployed.
+
+### 18:09 UTC — integrated verification PASS + schemaops live-fixture sequencing
+
+- **Integrated verification `verify-compose-rss-66360a5f` (`3c3154f5`)
+  COMPLETE — PASS all three suites on exact `66360a5f`.** Binary full
+  sha256 `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`
+  matched independently (`binary-sha.txt`). Report
+  `/tmp/opencode/verify-compose-rss-66360a5f/summary.md`.
+  - Suite 1 stock `compare-magic.mjs`: exit 0, `failed:false`, 30 rows,
+    0 unclassified/unexpected; row names/order and classified `$attrs`
+    divergence byte-identical to the compose28 reference.
+  - Suite 2 isolation `run.mjs`: exit 0, 68/68 checks (check-ID set
+    byte-identical to compose28 reference), magic-code 10/10, cap-framing
+    4/4, 0 cross-tenant violations, 0 connections after cleanup; RSS peak
+    5.0 MiB / end 5.0 MiB (pre-fix `8c09e53b` reference 884 MiB peak;
+    per-connection setup ~17.6 MB → ~14.8 KB).
+  - Suite 3 sustained-load: unmodified worktree `memory.mjs` FAILED
+    (`InstantError: Permission denied: not perms-pass?`), root-caused as
+    pre-existing harness staleness (memory.mjs predates CEL task F commit
+    `94cea25c`; non-admin ws add-attr is admin-only on any recent
+    Postgres-backed head; no prior successful memory.mjs run exists).
+    Passing run used copied `memory-verify.mjs` with only a seeding block
+    modeled on `restart.mjs` `bootstrapAppSchema` (app row + admin token
+    via psql, `goals.id`/`goals.title` via POST `/admin/transact`);
+    measurement logic untouched, worktree file unchanged, earlier failed
+    logs `memory-run{,2,3}.log` kept. Result: 480 updates / 40 rounds,
+    RSS flat 4440→4440 KB (slope 0.0 KB/round), PG connections max 1 /
+    settled 1. This steady-state fixture differs from the independent
+    large-frame peak 75.78 MiB; **retain both workloads**.
+  - Teardown: all `instant_blood_gate_verify_*` DBs dropped (0 rows),
+    ports 8942/8944/8947 free, own PIDs gone; only schemaops reviewer
+    pid left untouched.
+- **#23 schemaops exact-head review (`ddcf8896`) live-fixture permutation
+  identified as reviewer sequencing, not a regression yet.** Reviewer's
+  separately seeded live fixture hit `Permission denied: not perms-pass?`
+  because its first ws touch cached an empty app (`attrs: []` in init);
+  POST `/admin/transact` does not refresh a stale cached `AppDb`. Clean
+  rerun on fresh server + fresh mig DB with seeding as first touch
+  reproduced the exact writer success line (`gate-live.log` 18:06) and
+  restart persistence (`gate-restart.log` 18:06); `gate-test-full.log`
+  153/153. Reviewer is now probing same-tx step-order behavior via admin
+  API; verdict pending. Coordinator comparison to confirm the stale-cache
+  behavior is pre-existing on both `8c09e53b` and `6dcc26fa` is planned
+  on own fresh fixtures (ports 8952/8953, DBs
+  `instant_blood_gate_schemaopscompare_*`) before any slices 3–8
+  advance.
+- **Rooms/presence slice 2 (`aff714a9`)**: parser issue root-caused to a
+  stray paren in `shadow_set_presence` and fixed; two runtime assertion
+  failures remain under probe-test investigation; uncommitted
+  `scaling_tests.blood` edit; branch still local-only.
+- **Org-schema/authz owner (`6847130f`)**: active reading authz core,
+  restore/model references, and upstream org role strings; worktree
+  `a0b6671d`, no evidence dir or commit yet.
+- **First disjoint auth-lifecycle slice**: owner to be named at next
+  capacity pass after the schemaops review verdict frees a slot; exact
+  dependency = independent schemaops verdict; slice will base on
+  `66360a5f` in its own worktree (inheriting #28 `5107f952` and #24
+  `1a93fcb4`). No new delegate dispatched this checkpoint.
