@@ -13,7 +13,7 @@ pub struct Conn {
     pub cleaned: bool,
 }
 
-pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
     // Postgres is the default runtime. Tests and deliberate local demos can opt
     // out explicitly; an accidentally missing URL is a startup error rather
     // than silently losing data in an in-memory process.
@@ -34,7 +34,17 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
     std.sys.Poll.register(mut poller, listen_raw, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     std.sys.Stdio.write_out("instant-blood listening on 0.0.0.0:$port\n")?
 
-    let store = Store.new()
+    // Streams mirror the storage mode: durable runs get the file-backed
+    // StreamStore (persisted under the streams dir), in-memory runs stay
+    // ephemeral.
+    let store = if storage.is_some() {
+        Store.with_streams("file".clone(), "".clone()) catch { e => {
+            std.sys.Stdio.write_err_bytes("stream store load failed, using memory backend: ${std.text.show(e)}\n")?
+            Store.new()
+        } }
+    } else {
+        Store.new()
+    }
     let conns: Vec<Conn> = []
     let next_token: u64 = 1
     let events: Vec<std.sys.PollEvent> = []
@@ -52,6 +62,9 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
             ei += 1
         }
         flush_and_reap(mut poller, mut store, mut conns)?
+        store.streams.save() catch { e => {
+            std.sys.Stdio.write_err_bytes("stream store save failed: ${std.text.show(e)}\n")?
+        } }
     }
 }
 
@@ -325,6 +338,8 @@ priv fn cleanup_closed_rooms(mut store: Store, mut conns: Vec<Conn>, idx: u64) {
     let app_id = conns[idx].session.app_id.clone()
     let session_id = conns[idx].session.id.clone()
     let changes = store.rooms.disconnect(app_id.clone(), session_id)
+    // Drop this session's stream readers and writer claims.
+    store.streams.disconnect(session_id)
     let ci: u64 = 0
     while ci < changes.len() {
         let change_app = changes[ci].app_id.clone()
