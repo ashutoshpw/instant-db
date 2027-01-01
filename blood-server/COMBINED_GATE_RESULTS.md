@@ -1569,3 +1569,234 @@ migrations + seeded app/token, port 8940):
 - In flight (no poll): org-schema review `ff356c6e` (steered: parent vs
   candidate cold-parallel attribution), schemaops slice 3 + F1 `ed330cca`,
   auth review `b587249a`, combined-head overlap check `2eb75ab6`.
+
+### Auth-lifecycle slice 1 independent review `b587249a` COMPLETE: APPROVE (non-blocking F1–F5) at `daec073c`
+
+- Task `b587249a-e48e-4c88-8c2d-b685e80196cc` COMPLETE. Verdict **APPROVE
+  WITH NON-BLOCKING FINDINGS** on `daec073c4b19e76ce117c5ce32f54aa35b1e1be6`
+  (`feat/blood-auth-lifecycle`, clean detached worktree
+  `review/authslice-daec073c`). Report
+  `/tmp/opencode/authslice-review-20270101/review.md`; evidence
+  `/tmp/opencode/authslice-review-20270101/` (diff patches, gate/native/
+  focused logs).
+- Independent evidence (own fresh DBs `instant_blood_gate_authreview_{test,
+  mig_test}` @5433, port 8950, cache disabled): full `./scripts/test.sh`
+  exit 0 `picked=150 executed=150 passed=150 failed=0 skipped=0 refused=0`
+  (baseline 147 + 3 new), `live.mjs` + `restart.mjs` ok; repo-wide native
+  `@tag("postgres")` **65/65** exit 0 (actual count at this head is 65, not
+  the dispatch's stale 39); focused magic-code tests 4/4; rebuilt release
+  binary 2,859,200 B sha256
+  `6aa6ab3e79870f94fc37246a5ed348556cfda2fbb1be947aa7d07830af2ec5b6`
+  three-way match (writer reported hash, writer binary on branch, reviewer
+  rebuild). Diff `66360a5f..daec073c` exactly 6 files +489/−16, two linear
+  commits (`873242bc` code, `daec073c` docs), zero merges, no PR open/closed,
+  confined to declared scope.
+- Verified: `consume_magic_code` single-statement CTE atomic, delete-before-
+  expiry (claimed base bug real vs upstream `consume!`); wrong code/email/
+  cross-app attempts burn nothing; expired codes deleted+rejected; soft-
+  delete filtered; zero-row safe; admin auth 401/403 precedes all three
+  routes; no new routes/env holes; only stderr write in auth path is
+  LogOnly's static redacted notice; all error responses static; no test-only
+  production behavior; #24 exclusion genuine (`1a93fcb4` not ancestor of
+  base/head, no throttling code added); exclusions documented in
+  `specs/auth.md` + `PROGRESS.md`.
+- Findings (all non-blocking): **F1 decision record** — `/admin/magic_code`
+  retaining plaintext `{"code":...}` is pre-existing at base, admin-token-
+  gated, hash-only-at-rest preserved, faithful to upstream admin parity, and
+  outside the dispatch's send-route redaction scope; adjudicated not a
+  dispatch violation (forward-looking recommendation recorded). **F2 low** —
+  sender constants `noreply@instantdb.com`/"Instant" differ from upstream
+  defaults (`verify@auth-pm.instantdb.com`, env-driven name); matters once a
+  real provider layer lands. **F3 info** — `LIMIT 1` without `ORDER BY`
+  mirrors upstream, only reachable on code collision. **F4 info** — dispatch
+  named nonexistent env var `INSTANT_BLOOD_TEST_DB_URL` (repo uses
+  `INSTANT_BLOOD_DB_URL`) and a stale test count. **F5 info** — failed send
+  leaves stored-but-undelivered code (upstream parity).
+- Teardown clean: both `instant_blood_gate_authreview_*` DBs dropped `WITH
+  (FORCE)`, port 8950 free, no instant-blood processes, reviewed worktree
+  clean detached at `daec073c`, no other owners' DBs/ports touched.
+- Auth slice 1 is recorded as APPROVED at `daec073c`; optional 4th merge in a
+  future composition only (PROGRESS.md append conflict vs org is trivial,
+  clean vs sops). Remaining auth work: route throttling blocked on #24
+  `1a93fcb4`; runtime `/runtime/auth/*` parity, guest signup, OAuth, and
+  wrong/expired code mapping open.
+
+### Org-schema independent review `ff356c6e` COMPLETE: REJECT (NO-GO) at `25270187`
+
+- Task `ff356c6e-c782-413c-bbc8-1e7d207520e2` COMPLETE. Verdict **REJECT
+  (NO-GO)** on `252701870157fa4d963f94ec6b214f9ced5062ad`
+  (`feat/blood-org-schema`); reviewed worktree `review/orgschema-25270187`
+  kept pristine. Report `/tmp/opencode/orgreview-20270101/review.md`; raw
+  error `/tmp/opencode/orgreview-20270101/full_deadlock_text.txt`; matrix
+  `/tmp/opencode/orgreview-20270101/attribution/matrix.txt`.
+- **Finding 1 (BLOCKER)** — branch-specific reproducible PostgreSQL **40P01
+  deadlock** in the bootstrap fill branch on pre-org/migrated DBs. Cause:
+  commit `60f77513` added two `ALTER TABLE apps` statements at
+  `blood-server/storage_schema.blood:581-582`
+  (`ADD COLUMN IF NOT EXISTS org_id uuid REFERENCES orgs(id)`;
+  `ALTER COLUMN creator_id DROP NOT NULL`). Filler holds bootstrap advisory
+  lock 742019385113 and wants AccessExclusiveLock on `apps`; concurrent
+  bootstrappers hold AccessShareLock on `apps` from readiness
+  `EXISTS (SELECT 1 FROM apps …)` and wait for the advisory lock. Raw text:
+  `ERROR 40P01 deadlock detected; Process 264690 waits for ExclusiveLock on
+  advisory lock [666281,172,3285010201,1]; blocked by process 264687.
+  Process 264687 waits for AccessExclusiveLock on relation 666327 of
+  database 666281; blocked by process 264690.` (`666327::regclass` = `apps`).
+  Reviewer cold gate runs `152/154` and `151/154` with 3 migrated-schema
+  `StorageError` failures; integration phases never reached.
+- Attribution matrix (isolated equivalent migrated fixtures, cache disabled):
+  parent `a0b6671d` cold parallel **5/5 PASS** + serial 2/2 PASS; candidate
+  `25270187` cold parallel **3/3 FAIL** + serial 2/2 PASS; candidate minus
+  `storage_schema.blood:581-582` cold parallel **3/3 PASS** (hunk-pinned).
+  Parent bootstrap has zero `ALTER TABLE` statements; the two ALTERs are the
+  only ALTERs in candidate bootstrap.
+- Everything else verified correct (NOT blocking): schema parity 79/80 with
+  recorded deferrals; authz fail-closed; org-aware restore exactly-one-of;
+  fresh/upgrade/refusal/survival reproduced at SQL level; 26-condition
+  `orgs_ready` audit; fresh bootstrap silent 2 runs; upstream-migrated 124
+  migrations replayed; fill idempotent (runs once); upgrade preserves
+  creator-owned app with creator intact; 5 new native postgres tests
+  substantive; release binary 2,877,760 B sha256 `68c9cbaa…` byte-identical
+  to writer; diff 8 files +1104/−13; no merges, no PR.
+- **Finding 2 (non-blocking)** — evidence wording: EVIDENCE.md claims
+  migrated-DB bootstrap "early-returns silently" and attributes fill NOTICEs
+  to a stray `orgs_ready` debug table; on a clean cold pure-replay DB the
+  first run actually fills non-destructively and only subsequent runs are
+  silent. Trivial nit: `validate_restore` app_id-missing error still reads
+  "app and creator are required".
+- **Fix**: confined to fill branch of `storage_schema.blood` + parallel
+  cold-open regression in `migrations_compat_tests.blood`. One fix owner =
+  writer of slice `60f77513` (`6847130f`), dispatched as new task
+  `2203dcb4-1247-4be5-93a7-e82d443f8a43` (see below); requires positive
+  concurrent cold-open evidence both on already-shaped migrated DBs and
+  genuinely old Blood DBs that still need the ALTERs.
+- **Status**: `25270187` REJECTED/NOT verified; dashboard route gates remain
+  OFF this head and its unfixed branch. Full 154/154 gate, `live.mjs`,
+  `restart.mjs`, native sweep and org-schema re-review blocked until fix
+  independently rechecked.
+- Teardown clean: all 7 `instant_blood_gate_orgreview_*` fixtures dropped,
+  no processes, port 8952 free, reviewed worktree pristine at exact head.
+
+### Schemaops slice 3 + F1/F4 writer `ed330cca` COMPLETE (`b26d732c`); independent review dispatched
+
+- Task `ed330cca-1ed5-4a55-afd7-edd54f795d95` COMPLETE. Branch
+  `feat/blood-schema-ops-slice3` pushed to `origin` at
+  `b26d732c414dca53a394c0e4975dcb31381638ca` (tests) ← `6810cb38` (code) ←
+  base `6dcc26fa`; no PR, no merge; worktree clean. Diff `6dcc26fa..b26d732c`
+  6 files +669/−51 (`admin.blood`, `model.blood`, `storage.blood`,
+  `storage_tx_tests.blood`, `transact.blood`, `transact_tests.blood`;
+  second commit alone tests +524/−6). Report
+  `/tmp/opencode/schemaops-slice3-20270101/report.md`.
+- Implementation map: `model.blood:336` `untombstone_ident_name`:349
+  `restored_attr_snapshot`:377 `AppDb.restore_attr`; `transact.blood:485`
+  restore-attr step; `transact.blood:173-179` optimistic restore tracking;
+  F1 `storage.blood:155-156` `load_app` loads deletion-marked attrs with
+  `deletion_ms_expr`; `admin.blood:248` `admin_schema_attr_visible` live gate;
+  F4 `model.blood:450-455` `check_attr_ident_names_available` self-pair
+  `BadAttr` check shared by add/update/restore.
+- Writer gate (own fresh DBs `instant_blood_gate_slice3_{test,mig_test}`,
+  port 8954, uncached): exit 0 `picked=159 executed=159 passed=159 failed=0
+  skipped=0 refused=0` (153 baseline + 6 new; postgres native); `live.mjs` +
+  `restart.mjs` ok; focused in-memory 5/5 (`restore_attr_*` 4 + F4
+  `add_attr_rejects_forward_equal_reverse_ident_pair`); focused native
+  postgres 2/2 (`schema_ops_postgres_restore_attr_ident_collision_rolls_back`,
+  `schema_ops_postgres_soft_delete_partial_index_excluded`); release binary
+  2,878,464 B sha256
+  `83e13f6e8c095e7abe7d082be85d10cb22c4615f93fd6688f41866456844bcdf`.
+  Writer corrected original fixture/assertions; independent review must
+  reproduce. Teardown clean (port 8954 free, both gate DBs dropped).
+- Slices 4–8 and optional F3 NOT implemented. Slice 3 is NOT yet eligible
+  for composition until independent review completes.
+- **Independent review dispatched `2d5d9d53-9e8f-420e-accd-c150446fccbe`**
+  (role review) in new detached worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/review/slice3-b26d732c`
+  (clean, `b26d732c`), fence port 8948 + own DB pair
+  `instant_blood_gate_slice3review_*`, evidence
+  `/tmp/opencode/slice3-review-20270101/`, report
+  `/tmp/opencode/slice3-review-20270101/review.md`. Must reproduce gate,
+  focused/native counts, binary, F1/F4 correctness, tombstone-load leak
+  audit, and teardown.
+
+### Combined-head overlap check `2eb75ab6` COMPLETE (read-only)
+
+- Task `2eb75ab6-ca46-46fc-8d21-8752c2dc7d99` COMPLETE. Report
+  `/tmp/opencode/combined-overlap-20260101/report.md` (actual path
+  `/tmp/opencode/combined-overlap-20270101/report.md`), evidence `data/`.
+  Run read-only in detached worktree `review/combined-overlap-20270101` at
+  `66360a5f`; no refs/worktrees modified.
+- **Named base `66360a5f` (`feat/blood-compose-rss`); next candidate stack
+  org-schema `25270187` → schema-ops `6dcc26fa`** (suggested branch
+  `feat/blood-compose-org-schemaops`, fresh detached integration worktree,
+  single writer). Both merge-tree clean vs base (previews `bfbf00cc` /
+  `14424a0d`) and clean with each other (`14424a0d`); org carries
+  dash-authz `43c9379c` fully contained (do not compose separately); zero
+  patch-id duplicates.
+- Exclusions: **rooms `27b613fe`** (server.blood conflict; approved on
+  `bdf382d8` TLS+scaling stack not in base; needs explicit merge/cherry
+  dispatch after server.blood dispatch reconciliation; note overlap report's
+  "rooms writer still active" claim is STALE — writer `aff714a9` completed,
+  registry confirms); **scaling `bdf382d8` / TLS `7eebfa1b`** (contained in
+  rooms, never standalone); **rate-limit `1a93fcb4`** (conflicts
+  storage.blood `StorageError` ~mb:10–24 and `Storage.open` ~mb:48–54,
+  `server_storage_tests.blood` ~mb:294–328, server.blood); **streams
+  `41b80367`** (server.blood); **sync `8bf29a33`** (protocol/
+  protocol_tests/server/storage_schema trigger ~mb:421–427); streams×sync
+  conflict each other on `model.blood` (~mb:46, ~mb:59) + server.blood — all
+  three must rebase onto the composed base (rlim after sops) with mutual
+  reconciliation first. Auth-lifecycle `daec073c` optional 4th merge (only
+  trivial PROGRESS.md append conflict vs org, clean vs sops) only after
+  review recorded.
+- Verification order: (1) merge org → focused native `orgs_tests`/
+  `authz_tests`/`restore_tests`/`migrations_compat_tests`; (2) merge sops →
+  focused `admin_tests`, `model_tests`, `storage_tx_tests`, `transact_tests`,
+  `query_tests`, `backup_tests`, `server_storage_tests` + re-run compat/
+  restore + native postgres partial-index exclusion; (3) full
+  `scripts/test.sh` ports 8940/8946, DBs `instant_blood_gate_{test,
+  mig_test}` @5433 fresh DROP/CREATE, no TLS envs; (4) `live.mjs` +
+  `restart.mjs`, optional `memory.mjs` 8947; (5) record SHA/env in
+  `COMBINED_GATE_RESULTS.md`, teardown clean.
+- GATE_PLAN cross-check: GATE_PLAN.md is stale (declares base `788e7963`,
+  §8 recorded heads superseded, unaware of `66360a5f`/org/sops/rooms/auth-
+  lifecycle); ledger `PROGRESS.md`/`COMBINED_GATE_RESULTS.md` authoritative.
+  Port drift: lanes used 8948–8952 beyond plan's named 8949 — inside fence.
+- **19:19 supervisor guidance applied**: keep `66360a5f` as verified anchor
+  and account for approved descendant `daec073c`; do NOT follow overlap
+  report's org-first order until deadlock fix independently verified; wait
+  for `b26d732c` review before treating it as eligible; recheck current
+  heads/ancestry; `#27` already contained in org; reserve separate conflict
+  reconciliation for TLS/scaling/rooms, #24, sync/streams; record launch IDs.
+
+### 19:19 UTC supervisor checkpoint — three launches (org fix, slice-3 review, slice-4 writer)
+
+- Supervisor checkpoint 19:19 UTC observed (cadence 15 min, healthy streak 0,
+  no user decision; supervisor verified origin ledger `46bd913b`, org NO-GO
+  matrix, overlap report). No landing, deployment or schedule action.
+- Launch IDs recorded (all target `opencode/aistack/coding-go`, async):
+  1. **Org bootstrap fix owner `2203dcb4-1247-4be5-93a7-e82d443f8a43`**
+     (implementation) — worktree `feat/blood-org-schema` (branch
+     `feat/blood-org-schema` @ `25270187`, original slice writer), fence
+     port 8950 + DB prefix `instant_blood_gate_orgfix_*`, evidence
+     `/tmp/opencode/orgfix-20270101/`. Brief: eliminate 40P01 for both
+     already-shaped migrated DBs and genuinely old Blood DBs that still need
+     the ALTERs; add parallel cold-open regression in
+     `migrations_compat_tests.blood`; Finding 2 wording corrections; full
+     uncached gate + native sweep + binary sha + positive concurrent
+     cold-open evidence for both cases + negative control; push
+     `feat/blood-org-schema`, no PR/merge; fresh independent recheck after
+     publication.
+  2. **Slice-3 independent review `2d5d9d53-9e8f-420e-accd-c150446fccbe`**
+     (review) — detached worktree `review/slice3-b26d732c`, fence port 8948
+     + DB prefix `instant_blood_gate_slice3review_*`, evidence/report
+     `/tmp/opencode/slice3-review-20270101/`.
+  3. **Schemaops slice 4 required-validation writer
+     `5ac745aa-46a5-49db-8cba-367621cc2ada`** (implementation) — new branch
+     `feat/blood-schema-ops-slice4` in worktree
+     `feat/blood-schema-ops-slice4` off `b26d732c`, fence port 8954 + DB
+     prefix `instant_blood_gate_slice4_*`, evidence/report
+     `/tmp/opencode/schemaops-slice4-20270101/`. Scope = commit-time required
+     validation + exact 5 in-memory tests + `schema_ops_postgres_required_
+     commit_rollback_keeps_tx_id`; slices 5–8 and F3 explicitly out of scope;
+     push new branch, no PR/merge.
+- Rooms slice 2 merge, org-schema merge (after fix + recheck), approved auth
+  slice 1, schemaops slices 1–3, `66360a5f`, #13/#14/#28 and the CEL PR all
+  still await explicit user merge approval; no PR merged, no deploy.

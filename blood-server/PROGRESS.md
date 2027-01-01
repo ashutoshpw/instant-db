@@ -832,3 +832,72 @@ limit, and upload staging under `TMPDIR`.
 - Open: auth review verdict; org go/no-go; schemaops slice 3 pass then 4–8;
   overlap report; dashboard prerequisites; #13/#14 landing + CEL PR await
   user approval.
+
+### 19:28 UTC — auth slice 1 APPROVE; org-schema REJECT (40P01); slice 3 `b26d732c`; overlap report; 3 launches
+
+- Supervisor checkpoint 19:19 UTC recorded (cadence 15 min, healthy streak 0,
+  no user decision; origin ledger `46bd913b` verified). No landing,
+  deployment or schedule action; no PR merged; Blood 0.0.26 preserved.
+- **Auth-lifecycle slice 1 `daec073c` independently APPROVED** (`b587249a`,
+  non-blocking F1–F5): 150/150 uncached + live/restart, repo-wide native
+  postgres 65/65, focused 4/4, binary 2,859,200 B sha `6aa6ab3e…`
+  three-way match, teardown clean. Diff 6 files +489/−16, 2 linear commits,
+  no PR. F1: `/admin/magic_code` plaintext is pre-existing/admin-gated/
+  upstream-admin parity and outside send-route redaction scope (decision
+  record); F2 sender constants differ from upstream defaults (future
+  provider layer); F3 `LIMIT 1` parity; F4 dispatch env var
+  (`INSTANT_BLOOD_DB_URL`) + stale 39 count corrected; F5 failed send keeps
+  stored code (upstream parity). #24 throttling genuine exclusion; runtime/
+  OAuth/guest/wrong-expired mapping remain.
+- **Org-schema `25270187` independently REJECTED / NO-GO** (`ff356c6e`):
+  reproducible PostgreSQL 40P01 bootstrap deadlock on pre-org/migrated DBs
+  from the two `ALTER TABLE apps` statements at `storage_schema.blood:581-582`
+  (commit `60f77513`: filler holds advisory lock 742019385113 and wants
+  AccessExclusiveLock on `apps`; waiters hold AccessShareLock on `apps` from
+  readiness `EXISTS (SELECT 1 FROM apps …)` and wait on advisory lock).
+  Reviewer cold gate 152/154 and 151/154 (3 migrated-schema StorageErrors).
+  Attribution: parent `a0b6671d` cold parallel 5/5 PASS + serial 2/2;
+  candidate cold parallel 3/3 FAIL + serial 2/2; candidate minus
+  `storage_schema.blood:581-582` cold parallel 3/3 PASS. All other work
+  verified correct (79/80 parity, authz fail-closed, org restore
+  exactly-one-of, freshness/upgrade/refusal/survival, 26-condition
+  orgs_ready, binary sha `68c9cbaa…` matches). Finding 2 wording
+  (early-return claim, stray `orgs_ready` table) + `validate_restore` error
+  nit. Teardown clean (7 fixtures dropped, port 8952 free). Dashboard route
+  gates stay OFF this head. **Fix owner `2203dcb4`** (original slice writer,
+  `feat/blood-org-schema`, port 8950 / `instant_blood_gate_orgfix_*`) with
+  parallel cold-open regression and positive concurrent cold-open evidence
+  both for already-shaped migrated DBs and genuinely old Blood DBs needing
+  the ALTERs; fresh independent recheck after publish.
+- **Schemaops slice 3 + F1/F4 `b26d732c`** published by `ed330cca` on
+  `feat/blood-schema-ops-slice3` (2 commits off `6dcc26fa`, 6 files +669/−51,
+  no PR): 159/159 uncached + live/restart, focused in-memory 5/5, native
+  postgres 2/2, binary 2,878,464 B sha `83e13f6e…`, teardown clean. Restore-
+  attr (`model.blood:336/349/377`, `transact.blood:485/173-179`), F1
+  tombstone load (`storage.blood:155-156`, `admin.blood:248` live gate), F4
+  ident self-pair (`model.blood:450-455`). Slices 4–8 + F3 not implemented.
+  **Independent review dispatched `2d5d9d53`** (detached
+  `review/slice3-b26d732c`, port 8948 / `instant_blood_gate_slice3review_*`)
+  — not eligible for composition until verdict.
+- **Combined-head overlap check `2eb75ab6`** report
+  `/tmp/opencode/combined-overlap-20270101/report.md`: named base `66360a5f`;
+  next stack org `25270187` → sops `6dcc26fa` (both clean vs base and each
+  other; org contains `43c9379c`); exclusions rooms/scaling/TLS/rate-limit/
+  streams/sync/dash-authz; optional auth `daec073c` 4th; verification order
+  ports 8940/8946/8947, DBs `instant_blood_gate_{test,mig_test}`; GATE_PLAN
+  stale vs ledger; port drift 8948–8952. 19:19 guidance: do not follow
+  org-first order until deadlock fix independently verified; rooms writer
+  completed (report's active-writer claim stale).
+- **Schemaops slice 4 required-validation writer `5ac745aa`** launched on new
+  branch `feat/blood-schema-ops-slice4` (worktree
+  `feat/blood-schema-ops-slice4` off `b26d732c`, port 8954 /
+  `instant_blood_gate_slice4_*`): commit-time required validation + 5 exact
+  in-memory tests + `schema_ops_postgres_required_commit_rollback_keeps_tx_id`;
+  slices 5–8/F3 out of scope; no PR/merge.
+- In flight (no poll): org fix `2203dcb4`, slice-3 review `2d5d9d53`,
+  slice-4 writer `5ac745aa`.
+- Open: org fix + re-review; slice-3 verdict; slices 4–8; next composition
+  dispatch after org fix verified + slice-3 review; auth remaining
+  (throttling blocked on #24, runtime/OAuth); dashboard prerequisites
+  (session tokens, CLI ticket store, routes); #13/#14/#28 and CEL PR landing
+  await user merge approval; full composed multi-server/compat/load.
