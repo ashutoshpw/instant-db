@@ -2247,3 +2247,35 @@ migrations + seeded app/token, port 8940):
   conflict on `blood-server/PROGRESS.md` only (both append near EOF; trivial
   resolution). Inclusion deferred to next composition/ownership pass; no
   merge or PR created.
+
+### 20:27 UTC — Coordinator launches: compose-compat writer, dashboard scoping analyst (read-only)
+
+- **Auth-compatible composition writer `7181bab1-40cc-4a34-b037-060cf35e3662`**
+  dispatched (implementation, `opencode/aistack/coding-go`) on its own new
+  worktree/branch `feat/blood-compose-auth-delivery` at
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-compose-auth-delivery`
+  (created from `527c8d98`, clean). Brief: merge independently PASSED
+  `3b1c327e` onto `527c8d98` (`--no-ff`), resolve the expected single
+  modify/modify `blood-server/PROGRESS.md` conflict keeping both records; stop
+  on any other conflict; verify ancestry/exclusions; record composition;
+  build + uncached full gate + focused auth + native postgres sweep + local
+  delivery smoke + unmodified stock harness vs `66360a5f` baseline; teardown
+  own DBs/PIDs only; push branch, no PR/merge. Lane fence: ports `8960`/`8961`,
+  DBs `instant_blood_gate_composecompat_{gate,gate_mig,restart,stock,native}`,
+  evidence `/tmp/opencode/compose-compat-20270101/`, own outbox under that dir
+  (`BLOOD_MAGIC_MAIL_DIR`), no 8940–8959 use. Pending report.
+- **Dashboard prerequisite ownership/scoping analyst `e4f6fa1b-35a4-4b1b-8dcc-d49763d32197`**
+  dispatched (design, `opencode/aistack/coding-go`, read-only, no servers/tests)
+  in detached `/home/ashutosh/.worktrees/ashutoshpw/instant-db/review/dash-scope-527c8d98`
+  at `527c8d98`; output `/tmp/opencode/dash-ownership-20270101/scoping.md`.
+  Scope: prerequisite inventory (authz core `43c9379c`, `/dash/auth/*` +
+  `/dash/cli/auth/*` session/CLI-ticket routes absent in `527c8d98`/`3b1c327e`/`57fd838d`,
+  #27 admin-api `57fd838d` overlap/merge-tree with `527c8d98`/`3b1c327e`),
+  minimal slice breakdown with acceptance criteria/tests/order, ONE writer-owner
+  recommendation for the first dashboard prerequisite slice, and risks with
+  file:line evidence. Read-only; no code changes. Pending report.
+- In flight at 20:28 UTC: composition verifier `3355c7a8` (evidence shows stock
+  30/30 `failed:false` byte-identical to `66360a5f` baseline incl. `$attrs`
+  row, restart ok on 8953, isolation 68/68 exit 0 tracked PID `2086898`
+  self-dropped DB, memory 480/40 rounds flat 4524→4524 KB; summary pending);
+  slice-4 reviewer `296a7f8c` (own E2E probe 23/25; attribution pending).
