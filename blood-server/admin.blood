@@ -19,6 +19,17 @@ priv enum QueryOutcome {
     Ready { body: str },
 }
 
+// Impersonated /admin/transact mirrors QueryOutcome with one extra
+// variant: a non-admin principal whose CEL checks fail is rejected with
+// the upstream permission-denied shape instead of committing.
+priv enum ImpersonatedTxOutcome {
+    Invalid,
+    StorageFail,
+    Bad { message: str },
+    Denied,
+    Ready { body: str },
+}
+
 pub fn admin_error_json(error_type: str, message: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\":")
@@ -67,7 +78,7 @@ pub fn verify_admin_token(mut storage: Storage, app_id: str, token: str) -> bool
 
 // Entry point for POST /admin/query. `storage` is borrowed and restored so
 // the server loop keeps its connection; nothing here consumes it.
-pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
     let app_id_v = match app_id {
         .Some(v) => v,
@@ -103,16 +114,8 @@ pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, tok
     let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
     match principal {
         .Admin => {}
-        .Guest => {
-            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
-            admin_discard_storage_option(move old_storage)
-            return admin_impersonation_unavailable_response()
-        }
-        .Entity { .. } => {
-            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
-            admin_discard_storage_option(move old_storage)
-            return admin_impersonation_unavailable_response()
-        }
+        .Guest => {}
+        .Entity { .. } => {}
         .Bad { message } => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
@@ -124,7 +127,22 @@ pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, tok
             return admin_malformed_param_response(message)
         }
     }
-    let outcome = admin_run_query(mut s, app_id_v, q)
+    // The admin principal keeps the default-allow path; an impersonated
+    // principal (as-guest / as-email / as-token) runs the same CEL
+    // permission enforcement as the websocket query path (upstream
+    // get-perms! + iq/permissioned-query) against the app's stored rules.
+    let impersonated = match principal {
+        .Admin => false,
+        .Guest => true,
+        .Entity { .. } => true,
+        .Bad { .. } => false,
+        .Malformed { .. } => false,
+    }
+    let outcome = if impersonated {
+        admin_run_impersonated_query(mut s, app_id_v, q, principal)
+    } else {
+        admin_run_query(mut s, app_id_v, q)
+    }
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     admin_discard_storage_option(move old_storage)
     match outcome {
@@ -174,16 +192,8 @@ pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, 
     let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
     match principal {
         .Admin => {}
-        .Guest => {
-            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
-            admin_discard_storage_option(move old_storage)
-            return admin_impersonation_unavailable_response()
-        }
-        .Entity { .. } => {
-            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
-            admin_discard_storage_option(move old_storage)
-            return admin_impersonation_unavailable_response()
-        }
+        .Guest => {}
+        .Entity { .. } => {}
         .Bad { message } => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
@@ -195,13 +205,35 @@ pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, 
             return admin_malformed_param_response(message)
         }
     }
-    let outcome = admin_run_transact(mut s, app_id_v, steps)
+    // The admin principal keeps the default-allow commit path; an
+    // impersonated principal runs the tx through the same CEL permission
+    // checks as the websocket tx path (upstream get-perms! +
+    // permissioned-tx/transact!): an allowed tx commits, a failed check
+    // rejects the whole tx with the permission-denied shape.
+    let impersonated = match principal {
+        .Admin => false,
+        .Guest => true,
+        .Entity { .. } => true,
+        .Bad { .. } => false,
+        .Malformed { .. } => false,
+    }
+    let outcome = if impersonated {
+        admin_run_impersonated_transact(mut s, app_id_v, steps, principal)
+    } else {
+        match admin_run_transact(mut s, app_id_v, steps) {
+            .Invalid => ImpersonatedTxOutcome.Invalid,
+            .StorageFail => ImpersonatedTxOutcome.StorageFail,
+            .Bad { message } => ImpersonatedTxOutcome.Bad { message },
+            .Ready { body } => ImpersonatedTxOutcome.Ready { body },
+        }
+    }
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     admin_discard_storage_option(move old_storage)
     match outcome {
         .Invalid => invalid,
         .StorageFail => invalid,
         .Bad { message } => admin_param_response(message),
+        .Denied => AdminResponse { status: 403, body: admin_error_json("permission-denied", "Permission denied: not permitted by this app's permission rules.") },
         .Ready { body } => AdminResponse { status: 200, body: body },
     }
 }
@@ -467,13 +499,6 @@ priv fn as_token_malformed() -> str {
 
 priv fn admin_malformed_param_response(message: str) -> AdminResponse {
     AdminResponse { status: 400, body: admin_error_json("malformed-param", message) }
-}
-
-// Impersonated query/transact must not fall back to default-allow: until
-// permission rule evaluation is wired for impersonated principals, fail
-// closed so an impersonated request can never bypass future rules.
-pub fn admin_impersonation_unavailable_response() -> AdminResponse {
-    AdminResponse { status: 403, body: admin_error_json("permission-denied", "Permission enforcement for impersonated admin requests is not available yet.") }
 }
 
 // Resolves {"email": <string>} against the app's $users triples.
@@ -1072,6 +1097,95 @@ priv fn admin_run_transact(mut s: Storage, app_id: str, steps: std.json.Value) -
         e => return .Bad { message: model_error_message(e) }
     }
     let plan = TransactionPlan.between(before, next.clone())
+    let committed = Storage.commit_plan(mut s, app_id.clone(), plan) catch { _ => return .StorageFail }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tx-id\":")
+    out.push_str(i64_text(committed.tx_id))
+    out.push_byte(0x7d)
+    .Ready { body: out.to_str() ?? "{}" }
+}
+
+// Impersonated POST /admin/query (as-guest / as-email / as-token): the
+// same permissioned query the websocket path runs
+// (enforce_query_output_checked) with the app's stored rules and a
+// non-admin session (user = the resolved user, or None for the anonymous
+// guest; admin = false). No rules means default allow; with rules the
+// response is the permission-filtered object tree, like upstream
+// query-post.
+priv fn admin_run_impersonated_query(mut s: Storage, app_id: str, q: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let loaded = Storage.load_app(mut s, app_id) catch { _ => return .StorageFail }
+    let db = match loaded {
+        .Some(snapshot) => AppDb.from_snapshot(snapshot),
+        .None => return .Invalid,
+    }
+    let rules = rules_get(mut s, app_id.clone()) catch { _ => return .StorageFail }
+    // `$$ruleParams` is metadata, not a query clause (matches the
+    // websocket path): stripped before the evaluator runs, bound through
+    // the original query.
+    let eval_q = strip_rule_params(q.clone())
+    let output = eval_query_with_page_info(db.clone(), eval_q.clone()) catch {
+        e => return .Bad { message: query_error_message(e) }
+    }
+    let session_user = match principal {
+        .Entity { id } => Option.Some(User { id: id.clone(), email: Option.None<str>, image_url: Option.None<str>, type: "email".clone(), is_guest: false }),
+        _ => Option.None<User>,
+    }
+    let session = Session {
+        id: "".clone(),
+        app_id: app_id.clone(),
+        inited: true,
+        queries: [],
+        user: session_user,
+        admin: false,
+    }
+    let checked = enforce_query_output_checked(db.clone(), rules, session, q.clone(), admin_now_millis(), output, Option.None<str>, Option.None<str>) catch {
+        e => return .Bad { message: query_perm_error_message(e) }
+    }
+    .Ready { body: admin_object_tree_json(db, eval_q, checked.output) }
+}
+
+// Impersonated POST /admin/transact: the steps are applied to a shadow
+// database and the resulting plan is checked with the same CEL tx checks
+// the websocket path uses (admin=false, user = the resolved user or None
+// for the anonymous guest) against the app's stored rules. A failed
+// check rejects the whole tx (.Denied — nothing is committed); an
+// allowed tx commits through the normal storage path and returns its tx
+// id. No rules means default allow.
+priv fn admin_run_impersonated_transact(mut s: Storage, app_id: str, steps: std.json.Value, principal: Impersonation) -> ImpersonatedTxOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let loaded = Storage.load_app(mut s, app_id.clone()) catch { _ => return .StorageFail }
+    // Like admin_run_transact, a missing app renders the exact invalid
+    // body; never auto-create an app row just because a tx arrived.
+    let before = match loaded {
+        .Some(snapshot) => AppDb.from_snapshot(snapshot),
+        .None => return .Invalid,
+    }
+    let next = before.clone()
+    let internal_steps = stock_tx_steps_to_internal(next.clone(), steps) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let _local_id = apply_tx_steps(mut next, internal_steps, admin_now_millis()) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let plan = TransactionPlan.between(before.clone(), next.clone())
+    let rules = rules_get(mut s, app_id.clone()) catch { _ => return .StorageFail }
+    let session_user = match principal {
+        .Entity { id } => Option.Some(User { id: id.clone(), email: Option.None<str>, image_url: Option.None<str>, type: "email".clone(), is_guest: false }),
+        _ => Option.None<User>,
+    }
+    let session = Session {
+        id: "".clone(),
+        app_id: app_id.clone(),
+        inited: true,
+        queries: [],
+        user: session_user,
+        admin: false,
+    }
+    let checks = admin_tx_check_plan(rules, session, plan.clone(), before, next, admin_now_millis()) catch {
+        e => return .Bad { message: tx_perm_error_message(e) }
+    }
+    if !checks.overall {
+        return .Denied
+    }
     let committed = Storage.commit_plan(mut s, app_id.clone(), plan) catch { _ => return .StorageFail }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"tx-id\":")
