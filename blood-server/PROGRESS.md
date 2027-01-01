@@ -585,7 +585,9 @@ limit, and upload staging under `TMPDIR`.
 - `session-rss-20270101-1634` COMPLETE on `feat/blood-session-rss` head
   `a2d074ee` (= origin, clean): chunked first-frame recv reservations +
   reaper fast-path; gate 146/146 exit 0 (port 8937, new postgres test fired),
-  staged fixture same binary/DB: init-at-48 715.03→4 MiB, peak 781.83→77.9 MiB,
+  staged fixture same binary/DB: ~4 MiB at initial connection (init frame 1),
+  init-at-48 715.03→45.42 MiB (corrected 17:49; reviewer 43.56 MiB at 48),
+  peak 781.83→77.9 MiB,
   per-conn through 1 MiB traffic 13.181→1.415 MiB; teardown clean.
 - Launched `rooms-fanout-20270101-1715` (read-only slice-2 contract +
   verification plan; no worktree edits) with full taskId
@@ -609,7 +611,8 @@ limit, and upload staging under `TMPDIR`.
   `feat/blood-compose-rss` = origin = `66360a5f`, clean, parents `8c09e53b` ×
   `a2d074ee`, tree equals merge-preview tree, diff only RSS fix + test;
   fresh gate 147/147 exit 0, integration + restart ok, release binary
-  `a0affd71…`; teardown clean; no stock/isolation/memory fixtures run by
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`;
+  teardown clean; no stock/isolation/memory fixtures run by
   compose writer.
 - Verification owner `verify-compose-rss-66360a5f` dispatched separately
   (`...3c3154f5-6b65-4e78-9eba-838da7cde5a7`): stock harness port 8942,
@@ -639,3 +642,29 @@ limit, and upload staging under `TMPDIR`.
   delivery, throttling, wrong/expired code mapping); #13/#14 landing + CEL
   PR await user merge approval; full-stack composition and per-milestone
   sustained-load evidence. No PR merged/deployed; Blood 0.0.26 preserved.
+
+### 18:05 UTC — 17:49 corrections + org-schema prerequisite owner launched
+
+- Full binary digest `66360a5f`:
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`
+  (all shortened values superseded); owner init-at-48 measurement corrected
+  to 45.42 MiB (reviewer 43.56, baseline 715.03; "~4 MiB" was init frame 1).
+- Verifier `verify-compose-rss-66360a5f` (`...3c3154f5`): binary identity
+  confirmed; in progress; `memory-run.log` shows `Permission denied: not
+  perms-pass?` failure not yet diagnosed; no verdict/teardown.
+- Schemaops reviewer `...ddcf8896`: in progress; `gate-test-full.log`
+  153/153 `ok`, ports 8948/8949, DBs `instant_blood_gate_schemaopsreview_*`.
+- Rooms slice 2 `aff714a9`: `b3094942` committed locally (parent `bdf382d8`),
+  further uncommitted `scaling_tests.blood` edit at 18:01; not pushed; still
+  in progress.
+- Dashboard prerequisite owner LAUNCHED: `orgschema-authz-20270101-1805`
+  (`...6847130f-705e-4fd5-b472-d9c0081ee52e`), worktree
+  `feat/blood-org-schema` from merge `a0b6671d` (`66360a5f` × `43c9379c`,
+  tree `f495d276…`), implementing orgs/org_members/invites + `apps.org_id` +
+  nullable `apps.creator_id` + restore `org_id` + authz grounding; owns
+  ports 8950/8951, DBs `instant_blood_gate_orgschema_*`, evidence
+  `/tmp/opencode/orgschema-gate-20270101/`.
+- Still open: dashboard session tokens, CLI ticket store, then route
+  slices; auth lifecycle (mail delivery, throttling, wrong/expired code
+  mapping); slices 3–8 blocked on schemaops review; #13/#14 + CEL landing
+  await user approval. No PR merged/deployed; Blood 0.0.26 preserved.

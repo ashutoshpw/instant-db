@@ -957,7 +957,9 @@ migrations + seeded app/token, port 8940):
     (`rss-2027-01-01T16-40-49-results.json`): init at n=48 715.03 MiB, max
     781.83 MiB, total 13.181 MiB/conn through 1 MiB traffic (marginal tcp
     5.96 MiB/conn). After `a2d074ee` binary
-    (`rss-2027-01-01T17-12-44-results.json`): flat 4 MiB at init n=1→48,
+    (`rss-2027-01-01T17-12-44-results.json`): ~4 MiB at initial connection
+    (init frame 1), **45.42 MiB at init frame 48** (corrected 17:49 — see
+    correction entry below; independent reviewer measured 43.56 MiB at 48),
     `f2-large-1m` n=48 77.9 MiB peak, total 1.415 MiB/conn (only real 1 MiB
     payload traffic), post-close 10/15 s 17.3 MiB; verdict string REJECTED
     applies only to the obsolete eager-allowance hypothesis, dominant stage
@@ -1004,7 +1006,7 @@ migrations + seeded app/token, port 8940):
   run `picked=1 executed=1 passed=1 refused=0`. Independent same-workload
   staged rerun (copied `run-rss.mjs`, DB
   `instant_blood_gate_rssreview_fixture`, port 8935, exact-head binary
-  sha256 `a0affd71…`): exit 0, 0 errors, 0 socket errors, 118.8 s,
+  sha256 `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`): exit 0, 0 errors, 0 socket errors, 118.8 s,
   51.13 MiB sent / 2160 msgs identical to owner; init `d-init-frame`@48
   **43.56 MiB** (flat 3.94→43.56; baseline 715.03), peak **75.78** (owner
   77.90, baseline 781.83), per-conn **1.375 MiB** (owner 1.415, baseline
@@ -1025,7 +1027,8 @@ migrations + seeded app/token, port 8940):
   refused=0`, integration ok + restart integration ok
   (`/tmp/opencode/compose-rss-gate.log`). Release binary
   `/tmp/opencode/instant-blood-compose-rss-66360a5fb009` sha256
-  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8b`;
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`
+  (full 64-char digest; earlier shortened/truncated values superseded);
   compose_rss DBs dropped, port 8955 free, no processes. Compose writer ran
   no stock/isolation/memory fixtures (as scoped).
 - Separate verification owner dispatched (after review APPROVE + compose
@@ -1040,7 +1043,7 @@ migrations + seeded app/token, port 8940):
   (`ISO_PORT=8944`, `ISO_DB_PREFIX=instant_blood_gate_verify_iso_`),
   sustained-load/RSS `memory.mjs` (port 8947, DB
   `instant_blood_gate_verify_memory`) against exact-head binary
-  `a0affd71…` on `66360a5f`; owns only ports 8942/8944/8947 and DBs
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b` on `66360a5f`; owns only ports 8942/8944/8947 and DBs
   `instant_blood_gate_verify_*`; evidence
   `/tmp/opencode/verify-compose-rss-66360a5f/`. (First `delegate_task`
   call was rejected for invalid role/isolation/mode enums; retried with
@@ -1117,3 +1120,80 @@ migrations + seeded app/token, port 8940):
   8948/8949 (8940–8959 pair free), evidence
   `/tmp/opencode/schemaops-review-20270101/`; own PIDs only; teardown proof
   required. Slices 3–8 must be absent.
+
+### 17:49 UTC supervisor corrections — full binary digest, owner init-at-48 measurement, org-schema prerequisite launch
+
+- **Corrected full binary SHA-256** for the published composed head
+  `66360a5fb009429522624125de5bfdc884383529` (`feat/blood-compose-rss`):
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`
+  (64 hex chars). This supersedes the earlier shortened/truncated
+  `a0affd71…` / 60-char values in the 17:47 entries above (they are struck
+  as historical; every citation now uses the full digest). Supervisor
+  reproduced it across the gate worktree executable, the copied release
+  binary `/tmp/opencode/instant-blood-compose-rss-66360a5fb009`, and both
+  durable reports; verifier `3c3154f5` independently recomputed and recorded
+  the exact match in `/tmp/opencode/verify-compose-rss-66360a5f/binary-sha.txt`.
+- **Corrected RSS init measurement**: the owner's "~4 MiB" was taken at
+  initial connection (init frame 1), not at init frame 48. At init frame 48
+  the owner measured **45.42 MiB** and the independent reviewer measured
+  **43.56 MiB**, against baseline `318cde48` **715.03 MiB**. Peak after 1 MiB
+  traffic: owner 77.90 / reviewer 75.78 / baseline 781.83 MiB; post-close +10 s
+  reviewer 5.59 MiB (owner 17.30, baseline 21.31). The corrected figures are
+  now also inline in the `a2d074ee` entries above and `PROGRESS.md`.
+- **Integrated verification against exact published head `66360a5f`** is
+  owned by `verify-compose-rss-66360a5f` (taskId
+  `…delegate-task%3A3c3154f5-6b65-4e78-9eba-838da7cde5a7`), ports
+  8942/8944/8947, DBs `instant_blood_gate_verify_*`, evidence
+  `/tmp/opencode/verify-compose-rss-66360a5f/`. In progress at 18:01 UTC:
+  binary identity CONFIRMED (full-digest match); stock harness output
+  `stock-66360a5f.json` / `stock-run.log` present; isolation console
+  `iso-run-console.log` shows PASS lines; `memory-run.log` (17:55) records
+  `memory test failed: InstantError: Permission denied: not perms-pass?`
+  from `Reactor._finishTransaction` — cause not yet diagnosed (candidate:
+  fixture/perms setup vs regression); no final verdict or teardown proof yet.
+  Interpretation waits on the verifier's completion report.
+- **#23 schemaops exact-head review** `review-schemaops-6dcc26fa`
+  (`…delegate-task%3Addcf8896-f1bb-4279-8920-4f0046aa5a39`) in progress:
+  evidence `/tmp/opencode/schemaops-review-20270101/` at 18:02 has
+  `diffstat.txt`/`full.diff`, compiled binaries, `gate-test-full.log`
+  (`ok listed=0 picked=153 executed=153 passed=153 failed=0 skipped=0
+  refused=0`), live server logs; owns ports 8948/8949 + DBs
+  `instant_blood_gate_schemaopsreview_*`; no verdict yet.
+- **Rooms/presence slice 2**: writer `aff714a9` committed
+  `b3094942 feat(blood): cross-process rooms/presence fan-out over NOTIFY
+  (slice 2 core)` on `feat/blood-rooms-fanout` (parent `bdf382d8`; files
+  `protocol.blood` +76, `rooms.blood` +121, `scaling.blood` +345,
+  `server.blood` +36), with a fresh uncommitted edit to
+  `scaling_tests.blood` at 18:01 — still in progress; branch local-only
+  (not yet pushed; `origin/feat/blood-rooms-fanout` absent). Contract
+  (`/tmp/opencode/rooms-fanout-20270101-1715/`) unchanged, including
+  missed-leave divergence and shadow cleanup limits; owns port 8924 + DBs
+  `instant_blood_roomsfan_*`.
+- **One-owner decision for the clean #27 composition + org-schema
+  prerequisite: YES, launched.** Worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-org-schema`
+  (branch `feat/blood-org-schema`, local-only at launch) at HEAD `a0b6671d`
+  = merge of `43c9379c` (authz core) onto `66360a5f`; tree
+  `f495d276edeebef8e2674eec169621703cf42f04` equals the clean merge preview;
+  diff = only `authz.blood`/`authz_tests.blood` (+641). Owner task
+  `orgschema-authz-20270101-1805`, taskId
+  `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A6847130f-705e-4fd5-b472-d9c0081ee52e`,
+  child thread
+  `thread:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A6847130f-705e-4fd5-b472-d9c0081ee52e`.
+  Scope: mirror upstream `79_add_orgs` (`orgs`, `org_members`,
+  `apps.org_id`+index, `apps.creator_id` nullable; no `instant_subscriptions`
+  in Blood), `80_org-invites` (`org_member_invites`), decide/document
+  `17_add_teams` deferral, update bootstrap readiness checks for fresh +
+  upstream-migrated DBs, storage/model + restore `org_id` acceptance
+  (replace `.UnsupportedOrg`), authz grounding on real org rows, tests incl.
+  native `@tag("postgres")`; owns ports 8950/8951 + DBs
+  `instant_blood_gate_orgschema_*`; evidence under
+  `/tmp/opencode/orgschema-gate-20270101/`; single writer, no PR
+  merge/deploy/docker/browser QA/`--no-verify`.
+- **Remaining dashboard prerequisites after this owner**: dashboard session
+  token issuance/acceptance (`Authorization: Bearer <instant_user_refresh_tokens id>`),
+  CLI ticket store (`/dash/cli/auth/register|check|claim|void`), then
+  disjoint `/dash` + `/superadmin` route slices (per
+  `DASHBOARD_CONTRACT.md`). Auth lifecycle coverage remains open (mail
+  delivery, route throttling, wrong/expired code mapping). No landing
+  decision or cadence change requested; no PR merged/deployed.
