@@ -2996,3 +2996,49 @@ migrations + seeded app/token, port 8940):
   free; candidate `848a6c15` running on 8968 from 21:52:26, pid recorded in
   its lane watch file). Those remain owned by `516a0dd9`; no other owner
   should use 8967–8969 until its lane log reports free.
+
+### 21:55 UTC — Fixture follow-up `516a0dd9` update: keep-alive confirmation PASS on both binaries (same threshold `est <= 1`, same 68 check IDs)
+
+- Writer `516a0dd9` added an `ISO_FOLLOWUP_KEEPALIVE=1` mode to its COPY
+  `run-followup.mjs` (sha256 `b0983ce2ca1907452c9150496cc591b663abdd1f22c848b57ad4bb180b14c44a`):
+  original keep-alive transport for all probe/load traffic (no `Connection: close`),
+  and after sessions closed + unchanged `cleanupWaitMs=4000` settle, a bounded
+  (10 s) poll waits for THIS fixture's own pooled undici sockets to expire
+  naturally (no raw fd close). Threshold and checks unchanged: `est <= 1`,
+  same 68 sorted IDs (verified equal to the original run IDs), `CFG` constants
+  byte-identical (`loadSeconds:65`, `wsPerApp:24`, `httpTxWorkers:3`,
+  `cleanupWaitMs:4000`, `watchdogMs:170_000`).
+- Keep-alive confirmation runs (fresh DB per run, binaries never rebuilt,
+  sha256 before = after; original shared fixture sha256 `52032bfe…` unchanged,
+  no new files in shared dir):
+  - keepalive anchor `527c8d98` (sha `9b64e414…`, port 8967, DB
+    `instant_blood_gate_isofix_1798840249092`, pid 236122): **68/68**, exit 0,
+    `load.conn.cleanup` PASS `established=0`, drain-wait `pool=0 after 7ms`,
+    0 errors, tx 762, RSS 2.6→5.0→5.0, 86.4s, `load.room.reconnect.fresh` and
+    postchecks PASS.
+  - keepalive candidate `848a6c15` (sha `abf657d8…`, port 8968, DB
+    `instant_blood_gate_isofix_1798840346549`, pid 334945): **68/68**, exit 0,
+    `established=0`, drain-wait `pool=0 after 8ms`, 0 errors, tx 759, RSS
+    4.0→5.0→5.0, 86.5s, reconnect + postchecks PASS.
+- Transport caveat from the 21:49 section now removed for the candidate and
+  anchor: both pass the unchanged cleanup check under the original keep-alive
+  transport as well as under the per-request `Connection: close` copy. Both
+  fixture-owned leak sources remain as recorded (pooled fetch socket; abandoned
+  `cUnknown` WS probe closed by the copy). Failed intermediates attempt 1/2/3
+  preserved; raw original 67/68 ×3 from verifier `711c1dff` preserved.
+- Teardown: own recorded PIDs only (3988615, 4083669, 4164171, 55646, 236122,
+  334945; watcher pid stopped with kill of own pid), no pkill; `%isofix%` DB
+  count 0; ports 8967–8969 free; 0 processes running the three binaries;
+  evidence `/tmp/opencode/isolation-fixture-followup-20270101/` (report
+  `report.md`, 17,832 B; lane-log; keepalive-*-results.json/-run.log).
+- Minor report note: report §6 says "identical in all four" for the by-surface
+  breakdown while six runs are listed; by-surface counts in the keepalive
+  results are the same (http-admin 16, ws 16, storage 11, magic-code 10,
+  cap-framing 4, load 11). No gate status change: scoped cleanup gap remains
+  CLOSED for `848a6c15`; final acceptance/merge still gated on Ashutosh's
+  merge approval.
+- Port lanes unchanged: D1 `0cbafb27` 8970–8972; compose-auth-slice4
+  `0fef158d` 8973–8975 (worktree advanced at 21:52–21:55: 3 commits ahead,
+  merge commit recorded, build artifact `instant-blood-composeauthslice4` in
+  its evidence dir); slice-5a `79a4a0a2` 8966 (gate log `acc4_gate.log` at
+  21:55).
