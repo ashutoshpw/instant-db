@@ -631,3 +631,15 @@ migrations + seeded app/token, port 8940):
 - CEL PR remains blocked until user merges #13/#14. Auth-parity capture requires
   a candidate including #28 (`311346a8`); composed candidate does not yet carry
   #28.
+
+### #13 `57fd838d` classified stock harness rerun (13:58 UTC)
+
+- Rebuilt `/tmp/opencode/instant-blood-pr13-57fd838d` from approved #13 head
+  `57fd838d`; fresh `instant_blood_gate_stock_test` with upstream migrations +
+  seeded app/admin token, port 8940. Classified stock harness
+  `/tmp/opencode/blood-gate-stock-harness/compare.mjs`: exit 0, `failed:false`;
+  stock create+query, delete, link pass; `$attrs` update accepted and classified
+  divergence (`countsAsStockUserTx:false`); as-guest query 403 fail-closed;
+  unknown as-email/as-token 400; as-guest debugQuery 200; no-admin-token client
+  error expected. Result `/tmp/opencode/stock-compare-pr13-57fd838d.json`;
+  matches the composed `bd94a725` result on the shared rows.
