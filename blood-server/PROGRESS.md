@@ -594,6 +594,74 @@ binary 2,879,424 bytes, sha256 `9c761fd9429981a121904f692f004ed6534d6728c
 2244f15d2a5cd5dcfc23a93`. Gate DBs and fixture databases are dropped
 `WITH (FORCE)` after the runs.
 
+## Composed candidate: org-schema + schema-ops slice 3 on compose-rss (2027-01-01)
+
+Combined candidate branch `feat/blood-compose-org-schemaops`, composed by a single
+writer with pre-verified ancestry (66360a5f ancestor of ca27f5a0; 6dcc26fa ancestor
+of b26d732c; `git merge-tree ca27f5a0 b26d732c` clean with expected tree
+`a53bf5e4`). Both merges applied `--no-ff` and landed clean — no conflict
+resolutions; only automatic content merges of `migrations_compat_tests.blood`,
+`restore.blood` and `server_storage_tests.blood` — and the composed tree is
+exactly the expected `a53bf5e457806b65c5a0d16abf7fd89b821145f9`.
+
+- Base: `66360a5fb009429522624125de5bfdc884383529` (feat/blood-compose-rss).
+- Merge 1: `09aee617d187b08b896bd25f8843e03093883ad6` = merge of
+  `ca27f5a033e61420b57d27b858ae53c1730a6e63` (feat/blood-org-schema, APPROVED
+  after the deadlock fix recheck `69dc4340`); brings the authz core
+  `43c9379c` required by the dashboard slice.
+- Merge 2: `c0cd3b38fa6388a5e191451fa6e2bb6df10e74ce` = merge of
+  `b26d732c414dca53a394c0e4975dcb31381638ca` (feat/blood-schema-ops-slice3,
+  APPROVED by independent review `2d5d9d53`).
+- Commits on top of base (12): the two merge commits plus, from the org-schema
+  side, `60f77513` + `25270187` (org/member/invite schema, storage layer,
+  org-aware restore, PROGRESS record), `640fa45d` + `ca27f5a0` (cold-open
+  bootstrap deadlock fix + regression), `a0b6671d`, `43c9379c`, `c445cd2c`
+  (authz core + matrix tests); from the slice-3 side, `6dcc26fa` (update-attr
+  partial patch + delete-attr soft delete, slices 1-2), `6810cb38` +
+  `b26d732c` (restore-attr op, tombstone-aware snapshot, acceptance +
+  PG collision/rollback tests). Diffstat vs base: 23 files changed, 3838
+  insertions(+), 75 deletions(-).
+- Excluded (deliberately, not regressions): schema-ops slice 4 (`7d339e08`,
+  review still in flight; to be composed after its verdict), rooms
+  (`27b613fe`), auth-lifecycle (`daec073c`), rate-limit (`1a93fcb4`),
+  streams (`41b80367`), sync tables (`8bf29a33`), TLS (`7eebfa1b`),
+  scaling (`bdf382d8`). No TLS commit is composed and no TLS env var was
+  set anywhere in the gate.
+- Gate env (all runs uncached, `BLOOD_NO_VERDICT_CACHE=1`, `BLOOD_CC=clang-18`,
+  lane-fenced): gate HTTP port 8940, restart port 8946, fresh gate DBs
+  `instant_blood_gate_composeorgsops_test` / `instant_blood_gate_composeorgsops_mig_test`
+  on 127.0.0.1:5433 (own lane's DBs only, dropped `WITH (FORCE)` before
+  creating and after the runs).
+- Results:
+  - Focused org merge (orgs/authz/restore/migrations_compat, `--tag postgres
+    --engine native`): `picked=18 executed=18 passed=18 failed=0 skipped=0
+    refused=0`, including both new parallel cold-bootstrap deadlock tests
+    (2/2) and the migrated-schema org support tests.
+  - Focused schema-ops (admin/model/storage_tx/transact/query/backup/
+    server_storage whole-file `--engine native` + migrations_compat/restore
+    `--tag postgres --engine native`): `picked=98 executed=98 passed=98
+    failed=0` and `picked=14 executed=14 passed=14 failed=0`, including
+    `schema_ops_postgres_soft_delete_partial_index_excluded` (native postgres
+    partial-index exclusion case) and the restore-attr PG collision/rollback
+    tests, against an owned live server on 8940.
+  - Full gate `scripts/test.sh` (port 8940, fresh DB pair, release build,
+    then `blood test`, live.mjs integration, restart.mjs persistence on
+    port 8946): `picked=169 executed=169 passed=169 failed=0 skipped=0
+    refused=0` (base compose-rss 147 + org-schema + slice-3 additions);
+    "integration ok: connect, write, query, live update, offset pagination,
+    cursor pagination, lookups, deep merge" and "restart integration ok ...
+    persisted across server restart".
+  - Repo-wide `--tag postgres --engine native` sweep with an owned live
+    Blood server on 8940 against the gate DB: `picked=73 executed=73
+    passed=73 failed=0 skipped=0 refused=0` (base 71 + 2; includes the two
+    raw-TCP IO framing tests against the live server).
+  - Release binary: 2,894,656 bytes, sha256
+    `9b64e41435f8005bcec627ce73ebd56ad1dff4aa276b300d086516bfb594a9d0`.
+  - Teardown: gate DBs and fixture DBs dropped `WITH (FORCE)` (no
+    `instant_blood_orgfix_*` leftovers), server processes stopped, ports
+    8940/8946 free, no `/tmp/orgfix_bootstrap_*` or orgfix temp SQL files,
+    other lanes' DBs and ports untouched.
+
 ## Queued follow-up pieces
 
 - **Org dashboard routes** (unblocked by the org schema slice): build the
