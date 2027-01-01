@@ -2831,3 +2831,49 @@ migrations + seeded app/token, port 8940):
   operationally after cleanup closure / `848a6c15` acceptance; no PR merged,
   no landing, deployment, compiler pin change or schedule action; Blood 0.0.26
   and all worktrees preserved.
+
+### 21:34 UTC — supervisor checkpoint 21:34 observed (no action required yet); interim receipts noted
+
+- **Isolation fixture follow-up `516a0dd9` interim (not complete):** copied
+  fixture `/tmp/opencode/isolation-fixture-followup-20270101/run-followup.mjs`;
+  original `/tmp/opencode/isolation-fixture/run.mjs` unchanged
+  (sha256 `52032bfea548cf256b465c2d38d7bde300458d850dcd0f074654c1578006ad05`
+  re-verified 21:34 UTC). Anchor `527c8d98` (binary sha `9b64e414…`, port 8967):
+  - attempt 1 (FD-close technique, retired): 65 checks reached,
+    failure `ws open timeout (fresh-A)` at reconnect, incomplete; raw exit 1;
+    cleanup `established=0` at that point. Receipt kept as
+    `anchor-527c8d98-results.json-attempt1.json` + logs.
+  - attempt 2 (current copy: global `fetch` wrapper adding `Connection: close`
+    per request; diff in `copy-vs-original.diff`; no threshold/check-ID/timing
+    change; `outDir` redirected into evidence dir): anchor completed 68 checks,
+    raw exit 0, **67 passed, 1 failed / 68**, sole failing
+    `load.conn.cleanup` `established=2` (`<=1`), txCount 762, 0 errors,
+    by-surface 16/16/11/10/4/11, RSS bootIdle 2.6 → peak/end 4.9 MiB.
+    Informational pre-check after 863 probes `est=2` — **the anchor also shows
+    `established=2` under the per-request `Connection: close` wrapper**, so the
+    current patch has not yet removed the lingering fixture-side connection;
+    the second `established` pair is not yet attributed. Candidate runs on
+    8968/8969 and closure not reached.
+  - Supervisor guidance for this owner (no duplicate owner): report explicitly
+    that per-request `Connection: close` changes HTTP transport during load
+    (prefer a normal keep-alive load run with an explicit fixture-owned pool
+    close after traffic drains, if it completes with reconnect and postchecks);
+    preserve original and failed receipts; require complete anchor AND
+    candidate runs including reconnect and postchecks before closing the
+    cleanup gate.
+- **Dashboard D1 writer `0cbafb27` interim:** worktree
+  `feat/blood-dash-auth-session` (base `848a6c15`) shows
+  `M blood-server/storage_schema.blood` +85/−2 (additive auth-schema changes;
+  aligned with upstream-mirror `instant_user_refresh_tokens` /
+  `instant_user_magic_codes` direction); no build, test or published head yet;
+  evidence dir still empty. D2–D4 dependent.
+- **Slice 5a writer `79a4a0a2` interim:** worktree
+  `feat/blood-schema-ops-slice5a-index-jobs` (base `7d339e08`) shows 14 modified
+  files, +1409/−22 (`model.blood`, `storage_schema.blood`, `storage_tx.blood`,
+  `storage.blood`, `transact.blood`, `restore.blood`, `protocol.blood`, plus
+  test files incl. `storage_tx_tests.blood` +86); no build/test receipt
+  (`/tmp/opencode/schemaops-slice5a-20270101/` still empty), no remote head.
+  Progress remains local edits only; receipt request already queued.
+- Ledger was `f2539937` (verified on origin) at checkpoint; this section and
+  ACK will follow in the next ledger commit. Owners unchanged; no cadence,
+  landing, deployment, compiler or schedule action.
