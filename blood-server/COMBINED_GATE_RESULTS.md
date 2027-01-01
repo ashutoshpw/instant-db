@@ -722,3 +722,19 @@ migrations + seeded app/token, port 8940):
   `/tmp/opencode/instant-blood-celauth-40a82439`.
 - Launch IDs are in the supervisor thread ACK (message after 15:19 checkpoint);
   one writer per worktree preserved (no overlap with #13/#14/#15/#24-#28).
+
+### PR #28 expiry follow-up at `5107f952` — exact-head re-review APPROVE
+
+- Owner `auth-expiry-fix-20270101-1519` pushed `5107f952` to
+  `feat/blood-auth-parity` (owner gate fresh `instant_blood_gate_authexpiry_*`,
+  port 8919: 118/118 exit 0).
+- Independent exact-head re-review (`review-auth-expiry-5107f952-20270101-1545`):
+  **APPROVE**. auth.blood hunks byte-identical to verified `40a82439`; new test
+  `postgres migrated bigint created_at verifies fresh and rejects expired magic
+  codes` asserts bigint column, fresh ms code consumes, 1441-min-backdated code
+  rejected; reviewer reproduced that pre-fix SQL errors on the migrated bigint
+  schema (non-tautological). Fresh reviewer gate
+  `instant_blood_gate_reviewauth3_{test,mig_test}` port 8928: exit 0, 118/118,
+  integration + restart ok. PR #28 comment `issuecomment-8284446465`.
+- PR #28 now carries the integrated `40a82439` expiry correction. Not merged;
+  merge decision remains with the user.
