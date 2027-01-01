@@ -415,3 +415,70 @@ test "postgres storage rejects CR-LF-NUL stored headers at upload and strips the
         assert lines[7] == "clean"
     }
 }
+
+@tag("postgres")
+test "postgres storage upload enforces the body cap: oversized Content-Length 413s before buffering, at-cap still buffers, bad CL 400s" {
+    provide { std.sys.Host } {
+        // The handler takes the cap the server computes from
+        // INSTANT_BLOOD_MAX_HTTP_BODY_BYTES (default 1048576, ceiling
+        // FILE_STORAGE_MAX_BODY); a tiny cap keeps the fixture byte-sized.
+        let cap: u64 = 16
+        let partial = "0123456789abc"
+        let no_storage: Option<Storage> = Option.None<Storage>
+        defer discard_storage_option(move no_storage)
+
+        // Over-cap Content-Length with only part of the body sent: 413 is
+        // queued before the body is buffered and before storage is touched
+        // (no Storage is attached at all — a request that wrongly reached
+        // storage would answer 503 instead).
+        let over_head = "PUT /storage/upload HTTP/1.1\r\napp-id: 00000000-0000-0000-0000-000000000000\r\nauthorization: Bearer x\r\npath: cap/over.txt\r\ncontent-length: 17\r\n\r\n"
+        let conns: Vec<Conn> = [Conn { raw: 0, token: 0, inbuf: std.bytes.Bytes.new(), outbuf: std.bytes.Bytes.new(), upgraded: false, session: Session.new("sft-cap".clone()), closed: false, cleaned: false }]
+        conns[0].inbuf.push_str(over_head)
+        conns[0].inbuf.push_str(partial)
+        handle_storage_upload(mut conns, 0, over_head, over_head.len() - 4, mut no_storage, cap)
+        assert conns[0].closed
+        let over_resp = std.bytes.to_str(conns[0].outbuf.view_of()) catch { _ => "" }
+        let over_lines = over_resp.split("\r\n")
+        assert over_lines[0] == "HTTP/1.1 413 Payload Too Large"
+        let over_err_at = over_resp.find("{\"error\":{\"message\":\"File too large.\"}}")?
+        assert over_err_at > 0
+        // Nothing was consumed: the rejected body was never buffered to
+        // completion (only ${partial.len()} of 17 body bytes ever arrived).
+        assert conns[0].inbuf.len() == over_head.len() + partial.len()
+
+        // At-cap Content-Length with a partial body: no response yet, the
+        // connection stays open and keeps buffering.
+        let at_head = "PUT /storage/upload HTTP/1.1\r\napp-id: 00000000-0000-0000-0000-000000000000\r\nauthorization: Bearer x\r\npath: cap/at.txt\r\ncontent-length: 16\r\n\r\n"
+        let at_conns: Vec<Conn> = [Conn { raw: 0, token: 0, inbuf: std.bytes.Bytes.new(), outbuf: std.bytes.Bytes.new(), upgraded: false, session: Session.new("sft-cap".clone()), closed: false, cleaned: false }]
+        at_conns[0].inbuf.push_str(at_head)
+        at_conns[0].inbuf.push_str(partial)
+        handle_storage_upload(mut at_conns, 0, at_head, at_head.len() - 4, mut no_storage, cap)
+        assert !at_conns[0].closed
+        assert at_conns[0].outbuf.len() == 0
+
+        // Duplicated Content-Length headers are a request-smuggling attempt:
+        // 400 even when the values agree, never a first-match read.
+        let dup_head = "PUT /storage/upload HTTP/1.1\r\napp-id: 00000000-0000-0000-0000-000000000000\r\nauthorization: Bearer x\r\npath: cap/dup.txt\r\ncontent-length: 4\r\ncontent-length: 4\r\n\r\n"
+        let dup_conns: Vec<Conn> = [Conn { raw: 0, token: 0, inbuf: std.bytes.Bytes.new(), outbuf: std.bytes.Bytes.new(), upgraded: false, session: Session.new("sft-cap".clone()), closed: false, cleaned: false }]
+        dup_conns[0].inbuf.push_str(dup_head)
+        handle_storage_upload(mut dup_conns, 0, dup_head, dup_head.len() - 4, mut no_storage, cap)
+        assert dup_conns[0].closed
+        let dup_resp = std.bytes.to_str(dup_conns[0].outbuf.view_of()) catch { _ => "" }
+        let dup_lines = dup_resp.split("\r\n")
+        assert dup_lines[0] == "HTTP/1.1 400 Bad Request"
+        let dup_err_at = dup_resp.find("{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")?
+        assert dup_err_at > 0
+
+        // Malformed (non-numeric) Content-Length: 400, never silently 0.
+        let bad_head = "PUT /storage/upload HTTP/1.1\r\napp-id: 00000000-0000-0000-0000-000000000000\r\nauthorization: Bearer x\r\npath: cap/bad.txt\r\ncontent-length: 4x\r\n\r\n"
+        let bad_conns: Vec<Conn> = [Conn { raw: 0, token: 0, inbuf: std.bytes.Bytes.new(), outbuf: std.bytes.Bytes.new(), upgraded: false, session: Session.new("sft-cap".clone()), closed: false, cleaned: false }]
+        bad_conns[0].inbuf.push_str(bad_head)
+        handle_storage_upload(mut bad_conns, 0, bad_head, bad_head.len() - 4, mut no_storage, cap)
+        assert bad_conns[0].closed
+        let bad_resp = std.bytes.to_str(bad_conns[0].outbuf.view_of()) catch { _ => "" }
+        let bad_lines = bad_resp.split("\r\n")
+        assert bad_lines[0] == "HTTP/1.1 400 Bad Request"
+        let bad_err_at = bad_resp.find("{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")?
+        assert bad_err_at > 0
+    }
+}
