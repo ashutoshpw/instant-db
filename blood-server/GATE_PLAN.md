@@ -228,7 +228,7 @@ corrected #13/#14/#15 heads are launched from new worktrees against exact heads)
 | --- | --- | --- | --- | --- |
 | #11 docs | orchestration | `docs/blood-phase3-progress` `be95b280` | open PR | docs, reconcile last |
 | #12 aggregates | orchestration | `feat/blood-server-rewrite` `7f90f41e` | open PR | first feature merge |
-| #13 admin API | fix delegate `8ccbef21-...`, then independent re-review | `feat/blood-admin-api` `0032b9e8` (gate 123/123, port 8922) + remaining body-cap/POST-schema/stock-tx steps | open PR, top blockers fixed; remaining scope in progress | re-review exact head after remaining scope; auth+impersonation first gate |
+| #13 admin API | fix delegate `8ccbef21-...` (interrupted 12:35 UTC; no artifact) → fresh single writer `pr13-stock-tx-ops-20270101-1250` (launched 12:50 UTC), then independent re-review | `feat/blood-admin-api` `0032b9e8` (gate 123/123, port 8922) + stock tx-op regression + remaining body-cap/POST-schema steps | open PR, top blockers fixed; fresh owner active on stock create/update/delete/link mapping (one `@tag("postgres")` test, port 8922) | re-review exact head after remaining scope; auth+impersonation first gate; admin body-cap is a separate integration requirement (see below) |
 | #14 storage | fresh fix delegate `21356d6a-...` (replaces cancelled `37269c80-...`), then independent re-review | `feat/blood-file-storage` `0a92ce05` + fix | open PR, fresh owner in progress (port 8923) | re-review exact head; after #13; shared body cap; delete tx history |
 | #15 sync | fresh fix delegate `a3b458e5-...` (replaces cancelled `4c419010-...`), then independent re-review | `feat/blood-sync-tables` `c7f57285` + fix | open PR, fresh owner in progress (port 8924) | re-review exact head; after #13/#14; cap `sync_subs`/`tx_log` + cleanup first |
 | #16 TLS | orchestration | `feat/blood-tls` `7eebfa1b` | open PR | last of #11–#16; scaling base |
@@ -238,7 +238,7 @@ corrected #13/#14/#15 heads are launched from new worktrees against exact heads)
 | Dashboard contract | delegate `01db54f9-...` (done) | `docs/blood-dashboard-contract` `73f146a9` | open PR #21 | docs only; routes inventory |
 | CEL | orchestration | `feat/blood-cel-permissions` `4d8879d4` | branch, no PR | after #13/#14; deviations documented (no `ref`, rateLimit, matches, pushdown, rule_versions, `/dash`) |
 | Scaling | delegate `575c560b-...` (cancelled, spec-only `d37a2d85`) → fresh owner `18ac6cf4-...` | `feat/blood-scaling` `d37a2d85` | implementation slice 1 (NOTIFY refresh) in progress (port 8913) | rebase on TLS/main; slice 2 rooms later |
-| Auth parity | delegate `7bd263ef-...` (cancelled, empty) → fresh owner `75aee323-...` | `feat/blood-auth-parity` `788e7963` | magic-code slice in progress (port 8914) | independent; OAuth/admin token/revocation residuals |
+| Auth parity | delegate `7bd263ef-...` (cancelled, empty) → `75aee323-...` (interrupted 12:35 UTC; worktree preserved uncommitted magic-code catalog edits) → fresh single writer `auth-magic-code-routes-20270101-1250` (launched 12:50 UTC) | `feat/blood-auth-parity` `788e7963` + uncommitted `model.blood`/`query.blood`/`storage_schema.blood` | fresh owner active on `/admin/magic_code`, `/admin/send_magic_code`, `/admin/verify_magic_code` (one `@tag("postgres")` test, port 8914) | independent; OAuth/admin token/revocation residuals |
 | Streams | delegate `c1b33c8f-...` (cancelled, empty) → fresh owner `9a3e0ece-...` | `feat/blood-streams` `788e7963` | `StreamStore` slice in progress (port 8916) | independent |
 | Rate limit | delegate `4211809e-...` (wiring; replaces failed `1b2e08fa-...`), first pass `958f4de5-...` | `feat/blood-rate-limit` (`09da085c` limiter, wiring in progress, port 8917) | in progress | independent; gate needs `/ready` |
 | Cascades | delegate `748e8c59-...` (done); review `e8844bfc-...` tied to `6efd94aa` | `feat/blood-cascades` `6efd94aa` | open PR #20; superseded by reviewed head `13268221` below; still open | independent; restore snapshot check |
@@ -283,3 +283,30 @@ the integration branch. If a head was merged to main, revert that merge commit
   row in §7 on isolated DB/port (`instant_blood_gate_memory`/`8947`), each writing
   only its own result section; a single combined-head memory run is re-executed by
   the orchestrator before exit.
+- **Separate integration requirements (do not conflate):**
+  - *Admin route body-cap enforcement* (owner: #13 stream, after stock tx-op
+    regression; depends on #13/#14 shared body cap): admin POST routes must reject
+    oversized bodies with 413, and malformed/missing/duplicate/conflicting
+    `Content-Length` with 400/411 per the shared cap contract. Captured on CEL
+    composition `f3cb6edc` at cap 1024 (raw-socket probe): oversized `/admin/query`
+    -> 200, malformed/missing CL -> 400 invalid-JSON, duplicate/conflicting CL ->
+    200; no 413/411 on admin routes. Evidence in `COMBINED_GATE_RESULTS.md`.
+  - *Stock guest impersonation* (owner: CEL composition lane; depends on #13
+    impersonation contract + CEL permission enforcement): `as-guest` admin query
+    must return 200 with rules applied instead of Blood's fail-closed 403
+    `Permission enforcement for impersonated admin requests is not available yet.`
+    (`admin.blood:476`). Tracked separately from admin body-cap.
+  - *Schema/indexing implementation* (owner: TBD, not yet launched; contract PR #23
+    `ce8050c4` on `docs/blood-schema-ops-spec`): attr lifecycle/soft-delete and
+    indexing acceptance slices touch `transact.blood`, owned by #13; must wait for
+    #13 owner hand-off or coordinate in `feat/blood-admin-api`—never two writers on
+    one worktree. Also reconcile uncommitted edits in `feat/blood-aggregates-count`
+    (`model.blood`, `protocol.blood`, `query.blood`, `specs/phase3-aggregates-count.md`)
+    with #12 aggregates scope (`feat/blood-server-rewrite` `7f90f41e`) and clear a
+    single owner for that worktree.
+  - *Rooms/presence fan-out* (owner: TBD; scaling slice 2, depends on #25
+    `bdf382d8` + #26 `41b80367` ordering): deferred, currently only disconnect
+    cleanup in `server.blood`; multi-server presence fan-out not implemented.
+  - *Long-duration integrated memory + whole-stack isolation gates*: orchestrator
+    owned; pending combined-head integration (after #13/#14/#15 fixes), includes
+    multi-app isolation checks on every surface and per-milestone memory runs.

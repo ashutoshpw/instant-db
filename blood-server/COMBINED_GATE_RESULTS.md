@@ -326,3 +326,69 @@ composition result and deviations only — it does NOT approve landing CEL or
 reconcile when #13/#14 merge. Next: re-run the stock comparison harness against
 the corrected #13/#14 heads (via composition branch for now, then `main` after
 merges).
+
+### #25 wiring APPROVE verdict (2026-01-01)
+
+Exact-head re-review of `bdf382d8` (`77c8244a-82d0-4138-a87e-cd136044400b`)
+returned **APPROVE** for PR #25 (`feat/blood-scaling`, base `feat/blood-tls`):
+R1–R10 all pass; non-blocking notes recorded (mid-drain error still processes
+already-collected payloads, redundant `alive=true` flag, time-bound 2 s phase-3
+control, Linux-only `/proc` sampling, duplicate `INSTANT_BLOOD_PROCESS_ID`
+hazard). Verdict comment posted on PR #25 (`issuecomment-8280856593`). Gate on
+fresh DBs port 8913 = 121/121 (above). #25 remains stacked on #16 and must not
+merge to `main` ahead of PR #16.
+
+## Stock-client comparison against CEL composition `f3cb6edc` (informational)
+
+- Binary rebuilt from `feat/blood-cel-compose` `f3cb6edc`
+  (`/tmp/opencode/instant-blood-cel-f3cb6edc`), fresh recreated DB
+  `instant_blood_gate_stock_test` (upstream migrations + seeded `apps`/`app_admin_tokens`),
+  port 8940; harness `/tmp/opencode/blood-gate-stock-harness/compare.mjs`
+  (`@instantdb/admin@1.0.67`, unmodified), result files
+  `/tmp/opencode/stock-compare-cel-f3cb6edc.json`/`.out`, server log
+  `/tmp/opencode/stock-server-8940-cel.log`. Exit 1 (expected drift).
+- PASS: `/health` ok; `/admin/schema` 200 `hasBlobs:true`; admin query
+  `{goals:0}`; `as-guest debugQuery` 200 with checkResults.
+- FAIL (real gaps, unchanged by CEL composition because it is built from #13
+  `0032b9e8` and #14 `1fd7a330`): all four stock tx ops (`$attrs` update,
+  create+query, delete, link) return **400 `unsupported tx op`**; stock
+  `as-guest query` returns **403** `Permission enforcement for impersonated
+  admin requests is not available yet.` (`admin.blood:476`) vs upstream 200
+  `{goals:[]}`.
+- Parity rows: `as-email` unknown 400 and `as-token` invalid 400 (message text
+  differs from upstream `Record not found: app-user`, status matches);
+  no-admin-token is a stock client-side throw.
+- CEL composition's contribution is runtime CEL permission enforcement, not
+  stock tx-op or impersonation parity. Next: rebuild/re-run against next #13
+  head after the stock tx-step fix lands.
+
+### Cap-run raw-socket probes on `f3cb6edc` (port 8940, cap 1024)
+
+- Server started with `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES=1024` and
+  `INSTANT_BLOOD_TEST_BODY_CAP=1`; startup log
+  (`/tmp/opencode/stock-server-8940-cel-cap.log`) confirms
+  `instant-blood request body cap: 1024 bytes (INSTANT_BLOOD_MAX_HTTP_BODY_BYTES, ceiling 16777216)`.
+  Harness result `/tmp/opencode/stock-compare-cel-f3cb6edc-cap.json`: oversized
+  check "expected 413 got 200"; invalid content-length check failed client-side
+  (`fetch failed` — Node `fetch` refuses to send an invalid `content-length`: no
+  response, not a server status).
+- Raw-socket probe `/tmp/opencode/cap-raw-probe.py` against `POST /admin/query`
+  with valid JSON body (captures transport-level statuses):
+  - small body + correct `Content-Length` -> `200 {"goals":[]}`
+  - oversized 2048 body + correct `Content-Length` -> **`200 {"goals":[]}`**
+    (cap not enforced on `/admin/query`)
+  - malformed `Content-Length: not-a-number` -> `400` invalid-JSON body
+  - missing `Content-Length` -> `400` invalid-JSON body
+  - duplicate `Content-Length` (same value) -> `200`
+  - conflicting `Content-Length` -> `200`
+- Triage: shared body cap (`542a8086`, in CEL via `fe8b22cd`) bounds inbound
+  accumulation before header parse (`server.blood` ~203-213) and enforces strict
+  `Content-Length` on `/storage/upload` (`server.blood:507`, 411), but admin
+  POST dispatch (`server.blood:344-477`) uses `content_length_or_zero` with no
+  cap/precheck. **Admin body-cap enforcement is a separate integration
+  requirement** (expected 413 for oversized; 400/411 for malformed/missing CL;
+  also reject duplicate/conflicting CL on admin routes). It is separate from the
+  stock guest-impersonation requirement and does not block recording either
+  evidence set. Source on the exact head passes `max_body` to storage handlers
+  and bounds header accumulation, but the admin dispatch has no per-body
+  precheck.
