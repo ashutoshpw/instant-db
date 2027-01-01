@@ -2055,3 +2055,48 @@ migrations + seeded app/token, port 8940):
   base `66360a5f` + org-fixed + sops `b26d732c` remains blocked pending
   this recheck. No PR merged/deployed, Blood 0.0.26 preserved, `daec073c`
   stays excluded while stock gate red, no schedule action.
+
+### 20:01 UTC — org-fix independent recheck APPROVE at `ca27f5a0`; composition dispatched
+
+- **Org-fix independent recheck `69dc4340-8c85-4236-b5df-8d7a26522ef9` COMPLETE: APPROVE at exact `ca27f5a033e61420b57d27b858ae53c1730a6e63`**
+  (no blocking findings; detached worktree `review/orgfix-ca27f5a0`;
+  report `/tmp/opencode/orgfix-review-20270101/review.md`, evidence
+  `logs/` + `oldhead/`). Reviewer re-derived everything independently
+  (writer receipts not trusted). Static audit: both `catalog_ready` twins
+  gated on `base_ready AND orgs_ready`, both `ALTER TABLE apps`
+  catalog-guarded, advisory lock position unchanged, refusal checks
+  byte-identical to parent and still before fill, only `ALTER TABLE`s in
+  source are those two; cycle-freedom holds for pre-org, already-shaped,
+  and fresh-empty shapes; `Storage.open` sends exactly `BOOTSTRAP_SQL` so
+  tests cover the production path. Tests audit: both shapes with hard
+  setup assertions, 6 concurrent real-`BOOTSTRAP_SQL` psql children,
+  exit-0 + 40P01-free stderr + end-state probes, self-cleaning, each test
+  pins one half of the two-part fix (reverting either half alone is caught).
+  Own uncached verification: 4 storm runs 2/2 each + `BLOOD_JOBS=1` serial
+  2/2; independent old-head `25270187` negative control 5/6 deadlock on BOTH
+  shapes (serial passes; documented AccessShare/advisory/AccessExclusive
+  cycle captured), fixed head 0/6 both shapes; full gate 156/156 + live +
+  restart (port 8956, fresh DB pair); repo-wide native sweep 71/71 with
+  owned live server; release binary 2,879,424 B sha256
+  `9c761fd9429981a121904f692f004ed6534d6728c2244f15d2a5cd5dcfc23a93`
+  matches PROGRESS.md. Non-blocking: tests are probabilistic detectors of
+  the old race (reliable at width 6); `orgfix_scalar` returns last row
+  (harmless for scalar probes). Teardown clean (gate + fixture DBs absent,
+  port 8956 free, no temp SQL, worktree clean, other lanes untouched).
+  **`ca27f5a0` now eligible for composition; `25270187` remains NO-GO.**
+- **Composition writer launched `8259ca1c-a5f7-42ed-a9fb-5d1a5ae962fd`**
+  (implementation, async, target `opencode/aistack/coding-go`), new
+  worktree/branch `feat/blood-compose-org-schemaops` at `66360a5f`
+  (created clean). Brief: merge `ca27f5a0` then `b26d732c` (both expected
+  clean; org contains dash-authz `43c9379c`); append PROGRESS composition
+  record; fence port 8940 + restart 8946, DB prefix
+  `instant_blood_gate_composeorgsops_*`; focused native org + sops suites,
+  full uncached gate (expect ≥156), repo-wide native sweep with owned live
+  server (expect ≥71), binary sha, teardown; push branch, no PR, no merge
+  to main. Slice 4 `7d339e08` NOT included (review in flight). Exclusions:
+  rooms, auth-lifecycle `daec073c`, rate-limit, streams, sync, TLS/scaling.
+  Report `/tmp/opencode/compose-org-schemaops-20270101/report.md`.
+- Still in flight (no poll): composition `8259ca1c`, slice-4 review
+  `296a7f8c` (port 8955), auth delivery follow-up `a9270e84` (port 8957).
+  No PR merged/deployed, Blood 0.0.26 preserved, `daec073c` stays excluded,
+  no schedule action.
