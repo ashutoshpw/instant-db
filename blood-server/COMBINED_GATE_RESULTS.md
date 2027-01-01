@@ -2100,3 +2100,23 @@ migrations + seeded app/token, port 8940):
   `296a7f8c` (port 8955), auth delivery follow-up `a9270e84` (port 8957).
   No PR merged/deployed, Blood 0.0.26 preserved, `daec073c` stays excluded,
   no schedule action.
+
+### 20:05 UTC — supervisor checkpoint ACK
+
+- ACKed 20:04 UTC supervisor checkpoint (ledger `7b301c1e`). Owners unchanged:
+  composition writer `8259ca1c` on `feat/blood-compose-org-schemaops` (local
+  `c0cd3b38` = base `66360a5f` + `ca27f5a0` + `b26d732c`; no remote head yet;
+  gate setup in progress); slice-4 review `296a7f8c` (port 8955; reproduced
+  165/165 live/restart + 65/65 native with live server; E2E probe aborts in
+  its admin seed before exercising required validation — guided to attribute
+  via equivalent fresh fixture/order on parent `b26d732c` vs candidate
+  `7d339e08`, not treat seed error as acceptance failure); auth delivery
+  follow-up `a9270e84` (port 8957; local `3b1c327e` gate 152/152 +
+  live/restart; native 64/66 with the two live TCP IO cases — must reach
+  native green with assigned live server + dedicated fixture before
+  claiming).
+- Post-publication plan recorded: separate exact-head validation for stock
+  client, restart/recovery, isolation, sustained load; then dashboard
+  prerequisite ownership or concrete dependency recorded.
+- `ca27f5a0` approved; `daec073c` stays excluded; `25270187` NO-GO; no
+  duplicate writer, stall, landing, deployment or schedule action.
