@@ -2528,3 +2528,97 @@ migrations + seeded app/token, port 8940):
   (read-only detached `review/schemaops-scope5-8-7d339e08` at `7d339e08`),
   output `/tmp/opencode/schemaops-scope-5-8-20270101/scoping.md`; no report
   yet at 20:45 UTC.
+
+### 20:47 UTC — Slices 5–8 scoping `4c390ce8` COMPLETE (read-only): 5a/5b split, base stays slice chain, 5a lane port moved to 8966+ (8962 taken by verifier `711c1dff`)
+
+- Task `4c390ce8-530b-4a8e-821f-efed88ddc9f6` COMPLETE (design, target
+  `opencode/aistack/coding-go`, read-only in detached
+  `review/schemaops-scope5-8-7d339e08` at `7d339e08`; no repo changes,
+  branches, worktrees, servers, DBs, or deploys). Report
+  `/tmp/opencode/schemaops-scope-5-8-20270101/scoping.md` (164 lines).
+- **Slice map (all `file:line` verified at `7d339e08`):**
+  - **5a — index-job machinery (L, est. +600–900):** additive `model.blood`
+    `Attr` fields (`index_desired`/`index_state` enum
+    `NotIndexed/Indexing/Indexed/Removing`/`indexing`/`setting_unique`);
+    `storage_schema.blood` fresh attrs DDL 17→20 columns (`indexing`,
+    `checking_data_type`, `setting_unique` per upstream
+    `36_checked_data_type.up.sql:3-5`, `38_uniqueing.up.sql:1`) + new
+    `indexing_jobs` table converging on upstream final shape
+    (`36:165-192` + `38` columns; job_status as text+CHECK in Blood DDL, gate
+    checks names only) + readiness gate extended (refuse-path
+    `storage_schema.blood:489-496` bricks stale pre-5a Blood DBs → fresh-DB
+    per lane documented, no auto-ALTER); `TransactionPlan` gains `jobs_upsert`
+    (`storage_tx.blood:8-19,136-206`) written inside the existing single
+    `conn.tx` (`storage.blood:255+`); `load_app` capability-probes the new
+    columns/jobs; bounded idempotent resumable `run_index_job_batch` (+ unique
+    variant → conflict sets job errored, `setting_unique=false`); empty-attr
+    completes synchronously in-tx; null-triple (`v=null`) read filtering at all
+    read boundaries + unique skips nulls, landed in 5a (protects `$isNull`
+    `query.blood:1090-1094`, 68-check fixture, required/unique semantics —
+    R4); 4 in-memory acceptance tests + PG
+    `schema_ops_postgres_index_job_resumes_and_backfills`.
+  - **5b — planner fallback + order gate + harness migration (M, est.
+    +250–400):** `query.blood:472-499` `resolve_order_specs` enforces
+    `is_indexed && !indexing && !deletion_marked_at` with upstream error
+    strings, `serverCreatedAt` exempt; PG equality/IN may prune on `ave` only
+    when `is_indexed && !indexing` (unindexed fallback must not prune mid-
+    backfill); **harness migration (dominant risk R1):** `query_tests.blood:159`
+    `one_blob_attr` callers pass `index=false` (:262,:278, ~15 order/cursor tests
+    :328-925) → helper constructs Indexed-state attrs; `integration/live.mjs`
+    :131-354 orders `books.title` created via stock-client path that hard-codes
+    `"index?":false` (`transact.blood:791`) → switch to `serverCreatedAt`
+    order; 30-row stock baseline safe (harness never uses `order`, verified).
+  - **6 — inferred vs checked types (M, est. +400–500):** `Attr`
+    `checked_data_type`/`checking_data_type`; `load_app:189` loads them; accept
+    `checked-data-type`/`checkedDataType` at attr-write time only (bootstrap
+    catalog rows carry `'string'/'number'` while §6 says `"blob"|"ref"` —
+    validate at write time never load); type-check is a second `job_type`;
+    unknown name → `BadAttr`; 5 named acceptance tests + PG atomicity test.
+    Order-gate typed leg (upstream `instaql.clj:962-965`) recommended **deferred
+    to slice-6 PR decision** (R7).
+  - **7 — tx ordering + jobs-in-tx atomicity (M, est. +300–400):** list order
+    is canonical evaluation order (document in PR; `apply_tx_steps:5-27`);
+    commit phases (1)–(6) mapped onto `protocol.blood:248-330`; PG acceptance
+    `schema_ops_postgres_tx_attr_jobs_commit_atomically` is the point; 3
+    in-memory tests incl. refresh suppression on validation failure.
+  - **8 — gap closure (S, est. +100–150):** explicit named `BadStep` for
+    `rule-params` (`transact.blood:580` currently generic unsupported tx op);
+    cross-app id rejection explicit test (already structurally impossible,
+    slice-3 probe P11); same-attr net-state consolidation test; delete-entity
+    cascade expansion (:195-196, no named acceptance test) recommended scoped
+    out as residual debt.
+  - Dependency: linear `5a → 5b → 6 → 7 → 8`, each stacks on previous head.
+  - **Risks R1–R8 recorded** (R1 order-gate harness break; R2 migration/refuse
+    path; R3 worker lifecycle single-process bounded pump invoked post-commit
+    after `broadcast_refresh` + from tests; R4 null-triple filtering belongs in
+    5a; R5 `attr_to_json` key set **frozen** across slices 5–8; R6 planner
+    mid-backfill; R7 typed-order deferral; R8 jobs derived in `between` from
+    final attr state inside single tx).
+- **Coordinator decisions on scoping open items:**
+  1. **Approve 5a/5b split** — 5a additive job machinery first (clean baseline
+     comparison), 5b isolated behavior flip + harness migration as a second
+     lane.
+  2. **Base = slice chain at `7d339e08`** (rebase onto approved slice-4 head
+     only if review amended it — `296a7f8c` approved at exact `7d339e08`
+     unchanged, so no rebase needed); never `527c8d98`. Slices 5–8 keep
+     `storage_schema.blood` additive and `model.blood`/`transact.blood` changes
+     append-style for compose-friendliness.
+  3. **Ratified:** `attr_to_json` frozen; typed-order gate deferred to slice-6
+     PR decision; no auto-ALTER upgrade path in 5a; cascade expansion out of
+     slice-8 scope.
+  4. **Lane correction:** scoping suggested port 8962 for slice 5a, but 8962 is
+     currently assigned to compose-compat verifier `711c1dff` (8962–8965).
+     Slice 5a lane will use **port 8966** (and DBs
+     `instant_blood_gate_slice5a_test` / `_mig_test`, e.g.
+     `instant_blood_gate_slice5a_*`) after `711c1dff` completes or independently
+     on 8966 — no port collision. 8962–8965 remain verifier-owned until its
+     teardown.
+- **Status:** slice 5a writer **not yet dispatched** (only after compose-compat
+  independent acceptance `711c1dff` verdict, per gating order); owner
+  recommendation: new implementation delegate on branch
+  `feat/blood-schema-ops-slice5a-index-jobs` based at `7d339e08`, worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-schema-ops-slice5a-index-jobs`.
+- **Compose-compat verifier `711c1dff` progress (20:47 UTC):** read-only audits
+  written (`ancestry-audit.txt`, `merge-delta-audit.txt`, `progress-audit.txt`,
+  `scope-audit.txt`), release binary rebuilt (2,944,256 B, `binary-sha.txt`);
+  suites 1–5 in flight; no summary yet.
