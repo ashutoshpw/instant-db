@@ -988,3 +988,132 @@ migrations + seeded app/token, port 8940):
     restart 8957.
 - Note: `feat/blood-aggregates-count` remains a verified duplicate of #12
   `7f90f41e` (no unique work; worktree left intact).
+
+### 17:19/17:35 UTC cycle — RSS fix `a2d074ee` reviewed APPROVE + independently rerun; composed `66360a5f` gated 147/147
+
+- `review-rss-a2d074ee-20270101-1732` (taskId
+  `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A4f2f034d-f9e8-4e70-a643-01cd8538f45a`):
+  COMPLETE — exact head `a2d074ee` == `origin/feat/blood-session-rss`,
+  clean, parent `318cde48`, diff exactly `server.blood` 47+/2− and
+  `server_storage_tests.blood` +175. Verdict **APPROVE**, no blocking
+  defects (3 nits: no deterministic 64 KiB boundary-frame test, inline
+  payload-length parse duplication, `srv_live_port` fallback). Independent
+  fresh gate (own DBs `instant_blood_gate_rssreview_{test,mig_test}`, port
+  8933): exit 0, `picked=146 executed=146 passed=146 failed=0 skipped=0
+  refused=0`, integration + restart ok; targeted native `-k "recv chunks"`
+  run `picked=1 executed=1 passed=1 refused=0`. Independent same-workload
+  staged rerun (copied `run-rss.mjs`, DB
+  `instant_blood_gate_rssreview_fixture`, port 8935, exact-head binary
+  sha256 `a0affd71…`): exit 0, 0 errors, 0 socket errors, 118.8 s,
+  51.13 MiB sent / 2160 msgs identical to owner; init `d-init-frame`@48
+  **43.56 MiB** (flat 3.94→43.56; baseline 715.03), peak **75.78** (owner
+  77.90, baseline 781.83), per-conn **1.375 MiB** (owner 1.415, baseline
+  13.181), post-close +10 s **5.59 MiB** (owner 17.30, baseline 21.31).
+  Teardown verified: all `instant_blood_gate_rssreview_*` DBs dropped,
+  ports 8933/8935 free, zero instant-blood processes, review worktree
+  clean at `a2d074ee`. Evidence
+  `/tmp/opencode/rss-review-20270101-1732/`.
+- `compose-rss-20270101-1732` (taskId
+  `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3Aca32c619-e3f3-49c5-8dd4-df053fce00b5`):
+  COMPLETE. `feat/blood-compose-rss` published
+  `66360a5fb009429522624125de5bfdc884383529` == origin, clean; parents
+  `8c09e53b` × `a2d074ee`; tree `6d86c0d91471…` == approved merge-preview
+  tree; diff vs `8c09e53b` exactly `server.blood` (+47/−2) +
+  `server_storage_tests.blood` (+175), zero conflict markers. Fresh gate
+  (DBs `instant_blood_gate_compose_rss_{test,mig_test}`, port 8955): exit
+  0, `listed=0 picked=147 executed=147 passed=147 failed=0 skipped=0
+  refused=0`, integration ok + restart integration ok
+  (`/tmp/opencode/compose-rss-gate.log`). Release binary
+  `/tmp/opencode/instant-blood-compose-rss-66360a5fb009` sha256
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8b`;
+  compose_rss DBs dropped, port 8955 free, no processes. Compose writer ran
+  no stock/isolation/memory fixtures (as scoped).
+- Separate verification owner dispatched (after review APPROVE + compose
+  gate, verification only, no source edits): `verify-compose-rss-66360a5f`,
+  taskId
+  `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A3c3154f5-6b65-4e78-9eba-838da7cde5a7`,
+  child thread
+  `thread:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A3c3154f5-6b65-4e78-9eba-838da7cde5a7`.
+  Scope: stock harness `compare-magic.mjs` (`INSTANT_BLOOD_EXPECT_GUEST_200=1`,
+  `INSTANT_BLOOD_EXPECT_ATTRS_REJECT=1`, port 8942, DB
+  `instant_blood_gate_verify_stock`), isolation/restart fixture `run.mjs`
+  (`ISO_PORT=8944`, `ISO_DB_PREFIX=instant_blood_gate_verify_iso_`),
+  sustained-load/RSS `memory.mjs` (port 8947, DB
+  `instant_blood_gate_verify_memory`) against exact-head binary
+  `a0affd71…` on `66360a5f`; owns only ports 8942/8944/8947 and DBs
+  `instant_blood_gate_verify_*`; evidence
+  `/tmp/opencode/verify-compose-rss-66360a5f/`. (First `delegate_task`
+  call was rejected for invalid role/isolation/mode enums; retried with
+  valid `role:"test"`, `isolation:"shared"`, `mode:"async"` — the taskId
+  above is the valid dispatch.)
+- Rooms/presence slice 2: contract stays authoritative
+  (`/tmp/opencode/rooms-fanout-20270101-1715/{contract.md,prerequisites.md,verification.md}`,
+  including missed-leave divergence and shadow cleanup limits); writer
+  `aff714a9` active in `feat/blood-rooms-fanout` from `bdf382d8`
+  (2 files in progress: `rooms.blood` +121, `scaling.blood` +347/−3 at
+  17:49 recon), owns port 8924 + DBs
+  `instant_blood_roomsfan_{test,mig_test}`.
+- #23 schema/indexing slices 1–2: writer `60d1d579` COMPLETE (see next
+  entry); slices 3–8 remain blocked on independent review of 1–2.
+- Dashboard routes prerequisite record (`DASHBOARD_CONTRACT.md`
+  `73f146a9`): composed `66360a5f` has no `/dash/*` or `/superadmin/*`
+  routes; #27 authz core `43c9379c` (`authz.blood`/`authz_tests.blood`,
+  118/118) clean-merges with `66360a5f` (tree `f495d276…`) but is not
+  composed. Prerequisites before a route-owner slice: compose authz core;
+  orgs/members/invites/roles schema; dashboard session token
+  issuance/acceptance (`Authorization: Bearer <instant_user_refresh_tokens id>`)
+  on `/dash`; CLI ticket store (`/dash/cli/auth/register|check|claim|void`);
+  then disjoint route slices (`/dash` auth+me, `/dash` apps CRUD,
+  schema/perms pull/push, `/superadmin` SDK surface +
+  `/platform/oauth/token-info`). Route owner / prerequisite slice to be
+  named at the next ownership pass.
+- Auth lifecycle coverage remains open: mail delivery, route throttling,
+  wrong/expired code mapping; #13/#14 landing + CEL PR await user merge
+  approval. No PR merges, no deployment, no docker, no browser QA.
+
+### 17:47 UTC — #23 schema/indexing slices 1–2 written `6dcc26fa`; independent exact-head review dispatched
+
+- `schemaops-slice12-20270101-1715` (taskId
+  `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A60d1d579-4acf-4664-bfb2-d21e69e7d4d6`):
+  COMPLETE. `feat/blood-schema-ops` committed + pushed
+  `6dcc26faa76cfaf4590ced8eed67e9d859641b7c` == origin, clean; diff vs
+  `8c09e53b` = 16 files +1183/−59 (`model.blood` +178, `transact.blood`
+  +324, `storage_tx.blood` +87, `storage.blood` +66, `admin.blood`,
+  `protocol.blood`, `storage_files.blood`, `restore.blood` + 8 test files).
+  Owner fresh gate (DBs `instant_blood_gate_schemaops_{test,mig_test}`,
+  port 8956 / restart 8957, `/tmp/opencode/schemaops-gate.log`): exit 0,
+  `listed=0 picked=153 executed=153 passed=153 failed=0 skipped=0
+  refused=0`, integration ok + restart integration ok. Release binary
+  `/tmp/opencode/instant-blood-schemaops-6dcc26fa` sha256
+  `2d355eb95560ac1d83c30bb8b1908f2c97f5aa7414cdb0a67d5f7924f80186ad`.
+  Gate DBs and scratch DB dropped; ports 8956/8957 free.
+  Acceptance tests added (all present once): `update_attr_partial_patch_preserves_unset_fields`,
+  `update_attr_rejects_invalid_value_type_and_cardinality`,
+  `update_attr_many_to_one_rejects_multi_value`,
+  `delete_attr_soft_deletes_without_removing_triples`,
+  `delete_attr_excludes_soft_deleted_attr_from_queries_and_indexes`,
+  `delete_attr_then_add_attr_same_label_gets_new_id`, and
+  `@tag("postgres") schema_ops_postgres_soft_delete_partial_index_excluded`
+  (partial-index exclusion, `load_app` exclusion, tombstone idents).
+  Writer notes: (a) existing server-storage "storage failure leaves cache
+  untouched" fixture now duplicates an ident uuid instead of ident name
+  (add-attr model now checks ident names, spec gap 10) with same rollback
+  assertions; (b) a mid-gate `on-delete` serialization edit was reverted
+  and committed tree is stated byte-identical to gated tree; (c) local
+  postgres-tag runs need a fresh DB because shared `instant_blood_test`
+  drifted. No merges/deploys; Blood 0.0.26 unchanged; docs branch untouched
+  by writer.
+- Independent exact-head review dispatched: `review-schemaops-6dcc26fa`,
+  taskId
+  `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3Addcf8896-f1bb-4279-8920-4f0046aa5a39`,
+  child thread
+  `thread:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3Addcf8896-f1bb-4279-8920-4f0046aa5a39`.
+  Review-only: spec `ce8050c4` slices 1–2 semantics (update-attr partial
+  patch/strict enums/many→one/ident availability; delete-attr soft delete,
+  tombstone format, triples preserved invisible to query/count/lookup/index/
+  partial PG index/same-tx optimistic resolution), the 7 acceptance tests,
+  the modified storage-failure fixture, native postgres test execution,
+  fresh gate on own DBs `instant_blood_gate_schemaopsreview_*` and own ports
+  8948/8949 (8940–8959 pair free), evidence
+  `/tmp/opencode/schemaops-review-20270101/`; own PIDs only; teardown proof
+  required. Slices 3–8 must be absent.

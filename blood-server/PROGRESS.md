@@ -597,3 +597,45 @@ limit, and upload staging under `TMPDIR`.
 - Open: dashboard routes (unowned); rooms/presence slice-2 implementation
   (depends on contract output + #25 scaling base); #23 slices 3–8; #13/#14
   landing + CEL PR await user merge approval; no production deployment.
+
+### 17:19/17:35 UTC checkpoint — RSS `a2d074ee` APPROVE + rerun matched; `66360a5f` composed 147/147; verifier owner dispatched; #23 slices 1–2 complete `6dcc26fa`
+
+- `review-rss-a2d074ee-20270101-1732` (`...4f2f034d-f9e8-4e70-a643-01cd8538f45a`):
+  APPROVE, nits only; independent gate 146/146, native postgres test fired;
+  independent staged rerun matched owner (peak 75.78 vs owner 77.90 vs
+  baseline 781.83 MiB; 1.375 MiB/conn; post-close +10 s 5.59 MiB); teardown
+  clean.
+- `compose-rss-20270101-1732` (`...ca32c619-e3f3-49c5-8dd4-df053fce00b5`):
+  `feat/blood-compose-rss` = origin = `66360a5f`, clean, parents `8c09e53b` ×
+  `a2d074ee`, tree equals merge-preview tree, diff only RSS fix + test;
+  fresh gate 147/147 exit 0, integration + restart ok, release binary
+  `a0affd71…`; teardown clean; no stock/isolation/memory fixtures run by
+  compose writer.
+- Verification owner `verify-compose-rss-66360a5f` dispatched separately
+  (`...3c3154f5-6b65-4e78-9eba-838da7cde5a7`): stock harness port 8942,
+  isolation/restart port 8944, sustained-load/RSS port 8947, DBs
+  `instant_blood_gate_verify_*`, evidence
+  `/tmp/opencode/verify-compose-rss-66360a5f/`; first dispatch attempt was
+  rejected for invalid enums and retried with valid args.
+- Rooms/presence slice 2 `aff714a9` still in progress on
+  `feat/blood-rooms-fanout` (`rooms.blood`/`scaling.blood`), contract
+  unchanged (missed-leave divergence + shadow cleanup limits), owns port
+  8924 + `instant_blood_roomsfan_*`.
+- #23 schema/indexing slices 1–2 writer `60d1d579` COMPLETE:
+  `feat/blood-schema-ops` = origin = `6dcc26fa`, clean, 16 files
+  +1183/−59, gate 153/153 exit 0 + integration + restart, 7 acceptance
+  tests incl. native postgres partial-index exclusion, binary
+  `/tmp/opencode/instant-blood-schemaops-6dcc26fa`; teardown clean.
+  Independent exact-head review `review-schemaops-6dcc26fa` dispatched
+  (`...ddcf8896-f1bb-4279-8920-4f0046aa5a39`), own ports 8948/8949 + DBs
+  `instant_blood_gate_schemaopsreview_*`.
+- Dashboard routes: no `/dash/*` or `/superadmin/*` routes on `66360a5f`;
+  #27 authz core `43c9379c` clean-merges (tree `f495d276…`) but uncomposed;
+  concrete prerequisites recorded in `COMBINED_GATE_RESULTS.md` (compose
+  authz core, orgs/members/invites/roles schema, dashboard session token
+  issuance/acceptance, CLI ticket store, then disjoint route slices).
+  Route owner or prerequisite slice to be named at next ownership pass.
+- Open: slices 3–8 blocked on `6dcc26fa` review; auth lifecycle (mail
+  delivery, throttling, wrong/expired code mapping); #13/#14 landing + CEL
+  PR await user merge approval; full-stack composition and per-milestone
+  sustained-load evidence. No PR merged/deployed; Blood 0.0.26 preserved.
