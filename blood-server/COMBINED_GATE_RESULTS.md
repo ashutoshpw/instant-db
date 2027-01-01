@@ -1993,3 +1993,35 @@ migrations + seeded app/token, port 8940):
 - Still in flight (no poll): org fix `2203dcb4` (no published head yet),
   auth delivery follow-up `a9270e84`, slice-4 review `296a7f8c`. No PR
   merged/deployed, Blood 0.0.26 preserved, no schedule action.
+
+### 19:49 UTC supervisor checkpoint — three streams advancing; org fix gate 156/156 and native 71/71
+
+- Supervisor checkpoint 2027-01-01 19:49 UTC observed (cadence 15 min,
+  healthy streak 0, no user decision; verified origin ledger `7fdd20c7`).
+  All three assignments accounted for; no duplicate or idle stall.
+- **Schemaops slice 4 `7d339e08`**: reviewer `296a7f8c` auditing
+  required-validation semantics at exact head, no verdict yet. Slices 5–8
+  remain. Keep owner `296a7f8c`.
+- **Auth delivery follow-up `a9270e84`**: traced unchanged SDK and route;
+  preparing deterministic local delivery path. Supervisor guidance: preserve
+  the 30-row stock criterion, use real local transport acceptance to
+  establish configured behavior, and document no-provider behavior and any
+  production dependency separately. Runtime auth/OAuth and #24-dependent
+  throttling remain. `daec073c` stays out of compatibility composition while
+  its stock gate is red.
+- **Org fix `2203dcb4`**: local fix verified positive focused cold-open
+  2/2, old-head negative control captured 40P01; full local gate 156/156 +
+  live/restart; repo-wide native `@tag("postgres")` sweep 71/71 with owned
+  live server on 8950 (69/71 without it, the two raw-TCP IO tests need the
+  server). No published fix head yet; `25270187` stays NO-GO and dashboard
+  session/CLI-ticket/route gates wait for fresh independent recheck of both
+  DB paths.
+- **Next on org fix publication**: register a fresh exact-head independent
+  reviewer for parallel-cold checks (both already-shaped migrated and
+  genuinely old Blood DBs), native sweep, and integration/restart.
+- M4: `66360a5f` remains verified (147/147, 30 stock rows, 68/68 isolation,
+  480/40 flat RSS, large-frame peak 75.78 MiB). M5: #13/#27 open at 125/125
+  and 118/118. M6: #4 merged; #14/#15/#26 open; rooms `27b613fe` approved.
+  M7: #24/#25 open; #25 stacked on #16; 12-reader 14 MB peak FD 24→12.
+- No landing, deployment or schedule action; all PR merges await user
+  approval; Blood 0.0.26 preserved.
