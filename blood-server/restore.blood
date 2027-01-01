@@ -53,7 +53,7 @@ pub fn validate_restore(config: RestoreConfig, existing: bool) fails { RestoreEr
     }
     if existing { fail .ExistingDestination }
     if config.app_id.len() == 0 {
-        fail .InvalidConfig { message: "app and creator are required" }
+        fail .InvalidConfig { message: "Provide an app-id for the restored app." }
     }
 }
 

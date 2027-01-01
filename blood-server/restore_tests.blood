@@ -149,7 +149,7 @@ test "restore validation rejects existing destination and missing identifiers" {
     assert existing
 
     let no_app = RestoreConfig { app_id: "".clone(), title: "t".clone(), creator_id: "creator-1".clone(), org_id: .None }
-    let bad1 = try { validate_restore(no_app, false)?; false } catch { e => match e { .InvalidConfig { message } => std.text.contains(message, "required"), _ => false } }
+    let bad1 = try { validate_restore(no_app, false)?; false } catch { e => match e { .InvalidConfig { message } => std.text.contains(message, "app-id"), _ => false } }
     assert bad1
 
     let no_creator = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "".clone(), org_id: .None }

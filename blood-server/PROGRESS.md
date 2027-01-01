@@ -520,6 +520,79 @@ limit, and upload staging under `TMPDIR`.
   restart-persistence integration (port 8950, gate DBs
   `instant_blood_gate_orgschema_*`); the five new `@tag("postgres")` tests
   also pass `--engine native`. Gate DBs are torn down after the run.
+- Cold-fill wording correction (review finding 2): on a clean cold
+  pure-replay database the **first** bootstrap run fills the missing Blood
+  relations non-destructively (org tables, nullable `apps.creator_id`,
+  `apps.org_id`, blob/rule tables); only **subsequent** runs hit the
+  `orgs_ready` fast path and return silently. Earlier notes saying the
+  migrated-DB bootstrap "early-returns silently" described only the second
+  and later runs, and the fill NOTICEs on a first run are the fill branch
+  working, not a stray debug table. Related nit fixed here: `validate_restore`
+  now says "Provide an app-id for the restored app." when `app_id` is
+  missing (was "app and creator are required"), and its test asserts on
+  "app-id".
+
+## Org bootstrap deadlock fix (2027-01-01)
+
+Review finding 1: concurrent cold opens of a pre-org (or upstream-migrated)
+database deadlocked with SQLSTATE 40P01. Mechanism: each bootstrapper's
+readiness probes read `apps` before queuing on the bootstrap advisory lock
+(`pg_advisory_xact_lock(742019385113)`), so every waiter already held
+`AccessShareLock` on `apps`; the fill branch then held the advisory lock and
+requested `AccessExclusiveLock` on `apps` for two unconditional
+`ALTER TABLE apps` statements (`ADD COLUMN IF NOT EXISTS org_id`,
+`creator_id DROP NOT NULL`) — PostgreSQL takes `AccessExclusiveLock` even
+for a no-op `IF NOT EXISTS`/already-nullable ALTER — closing a cycle with
+every queued waiter (40P01, "deadlock detected").
+
+Fix in `storage_schema.blood`, both halves needed:
+
+1. Both `catalog_ready` computations (the pre-lock fast-path twin and the
+   under-lock re-check twin) are now gated on `base_ready AND orgs_ready`.
+   While org relations are missing — exactly when the fill branch still
+   needs the ALTERs — a bootstrapper reads only catalogs before queueing on
+   the advisory lock and holds no user-table locks; once `orgs_ready` holds,
+   no ALTER is ever needed again (see 2), so the readiness data-reads cannot
+   participate in a cycle. Cycle-freedom: pre-lock data reads now happen
+   only when the guards below make the ALTERs no-ops.
+2. The two `ALTER TABLE apps` statements are catalog-guarded
+   (`information_schema.columns` checks for `org_id` presence and
+   `creator_id` nullability), so already-shaped databases (upstream
+   migration 79 replayed, or a previous fill) never re-request
+   `AccessExclusiveLock` on `apps` at all. The real upgrades still run, at
+   most once, under the advisory lock while every other bootstrapper queues
+   lock-free.
+
+The refusal checks for incompatible org relations run unchanged before the
+fill branch, so the guards cannot bypass them.
+
+Regression coverage in `migrations_compat_tests.blood` (both
+`@tag("postgres")`, deterministic, self-cleaning — per-run disposable
+fixture databases dropped `WITH (FORCE)`, temp SQL removed at scope exit):
+six concurrent cold bootstrappers per test run the real `BOOTSTRAP_SQL`
+through `psql` children (`std.sys.run_batch`) — the exact statement
+`Storage.open` sends — against (a) an already-shaped org database whose fill
+branch still runs (`blood_file_blobs` dropped after seeding; guarded ALTERs
+would be no-ops) and (b) a genuinely pre-org database (org relations
+stripped, `apps.creator_id` restored to `NOT NULL`, so both ALTERs are
+genuinely needed under the race). Every child must exit 0 with no 40P01 in
+its stderr, and SQL probes must show the fill/upgrade completed with the
+system catalog app and its creator preserved. Old head
+`252701870157fa4d963f94ec6b214f9ced5062ad` fails both tests (raw-`psql`
+reproduction there: 5/6 and 3/4 concurrent children die with
+`ERROR: 40P01: deadlock detected`, serial runs pass — matches the review's
+attribution matrix); the fixed head passes both.
+
+Verification of the fix (all uncached, `BLOOD_NO_VERDICT_CACHE=1`, port
+8950, gate DBs `instant_blood_gate_orgfix_{test,mig_test}`): full gate
+`picked=156 executed=156 passed=156 failed=0 skipped=0 refused=0` (154
+prior + the 2 new tests) with live and restart integration ok; repo-wide
+native postgres sweep `picked=71 executed=71 passed=71 failed=0`; the two
+new tests pass 4 repeat storm runs plus a `BLOOD_JOBS=1` serial control
+(2/2 each; every execution spawns 6 concurrent cold bootstrappers); release
+binary 2,879,424 bytes, sha256 `9c761fd9429981a121904f692f004ed6534d6728c
+2244f15d2a5cd5dcfc23a93`. Gate DBs and fixture databases are dropped
+`WITH (FORCE)` after the runs.
 
 ## Queued follow-up pieces
 
