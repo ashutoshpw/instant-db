@@ -10,6 +10,12 @@ namespace instant_blood
 // `80_org-invites.up.sql`. They are created in the fresh-bootstrap DDL and,
 // for compatible databases bootstrapped before this slice, added in place
 // alongside the other Blood-owned additions (idempotently, no data changes).
+// Dashboard auth relations (instant_user_refresh_tokens,
+// instant_user_magic_codes) mirror upstream `01_bootstrap.up.sql` and follow
+// the same pattern: upstream-migrated databases already carry them, so the
+// fill branch only adds them when missing and the readiness probe accepts
+// both the upstream and the Blood column shape (naive `timestamp` vs
+// `timestamptz` created_at; both NOT NULL DEFAULT now()).
 // Later upstream org migrations are deliberately NOT mirrored here:
 // - 82_org_subscriptions: billing columns (orgs.billing_email/subscription_id)
 //   and the instant_subscriptions tables are not applicable — Blood has no
@@ -82,12 +88,18 @@ pub const SYSTEM_MAGIC_CODES_EMAIL_IDENT: str = "96653231-03ff-ffff-60b4-46010bf
 // after this many minutes.
 pub const MAGIC_CODE_EXPIRY_MINUTES: i64 = 1440
 
+// Dashboard magic codes expire after 10 minutes (upstream
+// instant-user-magic-code-model/expired?), unlike the 1440-minute app
+// default above.
+pub const DASH_MAGIC_CODE_EXPIRY_MINUTES: i64 = 10
+
 pub const BOOTSTRAP_SQL: str = r#"
 DO $blood_bootstrap$
 DECLARE base_ready boolean;
         blobs_ready boolean;
         rules_ready boolean;
         orgs_ready boolean;
+        dash_ready boolean;
         catalog_ready boolean;
         relation_count integer;
 BEGIN
@@ -258,7 +270,29 @@ BEGIN
   ELSE
     catalog_ready := false;
   END IF;
-  IF base_ready AND catalog_ready AND blobs_ready AND rules_ready AND orgs_ready THEN
+  -- Dashboard readiness is catalog-only (to_regclass/information_schema/
+  -- pg_constraint): safe to read before the bootstrap advisory lock. The
+  -- probe pins every column except created_at's type, which is deliberately
+  -- not pinned: upstream migration 01 creates it as naive `timestamp`, Blood
+  -- as `timestamptz` (both NOT NULL DEFAULT now()); both shapes must pass.
+  SELECT
+    to_regclass('instant_user_refresh_tokens') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_refresh_tokens' AND column_name IN ('id','user_id','created_at'))=3
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_refresh_tokens' AND column_name='id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_refresh_tokens' AND column_name='user_id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_refresh_tokens' AND column_name='created_at' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('instant_user_refresh_tokens') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (id)%')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('instant_user_refresh_tokens') AND contype='f' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (user_id) REFERENCES instant_users(id) ON DELETE CASCADE%')
+    AND to_regclass('instant_user_magic_codes') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name IN ('id','code','user_id','created_at'))=4
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name='id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name='code' AND udt_name='text' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name='user_id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name='created_at' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('instant_user_magic_codes') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (id)%')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('instant_user_magic_codes') AND contype='f' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (user_id) REFERENCES instant_users(id) ON DELETE CASCADE%')
+  INTO dash_ready;
+  IF base_ready AND catalog_ready AND blobs_ready AND rules_ready AND orgs_ready AND dash_ready THEN
     RETURN;
   END IF;
   PERFORM pg_advisory_xact_lock(742019385113);
@@ -429,7 +463,26 @@ BEGIN
   ELSE
     catalog_ready := false;
   END IF;
-  IF base_ready AND catalog_ready AND blobs_ready AND rules_ready AND orgs_ready THEN
+  -- Dashboard readiness, second (post-lock) site: identical catalog-only
+  -- probe; see the first site for the created_at-type rationale.
+  SELECT
+    to_regclass('instant_user_refresh_tokens') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_refresh_tokens' AND column_name IN ('id','user_id','created_at'))=3
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_refresh_tokens' AND column_name='id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_refresh_tokens' AND column_name='user_id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_refresh_tokens' AND column_name='created_at' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('instant_user_refresh_tokens') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (id)%')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('instant_user_refresh_tokens') AND contype='f' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (user_id) REFERENCES instant_users(id) ON DELETE CASCADE%')
+    AND to_regclass('instant_user_magic_codes') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name IN ('id','code','user_id','created_at'))=4
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name='id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name='code' AND udt_name='text' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name='user_id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='instant_user_magic_codes' AND column_name='created_at' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('instant_user_magic_codes') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (id)%')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('instant_user_magic_codes') AND contype='f' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (user_id) REFERENCES instant_users(id) ON DELETE CASCADE%')
+  INTO dash_ready;
+  IF base_ready AND catalog_ready AND blobs_ready AND rules_ready AND orgs_ready AND dash_ready THEN
     RETURN;
   END IF;
   IF base_ready THEN
@@ -441,6 +494,9 @@ BEGIN
     END IF;
     IF to_regclass('orgs') IS NOT NULL AND NOT orgs_ready THEN
       RAISE EXCEPTION 'unsupported database schema: org relations have an incompatible definition';
+    END IF;
+    IF (to_regclass('instant_user_refresh_tokens') IS NOT NULL OR to_regclass('instant_user_magic_codes') IS NOT NULL) AND NOT dash_ready THEN
+      RAISE EXCEPTION 'unsupported database schema: dashboard auth relations have an incompatible definition';
     END IF;
     IF EXISTS (
       SELECT 1 FROM pg_class c
@@ -590,6 +646,21 @@ BEGIN
       sent_at timestamptz DEFAULT now(),
       UNIQUE (org_id, invitee_email)
     );
+    -- Dashboard auth relations (upstream 01_bootstrap.up.sql shapes). On
+    -- upstream-migrated databases these CREATEs no-op against the upstream
+    -- tables; on Blood-owned databases they create the same relations with
+    -- timestamptz created_at. Never backfills or alters pre-existing rows.
+    CREATE TABLE IF NOT EXISTS instant_user_refresh_tokens(
+      id uuid PRIMARY KEY,
+      user_id uuid NOT NULL REFERENCES instant_users(id) ON DELETE CASCADE,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS instant_user_magic_codes(
+      id uuid PRIMARY KEY,
+      code text NOT NULL,
+      user_id uuid NOT NULL REFERENCES instant_users(id) ON DELETE CASCADE,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
     -- Catalog-guarded so already-shaped databases (upstream migration 79 ran,
     -- or a previous fill) never re-request AccessExclusiveLock on `apps` for
     -- a no-op ALTER. The real upgrades still run, at most once, under the
@@ -660,6 +731,18 @@ BEGIN
   EXECUTE $blood_bootstrap_ddl$
 CREATE TABLE instant_users(id uuid PRIMARY KEY, email text NOT NULL UNIQUE, created_at timestamptz DEFAULT now());
 INSERT INTO instant_users(id,email) VALUES('e1111111-1111-1111-1111-111111111ca7','system-catalog-user@instantdb.com') ON CONFLICT DO NOTHING;
+-- Dashboard auth relations, upstream 01_bootstrap.up.sql shapes (fresh path).
+CREATE TABLE instant_user_refresh_tokens(
+  id uuid PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES instant_users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE instant_user_magic_codes(
+  id uuid PRIMARY KEY,
+  code text NOT NULL,
+  user_id uuid NOT NULL REFERENCES instant_users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE orgs(
   id uuid PRIMARY KEY,
   title text NOT NULL CHECK (length(title) <= 140),
