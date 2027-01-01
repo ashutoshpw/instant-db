@@ -50,9 +50,13 @@ self-origin suppression) and `scaling_tests.blood` (+254: one focused
 (port 8913); independent exact-head full gate passed 120/120, exit 0, with
 fresh dropped/recreated DBs (`instant_blood_scaling_test`/`_mig_test`, port
 8913); integration, TLS, and restart blocks green. Diff touches only the two
-new files. Evidence comment posted on PR #25; exact-head review delegate
-pinned to `1a5d47ef` launched. Rooms/presence cross-process replication
-remains deferred to Task B.
+new files. Evidence comment posted on PR #25. Exact-head review delegate
+`65f79ac1` returned **APPROVE** at `1a5d47ef` (0 blockers); verdict comment
+posted on PR #25 (`issuecomment-8280298390`). Non-blocking follow-ups for the
+wiring slice: fan-out is not yet wired to live server commits (`server.blood`
+still calls in-process `broadcast_refresh` only), `NotifyConn` has no
+reconnect, and duplicate `INSTANT_BLOOD_PROCESS_ID` silently suppresses
+refreshes. Rooms/presence cross-process replication remains deferred to Task B.
 
 #26 streams lane (2026-01-01): `ff6a169a` on `feat/blood-streams` carries the
 bounded StreamStore lifecycle (`streams.blood`), full protocol wiring
