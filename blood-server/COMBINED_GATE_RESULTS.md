@@ -738,3 +738,28 @@ migrations + seeded app/token, port 8940):
   integration + restart ok. PR #28 comment `issuecomment-8284446465`.
 - PR #28 now carries the integrated `40a82439` expiry correction. Not merged;
   merge decision remains with the user.
+
+### Connected-RSS diagnosis fixture (read-only, completed 15:34 UTC; owner `rss-diagnosis-20270101-1519`)
+
+- Fixture: `/tmp/opencode/rss-fixture/rss-2027-01-01T15-33-47-results.json`
+  (+ `-run.log`), binary `/tmp/opencode/instant-blood-celauth-40a82439`
+  (from `40a82439`), fresh DB `instant_blood_gate_rss_test`, port 8935, no repo
+  edits; teardown killed server, dropped DB, port free.
+- Staged `/proc` VmRSS (MiB, cumulative N=1 / 8 / 24 / 48):
+  - a boot idle (N=0): 3.74
+  - b raw TCP accept only: ~0 marginal (fresh accepts never added RSS; batch
+    values carry prior-batch carry-over)
+  - c WS upgraded, 0 frames, 5s settle: 6.04 / 38.04 / 143.95 / 465.07
+    (~3.8 MiB/conn average, noisy 0.9-7.7, no clean ~8 MiB step)
+  - d first small frame (init -> init-ok): 22.06 / 102.19 / 337.44 / 676.14
+    (marginal 8.8-16.0 MiB/conn — dominant cost)
+  - e +20 small msgs/socket: 22.06 / 139.32 / 412.99 / 783.29
+  - f 64 KiB -> 1 MiB frame/socket: 22.06 / 129.78 / 372.77 / 821.44 (net
+    <=2.3 MiB/conn, mostly allocator churn)
+  - g all closed + 10s: 175.35 retained (not back to boot)
+- **Verdict: 8 MiB `WS_FRAME_MAX` + 64 KiB pre-decode allowance hypothesis
+  REJECTED.** Growth is per-session runtime initialized at first frame
+  (init/session setup plus traffic), ~17.0 MiB/conn matches the isolation
+  run's 16.7 MiB/conn. No memory pass claimed; bounded remediation slice to be
+  named (session init machinery, not the buffer allowance). Rooms/presence
+  fan-out, schema/indexing, final load/isolation remain open.
