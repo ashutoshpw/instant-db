@@ -28,6 +28,36 @@ priv const HTTP_HEAD_MAX: u64 = 65536
 // pre-decode buffering additionally stops at WS_FRAME_MAX + HTTP_HEAD_MAX.
 priv const WS_FRAME_MAX: u64 = 8 * 1024 * 1024
 
+// Per-call recv chunk bound. The runtime allocator does not hand freed pages
+// back to the OS, so every byte a buffer reserves becomes resident RSS. A
+// single recv with a multi-megabyte allowance used to materialize an
+// allowance-sized buffer reservation on the first frame of every connection
+// (~8 MiB per upgraded socket, then copied again by the reaper's per-cycle
+// Conn clone); chunking the same bounded read keeps reservations at this
+// chunk size without changing how many bytes each read may admit.
+priv const RECV_CHUNK_MAX: u64 = 65536
+
+// Appends up to `allowance` bytes from `fd` into `buf`, one RECV_CHUNK_MAX
+// slice at a time. The bound semantics of a single recv_upto call are
+// preserved: at most `allowance` bytes are admitted in total, a short read
+// ends the call (the next poll event continues), and EOF still surfaces as
+// a zero-length first read.
+priv fn recv_upto_bounded(fd: std.os.Fd, mut buf: std.bytes.Bytes, allowance: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let total: u64 = 0
+    let scratch = std.bytes.Bytes.new()
+    while total < allowance {
+        let remaining = allowance - total
+        let chunk = if remaining > RECV_CHUNK_MAX { RECV_CHUNK_MAX } else { remaining }
+        let n = std.sys.Net.recv_upto(fd, mut scratch, chunk)?
+        if n == 0 { break }
+        buf.push_bytes(scratch.view_of())
+        total += n
+        scratch.clear()
+        if n < chunk { break }
+    }
+    total
+}
+
 priv fn http_body_cap() -> u64 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
     let raw = match std.sys.Env.var("INSTANT_BLOOD_MAX_HTTP_BODY_BYTES") {
         .None => return HTTP_BODY_DEFAULT_MAX,
@@ -263,7 +293,7 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
         let allowance = head_bound + 4 - conns[idx].inbuf.len()
         let fd = std.os.from_raw(conns[idx].raw)
         let n = try {
-            std.sys.Net.recv_upto(fd, mut conns[idx].inbuf, allowance)?
+            recv_upto_bounded(fd, mut conns[idx].inbuf, allowance)?
         } catch {
             std.sys.IoError { kind, .. } => {
                 let _ = std.os.into_raw(move fd)
@@ -288,7 +318,7 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
         let allowance = ws_bound - conns[idx].inbuf.len()
         let fd = std.os.from_raw(conns[idx].raw)
         let n = try {
-            std.sys.Net.recv_upto(fd, mut conns[idx].inbuf, allowance)?
+            recv_upto_bounded(fd, mut conns[idx].inbuf, allowance)?
         } catch {
             std.sys.IoError { kind, .. } => {
                 let _ = std.os.into_raw(move fd)
@@ -883,6 +913,16 @@ priv fn cleanup_closed_rooms(mut store: Store, mut conns: Vec<Conn>, idx: u64) {
     }
 }
 
+priv fn has_reapable_conn(conns: [Conn]) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < conns.len() {
+        if conns[i].closed && conns[i].outbuf.len() == 0 { found = true }
+        i += 1
+    }
+    found
+}
+
 priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>) needs { std.os.Libc, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
     let c: u64 = 0
     while c < conns.len() {
@@ -898,6 +938,11 @@ priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: 
         }
         i += 1
     }
+    // Reap only when a connection actually closed: the rebuild below clones
+    // every live Conn (the runtime allocator never returns freed pages, so
+    // the churn lands in RSS), and when nothing closed the rebuilt list is
+    // identical to the existing one.
+    if !has_reapable_conn(conns.view_of()) { return }
     let kept: Vec<Conn> = []
     let j: u64 = 0
     while j < conns.len() {
