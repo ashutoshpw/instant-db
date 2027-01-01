@@ -2877,3 +2877,89 @@ migrations + seeded app/token, port 8940):
 - Ledger was `f2539937` (verified on origin) at checkpoint; this section and
   ACK will follow in the next ledger commit. Owners unchanged; no cadence,
   landing, deployment, compiler or schedule action.
+
+### 21:49 UTC — supervisor checkpoint 21:49 observed; fixture follow-up COMPLETE PASS — cleanup gate closure recorded; compose-auth-slice4 owner dispatched
+
+- **Isolation fixture follow-up `516a0dd9` COMPLETE — PASS at exact published
+  binaries (report `/tmp/opencode/isolation-fixture-followup-20270101/report.md`,
+  13,670 B).** Original fixture `/tmp/opencode/isolation-fixture/run.mjs`
+  untouched (sha256 before/after `52032bfea548cf256b465c2d38d7bde300458d850dcd0f074654c1578006ad05`,
+  mtime unchanged, no new files in shared fixture dir). Copy
+  `run-followup.mjs` redirects `outDir` to evidence dir; diff
+  (`copy-vs-original.diff`, 109 `+/-` lines): `outDir` redirect, global
+  `globalThis.fetch` wrap adding `Connection: close` per probe, read-only
+  `/proc` diagnostics before the cleanup check, and one
+  `await cUnknown.close().catch(() => {})` after the unknown-app probe.
+  `CFG` constants (`loadSeconds:65`, `wsPerApp:24`, `httpTxWorkers:3`,
+  `cleanupWaitMs:4000`, `watchdogMs:170_000`) and the cleanup line
+  (`est <= 1`, `established=${est} (allowing <=1 for in-flight health probes)`)
+  byte-identical; 68 sorted check IDs identical; no product/stock-SDK edit.
+  - Two fixture-owned leak sources identified: (a) pooled undici keep-alive
+    HTTP socket (verifier diagnosis) — eliminated by per-request
+    `Connection: close`; (b) abandoned `cUnknown` unknown-app WebSocket probe
+    never closed by the fixture (new finding, attributed anchor attempt 3:
+    fixture fd=23 ↔ server pid 3846978 fd=7, all 48 load sessions closed) —
+    eliminated by closing the probe.
+  - Final runs sequential, one server, `timeout 420`, binaries by sha256 never
+    rebuilt (before/after identical; `binary-sha256-*.txt`), fresh timestamped
+    DB per run `instant_blood_gate_isofix_*`:
+    - anchor `527c8d98` (sha `9b64e414…`, port 8967, DB `…isofix_1798839629001`,
+      pid 3988615): **68/68**, exit 0, `load.conn.cleanup` PASS
+      `established=0`, errors 0, txCount 762, surfaces 16/16/11/10/4/11, RSS
+      bootIdle 2.6 → peak/end 5.0 MiB, duration 86.4s, full reconnect +
+      postchecks PASS.
+    - candidate `848a6c15` run 1 (sha `abf657d8…`, port 8968, DB `…isofix_1798839725757`,
+      pid 4083669): **68/68**, exit 0, `established=0`, errors 0, tx 762,
+      RSS 2.7 → 5.0 → 5.0, 86.4s, reconnect + postchecks PASS.
+    - candidate `848a6c15` run 2 (port 8969, DB `…isofix_1798839821098`, pid
+      4164171): **68/68**, exit 0, `established=0`, errors 0, tx 762,
+      RSS 2.7 → 5.0 → 5.0, full reconnect + postchecks PASS.
+    - optional anchor-record `daec073c` (sha `6aa6ab3e…`, port 8967, DB
+      `…isofix_1798839915814`, pid 55646): **68/68**, exit 0, `established=0`,
+      tx 765, RSS 4.2 → 5.2 → 5.2. Recorded only; `daec073c` remains excluded
+      from candidate and is NOT eligible on stock SDK.
+  - Preserved intermediate failures: attempt 1 (raw fd-close, retired) 65
+    checks, exit 1, `FATAL ws open timeout (fresh-A)` (pool zombie); attempt 2
+    (`Connection: close` only) 68 checks, 67/68, `established=2`; attempt 3
+    (+ diagnostics) 67/68, pair attributed to `cUnknown`. Raw original
+    67/68 ×3 from verifier `711c1dff` preserved in ledger.
+  - Caveat recorded: per-request `Connection: close` changes HTTP transport
+    during load versus the normal keep-alive fixture; this is NOT a new
+    persistent keep-alive performance gate. Teardown: own DBs dropped
+    (`%isofix%` count 0), ports 8967–8969 free, 0 processes running the three
+    binaries, only own recorded PIDs stopped, no pkill.
+- **Scoped cleanup gap CLOSED for candidate `848a6c15`**: unchanged
+  `load.conn.cleanup` (`est <= 1`) passes on anchor and candidate (twice) on
+  fresh isolated lanes with complete reconnect/postchecks, fixture copy
+  purely fixture-side (connection hygiene + read-only diagnostics), thresholds
+  and stock SDK untouched. Final-candidate acceptance/merge still gated on
+  Ashutosh's merge approval; no PR merged, `daec073c` untouched/excluded.
+- **Slice 5a `79a4a0a2` interim:** focused PG file run passed 10/10, compiles;
+  broader 170-test run 168/170 with `schema_ops_postgres_index_job_resumes_and_backfills`
+  failing at `storage_tx_tests.blood:1391` and two restore assertions
+  `2650 != 2855` (`restore_tests.blood:229`, `migrations_compat_tests.blood:183`).
+  Supervisor guidance relayed: preserve failing receipts; independently compare
+  persisted triple counts, snapshot/read filtering, restore behavior before
+  changing expectations; hide indexing placeholders without losing existing
+  data. Live smoke server pid 26606 on 8966 recorded (owner's own).
+- **D1 `0cbafb27` interim:** local edits `auth.blood` +564, `server.blood` +181,
+  `storage_schema.blood` +87 (3 files, +822/−10); preparing hermetic/native
+  tests; no build/head yet; evidence dir empty.
+- **New ownership: compose-auth-slice4 writer `0fef158d-99a3-4b90-9f91-f7789667d9a1`**
+  dispatched 21:50 UTC (implementation, shared) per supervisor guidance to
+  compose bounded slice 4 onto `848a6c15`: worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-compose-auth-slice4`,
+  branch `feat/blood-compose-auth-slice4` created at `848a6c15` (tracks
+  `origin/feat/blood-compose-auth-delivery`, clean); evidence
+  `/tmp/opencode/compose-auth-slice4-20270101/`; owns ports 8970–8972 and DBs
+  `instant_blood_gate_composeauthslice4_*` disjoint from D1 lanes in its own
+  worktree (D1 overlaps `auth.blood`/`server.blood`/`storage_schema.blood`, to
+  be checked before layering D1 later). Brief: `--no-ff` merge `7d339e08`
+  (expected clean tree `57516272`, slice-4 delta 4 files +398), keep `daec073c`
+  out, build release binary, full gate (expect 179), native PG sweep (expect
+  81), restart.mjs, slice-4 PG tests over Postgres, stock compare-magic
+  harness (29/30 sole delta idx 13, own `BLOOD_MAGIC_MAIL_DIR`), teardown,
+  commit+push branch, no PR.
+- Ledger was `ab7eeecc` at checkpoint; this section and the 21:49 ACK follow
+  in the next ledger commit. No PR merged, no landing, no deployment, no
+  compiler/schedule action; cadence 15m.
