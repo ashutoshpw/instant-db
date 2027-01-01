@@ -3118,3 +3118,43 @@ migrations + seeded app/token, port 8940):
 - Lane fences unchanged and currently all free: slice-5a 8966; fixture
   8967–8969; D1 8970–8972; compose-auth-slice4 8973–8975; verifier lane
   8976–8980. No active delegated children at 22:16 UTC.
+
+### 22:21 UTC — Coordinator status: 22:19 checkpoint ACK; dashboard D1 `5615d2bf` published (no PR); independent review pending
+
+- **ACK 22:19 UTC supervisor checkpoint** (delivered 22:18:47 UTC): received
+  and acted on. Baselines `66360a5f` (composed stock) and `848a6c15`
+  (compose-auth delivery) retained; 29/30 evidence and raw 67/68 isolation
+  receipts preserved; slices 5b–8 stay serial behind slice 5a; D2–D4 remain
+  dependent; delegate capacity block is genuine and no fallback/duplicate
+  owners were registered. No merge, PR, deploy, compiler, landing, or schedule
+  action.
+
+- **Dashboard D1 published to `origin/feat/blood-dash-auth-session` at
+  `5615d2bf88a63c5baf4ec79eba7e6a12e036ccb0` (no PR, no merge).** Prior
+  clean-head/receipt check re-confirmed: worktree clean at `5615d2bf`
+  (`f50be453` schema, `bd1fad5f` routes, `5615d2bf` docs; delta vs `848a6c15`
+  7 files +1378/−10); receipts `gate-test.log` 179/179, `sweep-native.log`
+  80/80, `gate-restart.log` persistence ok, `stock-dash-d1.json` 30 rows
+  `failed:false` / 12 `ok:false` / sole unexpected row idx 3 / idx 13
+  `hasCode:false`, smoke logs, teardown DB count 0 and lane ports free; clean
+  head rebuild of `5615d2bf` into `/tmp/opencode/dash-d1-20270101/instant-rebuild-d1-xx`
+  = 2,990,208 B sha256
+  `65957c7760a60a796d21a37bcf02fe3f1db0844814a8a8d58c12f6bc31d39dcd`,
+  identical to the report's gate-internal build sha (`-o` path-dependent);
+  preserved release binary `instant-blood-dash-d1` is 3,065,088 B sha
+  `1fe6db4f892f7f63de908749577d1d8025f0c101436c8002a07cc286b44c0806`
+  (independent verifier must confirm source equivalence rather than expect one
+  release hash). Coordinator canonical `integration/live.mjs` addendum
+  (`/tmp/opencode/dash-d1-20270101/livecanon-addendum.md`) remains the
+  authoritative live result and supersedes the report body's `live.mjs`
+  "PRE-EXISTING FAIL" row. Remote head verified via `git ls-remote`;
+  worktree clean and tracking `origin/feat/blood-dash-auth-session`. D1 is now
+  **published and awaiting independent exact-head review**; D2–D4 remain
+  unowned/dependent.
+
+- **Delegate capacity block continues (provider 429).** No active delegated
+  children at 22:21 UTC: slice-5a continuation, `3080fd54` independent
+  verifier, and D1 independent verifier all wait for capacity; same
+  `aistack/coding-go` target and one owner per assignment once available. Lane
+  fences unchanged and free: slice-5a 8966; fixture 8967–8969; D1 8970–8972;
+  compose-auth-slice4 8973–8975; verifier lane 8976–8980.
