@@ -1243,3 +1243,204 @@ test "add_attr_rejects_forward_equal_reverse_ident_pair" {
     }
     assert db.tx_id == 1
 }
+
+// ---- phase3 schema-ops slice 4: commit-time required validation ----
+
+// Seed for the required-validation tests: gtitle (one) and gtags (many) are
+// required; g1 and g2 satisfy every requirement (g1 holds two tag values so
+// a retract can leave one behind).
+fn required_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i0","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","title"],"unique?":false,"index?":false,"required?":true}],
+        ["add-attr", {"id":"gtags","value-type":"blob","cardinality":"many","forward-identity":["i2","goals","tags"],"unique?":false,"index?":false,"required?":true}],
+        ["add-triple", "g1", "gid", "g1"],
+        ["add-triple", "g1", "gtitle", "ship"],
+        ["add-triple", "g1", "gtags", "a"],
+        ["add-triple", "g1", "gtags", "b"],
+        ["add-triple", "g2", "gid", "g2"],
+        ["add-triple", "g2", "gtitle", "launch"],
+        ["add-triple", "g2", "gtags", "a2"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
+test "required_validation_rejects_retract_last_value_at_commit" {
+    let db = required_seed_db()?
+    // Retracting g1's last title applies every step but fails at commit:
+    // g1 is still alive (gid, tags) and required gtitle is unsatisfied.
+    let steps = tx_json(r#"[["retract-triple","g1","gtitle","ship"]]"#)
+    let next = db.clone()
+    let err = try {
+        apply_tx_steps(mut next, steps, 2)?
+        ""
+    } catch {
+        ModelError.RequiredAttr { attr_id, entity_id } => "${attr_id}/${entity_id}"
+        _ => "unexpected error"
+    }
+    assert err == "gtitle/g1"
+    // The tx is discarded: no tx_id bump, the attr stays live and required.
+    assert db.tx_id == 1
+    let a = db.attr("gtitle")?
+    assert a.required
+    // Retracting one of two many-cardinality values still commits.
+    let ok = tx_json(r#"[["retract-triple","g1","gtags","b"]]"#)
+    apply_tx_steps(mut db, ok, 3)?
+    assert db.tx_id == 2
+}
+
+test "required_validation_allows_delete_entity" {
+    let db = required_seed_db()?
+    // Deleting a whole entity is exempt: its required triples leave with it.
+    let steps = tx_json(r#"[["delete-entity","g1"]]"#)
+    apply_tx_steps(mut db, steps, 2)?
+    assert db.tx_id == 2
+    // g2 still satisfies everything; a later violation names g2.
+    let bad = tx_json(r#"[["retract-triple","g2","gtitle","launch"]]"#)
+    let err = try {
+        apply_tx_steps(mut db, bad, 3)?
+        ""
+    } catch {
+        ModelError.RequiredAttr { attr_id, entity_id } => "${attr_id}/${entity_id}"
+        _ => "unexpected error"
+    }
+    assert err == "gtitle/g2"
+    assert db.tx_id == 2
+}
+
+// Seed for the update-attr test: nothing is required yet; g1 is complete,
+// g3 has only an id, so making gtitle required must fail until backfilled.
+fn required_update_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i0","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","title"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"gstatus","value-type":"blob","cardinality":"one","forward-identity":["i3","goals","status"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gid", "g1"],
+        ["add-triple", "g1", "gtitle", "ship"],
+        ["add-triple", "g3", "gid", "g3"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
+test "required_validation_on_update_attr_required_checks_existing_entities" {
+    let db = required_update_seed_db()?
+    // Turning gtitle required fails at commit while g3 lacks a title
+    // (subsumes upstream attr-model validate-update-required!).
+    let req_title = tx_json(r#"[["update-attr", {"id":"gtitle","required?":true}]]"#)
+    let next = db.clone()
+    let err = try {
+        apply_tx_steps(mut next, req_title.clone(), 2)?
+        ""
+    } catch {
+        ModelError.RequiredAttr { attr_id, entity_id } => "${attr_id}/${entity_id}"
+        _ => "unexpected error"
+    }
+    assert err == "gtitle/g3"
+    assert db.tx_id == 1
+    // Backfill g3, then the same update commits.
+    let fix = tx_json(r#"[["add-triple","g3","gtitle","ready"]]"#)
+    apply_tx_steps(mut db, fix, 2)?
+    apply_tx_steps(mut db, req_title, 3)?
+    assert db.tx_id == 3
+    let a = db.attr("gtitle")?
+    assert a.required
+    // gstatus holds no values anywhere, but goals entities exist: requiring
+    // it fails naming the first entity without it, and the tx is discarded.
+    let req_status = tx_json(r#"[["update-attr", {"id":"gstatus","required?":true}]]"#)
+    let next2 = db.clone()
+    let err2 = try {
+        apply_tx_steps(mut next2, req_status, 4)?
+        ""
+    } catch {
+        ModelError.RequiredAttr { attr_id, entity_id } => "${attr_id}/${entity_id}"
+        _ => "unexpected error"
+    }
+    assert err2 == "gstatus/g1"
+    assert db.tx_id == 3
+}
+
+// Minimal seed for the null-triple / soft-delete test: gtitle is required,
+// g1 is complete, no other entities exist yet.
+fn required_null_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i0","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","title"],"unique?":false,"index?":false,"required?":true}],
+        ["add-triple", "g1", "gid", "g1"],
+        ["add-triple", "g1", "gtitle", "ship"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
+test "required_validation_ignores_null_triples_and_soft_deleted_attrs" {
+    let db = required_null_seed_db()?
+    // A null triple does not satisfy a requirement: g2 gets an id but its
+    // gtitle value stays the index-job null placeholder, so the commit fails.
+    let null_tx = tx_json(r#"[
+        ["add-triple", "g2", "gid", "g2"],
+        ["add-triple", "g2", "gtitle", null]
+    ]"#)
+    let next = db.clone()
+    let err = try {
+        apply_tx_steps(mut next, null_tx, 2)?
+        ""
+    } catch {
+        ModelError.RequiredAttr { attr_id, entity_id } => "${attr_id}/${entity_id}"
+        _ => "unexpected error"
+    }
+    assert err == "gtitle/g2"
+    assert db.tx_id == 1
+    // Deleting the attr clears the requirement even though g1 holds no
+    // other title: soft-deleted attrs are invisible to the commit scan.
+    let del = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, del, 3)?
+    assert db.tx_id == 2
+    // Re-adding the label as required must fail on g1: the tombstoned
+    // attr's preserved triple does not satisfy the new attr.
+    let readd = tx_json(r#"[["add-attr", {"id":"gtitle2","value-type":"blob","cardinality":"one","forward-identity":["i9","goals","title"],"unique?":false,"index?":false,"required?":true}]]"#)
+    let next2 = db.clone()
+    let err2 = try {
+        apply_tx_steps(mut next2, readd.clone(), 4)?
+        ""
+    } catch {
+        ModelError.RequiredAttr { attr_id, entity_id } => "${attr_id}/${entity_id}"
+        _ => "unexpected error"
+    }
+    assert err2 == "gtitle2/g1"
+    assert db.tx_id == 2
+    // Backfilling g1 in the SAME tx as the re-add commits: validation runs
+    // once at commit, after every step has applied.
+    let backfill = tx_json(r#"[
+        ["add-attr", {"id":"gtitle2","value-type":"blob","cardinality":"one","forward-identity":["i9","goals","title"],"unique?":false,"index?":false,"required?":true}],
+        ["add-triple", "g1", "gtitle2", "again"]
+    ]"#)
+    apply_tx_steps(mut db, backfill, 5)?
+    assert db.tx_id == 3
+}
+
+test "required_validation_rejects_reserved_attr_outside_catalog" {
+    // Migration 92's prevent_required_on_reserved_attrs rule: a user app
+    // cannot carry required=true on a reserved $... attr; the commit check
+    // rejects it and the tx is discarded. Shared catalog attrs are excluded
+    // by their well-known ids, so the rule never fires for them.
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[["add-attr", {"id":"u1","value-type":"blob","cardinality":"one","forward-identity":["u0","$users","nickname"],"unique?":false,"index?":false,"required?":true}]]"#)
+    let err = try {
+        apply_tx_steps(mut db, steps, 1)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err.contains("required_set_on_reserved_attrs")
+    assert db.tx_id == 0
+    // Without required the same attr commits normally.
+    let plain = tx_json(r#"[["add-attr", {"id":"u1","value-type":"blob","cardinality":"one","forward-identity":["u0","$users","nickname"],"unique?":false,"index?":false}]]"#)
+    apply_tx_steps(mut db, plain, 2)?
+    assert db.tx_id == 1
+}
