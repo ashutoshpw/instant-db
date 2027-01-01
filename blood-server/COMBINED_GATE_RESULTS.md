@@ -937,3 +937,54 @@ migrations + seeded app/token, port 8940):
   coordinator).
 - Composed candidate `8c09e53b` is now independently verified end-to-end;
   `318cde48` remains preserved as the prior approved guest-CEL evidence.
+
+### 17:15 UTC checkpoint — session-RSS remediation complete `a2d074ee`; rooms/presence fan-out contract + #23 schema/indexing slice 1 launched
+
+- `session-rss-20270101-1634` (child thread
+  `...delegate-task%3Asession-rss-20270101-1634`, `feat/blood-session-rss`):
+  COMPLETE. Published head `a2d074eefae01ec896e84f759465b0ee0b7e5ba2` ==
+  `origin/feat/blood-session-rss`, worktree clean, diff vs `318cde48` =
+  `server.blood` (+49) and `server_storage_tests.blood` (+175, one
+  `@tag("postgres")` test "postgres live ws first frame spanning multiple recv
+  chunks still inits"); no wire/auth/CEL change.
+  - Gate (fresh `instant_blood_gate_sessionrss_{test,mig_test}`, port 8937,
+    `/tmp/opencode/sessionrss-gate.log`): exit 0,
+    `listed=0 picked=146 executed=146 passed=146 failed=0 skipped=0 refused=0`,
+    integration + restart ok. Release binary
+    `/tmp/opencode/instant-blood-sessionrss-a2d074ee`.
+  - Staged fixture same DB `instant_blood_gate_sessionrss_test` / port 8936:
+    baseline `318cde48` `/tmp/opencode/instant-blood-sessionrss-base`
+    (`rss-2027-01-01T16-40-49-results.json`): init at n=48 715.03 MiB, max
+    781.83 MiB, total 13.181 MiB/conn through 1 MiB traffic (marginal tcp
+    5.96 MiB/conn). After `a2d074ee` binary
+    (`rss-2027-01-01T17-12-44-results.json`): flat 4 MiB at init n=1→48,
+    `f2-large-1m` n=48 77.9 MiB peak, total 1.415 MiB/conn (only real 1 MiB
+    payload traffic), post-close 10/15 s 17.3 MiB; verdict string REJECTED
+    applies only to the obsolete eager-allowance hypothesis, dominant stage
+    now `tcp-accept` 0.866 MiB/conn. Residual: allocator retains peak high
+    water; real in-flight frame payload still scales bounded by existing
+    8 MiB `WS_FRAME_MAX` (pre-existing).
+  - Teardown: no instant-blood processes, gate/fixture/probe DBs dropped,
+    ports 8936/8937 free.
+- New launches this cycle (one writer each, isolated, `opencode` /
+  `aistack/coding-go`):
+  - `rooms-fanout-20270101-1715` (read-only contract/verification owner,
+    taskId `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3Ab38f85ec-84c7-4ddf-ad52-5141f22dbf1c`,
+    child thread `thread:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3Ab38f85ec-84c7-4ddf-ad52-5141f22dbf1c`):
+    cross-process rooms/presence fan-out slice-2 contract grounded in
+    `rooms.blood` (in main via PR #4, `9a39af75` ancestor of `7f90f41e`/`8c09e53b`)
+    and scaling slice 1 `bdf382d8`; outputs under
+    `/tmp/opencode/rooms-fanout-20270101-1715/`; no worktree edits, no ports
+    8936-8959.
+  - `schemaops-slice12-20270101-1715` (#23 schema/indexing implementation
+    owner, taskId `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A60d1d579-4acf-4664-bfb2-d21e69e7d4d6`,
+    child thread `thread:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A60d1d579-4acf-4664-bfb2-d21e69e7d4d6`):
+    first #23 owner; slices 1–2 (update-attr partial patch/type+cardinality
+    validation + soft delete-attr with `deletion_marked_at`/tombstones/index
+    exclusion) from contract PR #23 `ce8050c4`; fresh isolated worktree
+    `feat/blood-schema-ops` based on composed `8c09e53b` (has #13 admin
+    transact helpers; no active `transact.blood` writer; #13 writer inactive),
+    gate DBs `instant_blood_gate_schemaops_{test,mig_test}` port 8956 /
+    restart 8957.
+- Note: `feat/blood-aggregates-count` remains a verified duplicate of #12
+  `7f90f41e` (no unique work; worktree left intact).

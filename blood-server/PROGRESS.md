@@ -579,3 +579,21 @@ limit, and upload staging under `TMPDIR`.
   controls (i)–(viii) pass (port 8941), negative controls consistent (app-B
   token on app A 403 magic-code / 400 query is base behavior), teardown clean.
 - Still in flight: `session-rss-20270101-1634` on `feat/blood-session-rss`.
+
+### 17:15 UTC checkpoint — session-RSS fix `a2d074ee` complete; rooms-fanout contract + #23 slice-12 owner launched
+
+- `session-rss-20270101-1634` COMPLETE on `feat/blood-session-rss` head
+  `a2d074ee` (= origin, clean): chunked first-frame recv reservations +
+  reaper fast-path; gate 146/146 exit 0 (port 8937, new postgres test fired),
+  staged fixture same binary/DB: init-at-48 715.03→4 MiB, peak 781.83→77.9 MiB,
+  per-conn through 1 MiB traffic 13.181→1.415 MiB; teardown clean.
+- Launched `rooms-fanout-20270101-1715` (read-only slice-2 contract +
+  verification plan; no worktree edits) with full taskId
+  `...delegate-task%3Ab38f85ec-84c7-4ddf-ad52-5141f22dbf1c`.
+- Launched `schemaops-slice12-20270101-1715`, first #23 schema/indexing
+  implementation owner (slices 1–2 only; fresh isolated worktree
+  `feat/blood-schema-ops` from composed `8c09e53b`; gate port 8956/8957) with
+  full taskId `...delegate-task%3A60d1d579-4acf-4664-bfb2-d21e69e7d4d6`.
+- Open: dashboard routes (unowned); rooms/presence slice-2 implementation
+  (depends on contract output + #25 scaling base); #23 slices 3–8; #13/#14
+  landing + CEL PR await user merge approval; no production deployment.
