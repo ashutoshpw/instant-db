@@ -530,3 +530,32 @@ migrations + seeded app/token, port 8940):
   instructed to retain transport assertions and push only when gate green;
   independent re-review will be tied to the actual published SHA. Prior delta
   `8a093514` remains approved 124/124.
+
+### #13 admin-cap owner completion `57fd838d` (13:38 UTC)
+
+- `admin-cap-regression-20270101-1322` pushed `57fd838d` to
+  `origin/feat/blood-admin-api` (PR #13; commits `2fc60e09` fix(admin): enforce
+  shared HTTP body cap contract on admin routes, `57fd838d` test(admin): raw-TCP
+  body-cap framing matrix against the live server; delta `8a093514..57fd838d`
+  3 files +337/-57: `server.blood`, `admin_tests.blood`, `scripts/test.sh`;
+  hooks ran, clean, HEAD == origin).
+  - Framing checks before auth on all 5 admin POST routes: CL > cap -> 413 JSON
+    "Payload Too Large"; missing CL -> 411 "Length Required"; malformed/negative/
+    duplicate/conflicting CL -> 400 "Bad Request" (never first-match);
+    `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` default 1 MiB, ceiling 16 MiB, invalid
+    env -> stderr + exit 1; `#14` startup log line retained; pre-upgrade
+    buffering bounded at cap + 65_536 (+4), enforced both pre-read and on
+    incomplete-head dispatch (bound-flood 413 without needing EOF);
+    `queue_http`/`queue_http_json` canonical reason phrases
+    (400/401/403/404/411/413/500/503).
+  - `scripts/test.sh`: live server starts (rebuilt from tree) before `blood
+    test` so the raw-TCP postgres test exercises the real HTTP surface.
+  - Startup-error env test skipped as infeasible in-process (no spawn API in
+    Blood); manual stderr verification recorded.
+  - Owner gate: fresh DBs `instant_blood_gate_admincap_test`/`_mig_test`, port
+    8922, exit 0, **125/125 passed, 0 failed, 0 refused**, node live.mjs green.
+    Raw-socket sanity: bound-flood 413, huge-CL 413, no-CL 411, malformed/neg/
+    dup-same/dup-conf 400, small body reaches handler, health 200.
+- Independent exact-head re-review `review-pr13-57fd838d-20270101-1340` launched
+  against published `57fd838d` (read-only, fresh DBs, port 8922, raw cap probe +
+  full gate).
