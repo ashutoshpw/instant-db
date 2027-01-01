@@ -421,6 +421,7 @@ BEFORE UPDATE ON app_restore_jobs
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at_column();
 CREATE TABLE transactions(id BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
+CREATE TABLE app_admin_tokens(token uuid PRIMARY KEY, app_id uuid NOT NULL UNIQUE REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
 INSERT INTO apps(id,creator_id,title) VALUES('a1111111-1111-1111-1111-111111111ca7','e1111111-1111-1111-1111-111111111ca7','System catalog') ON CONFLICT DO NOTHING;
 INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,checked_data_type,on_delete,forward_ident,reverse_ident,etype,label,reverse_etype,reverse_label) VALUES
   ('96653230-13ff-ffff-a4b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-a4b4-81ffffffffff',NULL,'$users','id',NULL,NULL),

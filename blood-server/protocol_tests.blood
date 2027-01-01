@@ -79,7 +79,7 @@ fn prt_json(text: str) -> std.json.Value {
     std.json.Value.parse(text) ?? std.json.Value.Null
 }
 
-fn prt_expect_init_rejected(mut store: Store, mut session: Session, msg: str, raw_token: str, mut opt: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+fn prt_expect_init_rejected(mut store: Store, mut session: Session, msg: str, raw_token: str, mut opt: Option<Storage>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let result = handle_message_with_storage(mut store, mut session, msg, 10, mut opt)
     assert result.replies.len() == 1
     assert result.refresh_app.is_none()
@@ -116,124 +116,136 @@ fn prt_expect_init_rejected(mut store: Store, mut session: Session, msg: str, ra
 }
 
 test "init creates an app and returns attrs" {
-    let store = Store.new()
-    let session = Session.new("sess-1")
-    let result = handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
-    assert session.inited
-    assert result.replies.len() == 1
-    assert result.replies[0].contains("init-ok")
-    assert store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let session = Session.new("sess-1")
+        let result = handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+        assert session.inited
+        assert result.replies.len() == 1
+        assert result.replies[0].contains("init-ok")
+        assert store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    }
 }
 
 test "transact then query returns the written title" {
-    let store = Store.new()
-    let session = Session.new("sess-1")
-    handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
-    let tx = r#"{"op":"transact","client-event-id":"e2","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","ship"]]}"#
-    let tx_result = handle_message(mut store, mut session, tx, 2)
-    assert tx_result.replies[0].contains("transact-ok")
-    let q = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e3","q":{"goals":{}}}"#, 3)
-    assert q.replies[0].contains("add-query-ok")
-    assert q.replies[0].contains("ship")
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let session = Session.new("sess-1")
+        handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+        let tx = r#"{"op":"transact","client-event-id":"e2","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","ship"]]}"#
+        let tx_result = handle_message(mut store, mut session, tx, 2)
+        assert tx_result.replies[0].contains("transact-ok")
+        let q = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e3","q":{"goals":{}}}"#, 3)
+        assert q.replies[0].contains("add-query-ok")
+        assert q.replies[0].contains("ship")
+    }
 }
 
 test "refresh-ok includes subscribed query results" {
-    let store = Store.new()
-    let session = Session.new("sess-1")
-    handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
-    handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"goals":{}}}"#, 2)
-    let tx = r#"{"op":"transact","client-event-id":"e3","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","live"]]}"#
-    handle_message(mut store, mut session, tx, 3)
-    let refresh = refresh_messages(store, session)
-    assert refresh.len() == 1
-    assert refresh[0].contains("refresh-ok")
-    assert refresh[0].contains("live")
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let session = Session.new("sess-1")
+        handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+        handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"goals":{}}}"#, 2)
+        let tx = r#"{"op":"transact","client-event-id":"e3","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","live"]]}"#
+        handle_message(mut store, mut session, tx, 3)
+        let refresh = refresh_messages(store, session)
+        assert refresh.len() == 1
+        assert refresh[0].contains("refresh-ok")
+        assert refresh[0].contains("live")
+    }
 }
 
 test "init without token emits null user and non-admin auth payload" {
-    let store = Store.new()
-    let session = Session.new("sess-anon")
-    let app_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-    let msg = r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#
-    let result = handle_message(mut store, mut session, msg, 1)
-    assert result.replies.len() == 1
-    assert result.refresh_app.is_none()
-    assert session.inited
-    assert session.app_id == app_id
-    assert session.user.is_none()
-    assert !session.admin
-    assert !result.replies[0].contains("refresh_token")
-    assert !result.replies[0].contains("refresh-token")
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let session = Session.new("sess-anon")
+        let app_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        let msg = r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#
+        let result = handle_message(mut store, mut session, msg, 1)
+        assert result.replies.len() == 1
+        assert result.refresh_app.is_none()
+        assert session.inited
+        assert session.app_id == app_id
+        assert session.user.is_none()
+        assert !session.admin
+        assert !result.replies[0].contains("refresh_token")
+        assert !result.replies[0].contains("refresh-token")
 
-    let reply = prt_json(result.replies[0].clone())
-    assert json_str_field(reply.clone(), "op") == .Some("init-ok".clone())
-    assert json_str_field(reply.clone(), "session-id") == .Some("sess-anon".clone())
-    assert json_str_field(reply.clone(), "client-event-id") == .Some("e1".clone())
-    let auth = json_get(reply.clone(), "auth") ?? std.json.Value.Null
-    let app = json_get(auth.clone(), "app") ?? std.json.Value.Null
-    assert json_str_field(app, "id") == .Some(app_id.clone())
-    let user = json_get(auth.clone(), "user") ?? std.json.Value.Bool(true)
-    assert user.is_null()
-    let admin = json_get(auth, "admin?") ?? std.json.Value.Null
-    assert admin.as_bool() == .Some(false)
-    let attrs = json_get(reply, "attrs") ?? std.json.Value.Null
-    assert attrs.encode() == "[]"
+        let reply = prt_json(result.replies[0].clone())
+        assert json_str_field(reply.clone(), "op") == .Some("init-ok".clone())
+        assert json_str_field(reply.clone(), "session-id") == .Some("sess-anon".clone())
+        assert json_str_field(reply.clone(), "client-event-id") == .Some("e1".clone())
+        let auth = json_get(reply.clone(), "auth") ?? std.json.Value.Null
+        let app = json_get(auth.clone(), "app") ?? std.json.Value.Null
+        assert json_str_field(app, "id") == .Some(app_id.clone())
+        let user = json_get(auth.clone(), "user") ?? std.json.Value.Bool(true)
+        assert user.is_null()
+        let admin = json_get(auth, "admin?") ?? std.json.Value.Null
+        assert admin.as_bool() == .Some(false)
+        let attrs = json_get(reply, "attrs") ?? std.json.Value.Null
+        assert attrs.encode() == "[]"
+    }
 }
 
 test "init rejects supplied refresh token without storage and blocks queries" {
-    let store = Store.new()
-    let session = Session.new("sess-invalid")
-    let raw_token = "11111111-1111-2222-3333-444444444444"
-    let msg = "{\"op\":\"init\",\"app-id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"refresh-token\":\"${raw_token}\",\"client-event-id\":\"e1\"}"
-    let result = handle_message(mut store, mut session, msg, 1)
-    assert result.replies.len() == 1
-    assert result.refresh_app.is_none()
-    assert !result.replies[0].contains(raw_token)
-    assert !result.replies[0].contains("init-ok")
-    let reply = prt_json(result.replies[0].clone())
-    assert json_str_field(reply.clone(), "op") == .Some("error".clone())
-    assert json_str_field(reply.clone(), "message") == .Some("invalid refresh token".clone())
-    let original = json_get(reply, "original-event") ?? std.json.Value.Null
-    assert json_str_field(original, "op") == .Some("init".clone())
-    assert !session.inited
-    assert session.app_id == ""
-    assert session.user.is_none()
-    assert !session.admin
-    assert !store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let session = Session.new("sess-invalid")
+        let raw_token = "11111111-1111-2222-3333-444444444444"
+        let msg = "{\"op\":\"init\",\"app-id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"refresh-token\":\"${raw_token}\",\"client-event-id\":\"e1\"}"
+        let result = handle_message(mut store, mut session, msg, 1)
+        assert result.replies.len() == 1
+        assert result.refresh_app.is_none()
+        assert !result.replies[0].contains(raw_token)
+        assert !result.replies[0].contains("init-ok")
+        let reply = prt_json(result.replies[0].clone())
+        assert json_str_field(reply.clone(), "op") == .Some("error".clone())
+        assert json_str_field(reply.clone(), "message") == .Some("invalid refresh token".clone())
+        let original = json_get(reply, "original-event") ?? std.json.Value.Null
+        assert json_str_field(original, "op") == .Some("init".clone())
+        assert !session.inited
+        assert session.app_id == ""
+        assert session.user.is_none()
+        assert !session.admin
+        assert !store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 
-    let q = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"goals":{}}}"#, 2)
-    let q_reply = prt_json(q.replies[0].clone())
-    assert json_str_field(q_reply.clone(), "op") == .Some("error".clone())
-    assert json_str_field(q_reply.clone(), "message") == .Some("`init` has not run for this session.".clone())
-    let tx = handle_message(mut store, mut session, r#"{"op":"transact","client-event-id":"e3","tx-steps":[]}"#, 3)
-    let tx_reply = prt_json(tx.replies[0].clone())
-    assert json_str_field(tx_reply.clone(), "op") == .Some("error".clone())
-    assert json_str_field(tx_reply.clone(), "message") == .Some("`init` has not run for this session.".clone())
-    assert !store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        let q = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e2","q":{"goals":{}}}"#, 2)
+        let q_reply = prt_json(q.replies[0].clone())
+        assert json_str_field(q_reply.clone(), "op") == .Some("error".clone())
+        assert json_str_field(q_reply.clone(), "message") == .Some("`init` has not run for this session.".clone())
+        let tx = handle_message(mut store, mut session, r#"{"op":"transact","client-event-id":"e3","tx-steps":[]}"#, 3)
+        let tx_reply = prt_json(tx.replies[0].clone())
+        assert json_str_field(tx_reply.clone(), "op") == .Some("error".clone())
+        assert json_str_field(tx_reply.clone(), "message") == .Some("`init` has not run for this session.".clone())
+        assert !store.apps.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    }
 }
 
 test "repeat init is rejected and preserves session identity" {
-    let store = Store.new()
-    let session = Session.new("sess-repeat")
-    let app_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-    let app_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-    let first = handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
-    assert first.replies[0].contains("init-ok")
-    let second = handle_message(mut store, mut session, r#"{"op":"init","app-id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","refresh-token":"11111111-1111-2222-3333-444444444444","client-event-id":"e2"}"#, 2)
-    assert second.replies.len() == 1
-    assert second.refresh_app.is_none()
-    assert !second.replies[0].contains("init-ok")
-    let reply = prt_json(second.replies[0].clone())
-    assert json_str_field(reply.clone(), "op") == .Some("error".clone())
-    assert json_str_field(reply.clone(), "message") == .Some("`init` has already run for this session.".clone())
-    let original = json_get(reply, "original-event") ?? std.json.Value.Null
-    assert json_str_field(original, "op") == .Some("init".clone())
-    assert session.inited
-    assert session.app_id == app_a
-    assert session.user.is_none()
-    assert !session.admin
-    assert store.apps.contains(app_a)
-    assert !store.apps.contains(app_b)
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let session = Session.new("sess-repeat")
+        let app_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        let app_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        let first = handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+        assert first.replies[0].contains("init-ok")
+        let second = handle_message(mut store, mut session, r#"{"op":"init","app-id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","refresh-token":"11111111-1111-2222-3333-444444444444","client-event-id":"e2"}"#, 2)
+        assert second.replies.len() == 1
+        assert second.refresh_app.is_none()
+        assert !second.replies[0].contains("init-ok")
+        let reply = prt_json(second.replies[0].clone())
+        assert json_str_field(reply.clone(), "op") == .Some("error".clone())
+        assert json_str_field(reply.clone(), "message") == .Some("`init` has already run for this session.".clone())
+        let original = json_get(reply, "original-event") ?? std.json.Value.Null
+        assert json_str_field(original, "op") == .Some("init".clone())
+        assert session.inited
+        assert session.app_id == app_a
+        assert session.user.is_none()
+        assert !session.admin
+        assert store.apps.contains(app_a)
+        assert !store.apps.contains(app_b)
+    }
 }
 
 @tag("postgres")
@@ -534,38 +546,40 @@ test "postgres init keeps auth isolated per session and rejects repeat init" {
 }
 
 test "query replies carry page-info inside data only when paginating" {
-    let store = Store.new()
-    let session = Session.new("sess-1")
-    handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
-    handle_message(
-        mut store,
-        mut session,
-        r#"{"op":"transact","client-event-id":"e2","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","one"]]}"#,
-        10,
-    )
-    handle_message(
-        mut store,
-        mut session,
-        r#"{"op":"transact","client-event-id":"e3","tx-steps":[["add-triple","g2","gid","g2"],["add-triple","g2","gtitle","two"]]}"#,
-        20,
-    )
-    handle_message(
-        mut store,
-        mut session,
-        r#"{"op":"transact","client-event-id":"e4","tx-steps":[["add-triple","g3","gid","g3"],["add-triple","g3","gtitle","three"]]}"#,
-        30,
-    )
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let session = Session.new("sess-1")
+        handle_message(mut store, mut session, r#"{"op":"init","app-id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","client-event-id":"e1"}"#, 1)
+        handle_message(
+            mut store,
+            mut session,
+            r#"{"op":"transact","client-event-id":"e2","tx-steps":[["add-attr",{"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","id"],"unique?":true,"index?":false}],["add-attr",{"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","title"],"unique?":false,"index?":false}],["add-triple","g1","gid","g1"],["add-triple","g1","gtitle","one"]]}"#,
+            10,
+        )
+        handle_message(
+            mut store,
+            mut session,
+            r#"{"op":"transact","client-event-id":"e3","tx-steps":[["add-triple","g2","gid","g2"],["add-triple","g2","gtitle","two"]]}"#,
+            20,
+        )
+        handle_message(
+            mut store,
+            mut session,
+            r#"{"op":"transact","client-event-id":"e4","tx-steps":[["add-triple","g3","gid","g3"],["add-triple","g3","gtitle","three"]]}"#,
+            30,
+        )
 
-    let plain = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e5","q":{"goals":{}}}"#, 31)
-    assert plain.replies[0].contains(r#"{"data":{"datalog-result":{"join-rows":[[["#)
-    assert !plain.replies[0].contains("page-info")
+        let plain = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e5","q":{"goals":{}}}"#, 31)
+        assert plain.replies[0].contains(r#"{"data":{"datalog-result":{"join-rows":[[["#)
+        assert !plain.replies[0].contains("page-info")
 
-    let paged = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e6","q":{"goals":{"$":{"limit":1,"offset":1}}}}"#, 32)
-    assert paged.replies[0].contains(r#"{"data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}},"child-nodes":[]}]"#)
+        let paged = handle_message(mut store, mut session, r#"{"op":"add-query","client-event-id":"e6","q":{"goals":{"$":{"limit":1,"offset":1}}}}"#, 32)
+        assert paged.replies[0].contains(r#"{"data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}},"child-nodes":[]}]"#)
 
-    let refresh = refresh_messages(store, session)
-    assert refresh.len() == 1
-    assert refresh[0].contains(r#""data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}}"#)
+        let refresh = refresh_messages(store, session)
+        assert refresh.len() == 1
+        assert refresh[0].contains(r#""data":{"datalog-result":{"join-rows":[[["g2","gid","g2",20],["g2","gtitle","two",20]]]},"page-info":{"goals":{"start-cursor":["g2","gid","g2",20],"end-cursor":["g2","gid","g2",20],"has-next-page?":true,"has-previous-page?":true}}}"#)
+    }
 }
 
 fn init_msg(app_id: str, event_id: str) -> str {
@@ -595,266 +609,276 @@ fn repeated_a(n: u64) -> str {
 }
 
 test "room join refresh, rejoin data preservation, leave, and set-presence fan-out" {
-    let store = Store.new()
-    let s1 = Session.new("s1")
-    let s2 = Session.new("s2")
-    handle_message(mut store, mut s1, init_msg("app-a", "i1"), 1)
-    handle_message(mut store, mut s2, init_msg("app-a", "i2"), 2)
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let s1 = Session.new("s1")
+        let s2 = Session.new("s2")
+        handle_message(mut store, mut s1, init_msg("app-a", "i1"), 1)
+        handle_message(mut store, mut s2, init_msg("app-a", "i2"), 2)
 
-    let join1 = handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"lobby","client-event-id":"j1","data":{"name":"alice"}}"#, 3)
-    assert join1.replies.len() == 2
-    assert join1.replies[0].contains("\"op\":\"join-room-ok\"")
-    assert join1.replies[0].contains("\"room-id\":\"lobby\"")
-    assert join1.replies[0].contains("\"client-event-id\":\"j1\"")
-    assert join1.replies[1].contains("\"op\":\"refresh-presence\"")
-    assert join1.replies[1].contains("\"peer-id\":\"s1\"")
-    assert join1.replies[1].contains("\"name\":\"alice\"")
-    assert join1.peer_messages.len() == 0
+        let join1 = handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"lobby","client-event-id":"j1","data":{"name":"alice"}}"#, 3)
+        assert join1.replies.len() == 2
+        assert join1.replies[0].contains("\"op\":\"join-room-ok\"")
+        assert join1.replies[0].contains("\"room-id\":\"lobby\"")
+        assert join1.replies[0].contains("\"client-event-id\":\"j1\"")
+        assert join1.replies[1].contains("\"op\":\"refresh-presence\"")
+        assert join1.replies[1].contains("\"peer-id\":\"s1\"")
+        assert join1.replies[1].contains("\"name\":\"alice\"")
+        assert join1.peer_messages.len() == 0
 
-    let join2 = handle_message(mut store, mut s2, r#"{"op":"join-room","room-id":"lobby","client-event-id":"j2","data":{"name":"bob"}}"#, 4)
-    assert join2.replies.len() == 2
-    assert join2.replies[1].contains("\"peer-id\":\"s1\"")
-    assert join2.replies[1].contains("\"peer-id\":\"s2\"")
-    assert join2.replies[1].contains("\"name\":\"bob\"")
-    assert join2.peer_messages.len() == 1
-    assert join2.peer_messages[0].app_id == "app-a"
-    assert join2.peer_messages[0].session_id == "s1"
-    assert join2.peer_messages[0].text.contains("\"op\":\"refresh-presence\"")
-    assert join2.peer_messages[0].text.contains("\"peer-id\":\"s2\"")
+        let join2 = handle_message(mut store, mut s2, r#"{"op":"join-room","room-id":"lobby","client-event-id":"j2","data":{"name":"bob"}}"#, 4)
+        assert join2.replies.len() == 2
+        assert join2.replies[1].contains("\"peer-id\":\"s1\"")
+        assert join2.replies[1].contains("\"peer-id\":\"s2\"")
+        assert join2.replies[1].contains("\"name\":\"bob\"")
+        assert join2.peer_messages.len() == 1
+        assert join2.peer_messages[0].app_id == "app-a"
+        assert join2.peer_messages[0].session_id == "s1"
+        assert join2.peer_messages[0].text.contains("\"op\":\"refresh-presence\"")
+        assert join2.peer_messages[0].text.contains("\"peer-id\":\"s2\"")
 
-    // Rejoining preserves the member's existing presence data.
-    let rejoin1 = handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"lobby","client-event-id":"j3","data":{"name":"changed"}}"#, 5)
-    assert rejoin1.replies.len() == 2
-    assert rejoin1.replies[1].contains("\"name\":\"alice\"")
-    assert !rejoin1.replies[1].contains("changed")
-    assert rejoin1.peer_messages.len() == 1
-    assert rejoin1.peer_messages[0].session_id == "s2"
-    assert !rejoin1.peer_messages[0].text.contains("changed")
+        // Rejoining preserves the member's existing presence data.
+        let rejoin1 = handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"lobby","client-event-id":"j3","data":{"name":"changed"}}"#, 5)
+        assert rejoin1.replies.len() == 2
+        assert rejoin1.replies[1].contains("\"name\":\"alice\"")
+        assert !rejoin1.replies[1].contains("changed")
+        assert rejoin1.peer_messages.len() == 1
+        assert rejoin1.peer_messages[0].session_id == "s2"
+        assert !rejoin1.peer_messages[0].text.contains("changed")
 
-    let set1 = handle_message(mut store, mut s1, r#"{"op":"set-presence","room-id":"lobby","client-event-id":"p1","data":{"name":"alice2"}}"#, 6)
-    assert set1.replies.len() == 2
-    assert set1.replies[0].contains("\"op\":\"set-presence-ok\"")
-    assert set1.replies[0].contains("\"client-event-id\":\"p1\"")
-    assert set1.replies[1].contains("\"name\":\"alice2\"")
-    assert set1.peer_messages.len() == 1
-    assert set1.peer_messages[0].session_id == "s2"
-    assert set1.peer_messages[0].text.contains("\"name\":\"alice2\"")
+        let set1 = handle_message(mut store, mut s1, r#"{"op":"set-presence","room-id":"lobby","client-event-id":"p1","data":{"name":"alice2"}}"#, 6)
+        assert set1.replies.len() == 2
+        assert set1.replies[0].contains("\"op\":\"set-presence-ok\"")
+        assert set1.replies[0].contains("\"client-event-id\":\"p1\"")
+        assert set1.replies[1].contains("\"name\":\"alice2\"")
+        assert set1.peer_messages.len() == 1
+        assert set1.peer_messages[0].session_id == "s2"
+        assert set1.peer_messages[0].text.contains("\"name\":\"alice2\"")
 
-    // Unchanged data is a fan-out no-op.
-    let set_same = handle_message(mut store, mut s1, r#"{"op":"set-presence","room-id":"lobby","client-event-id":"p2","data":{"name":"alice2"}}"#, 7)
-    assert set_same.replies.len() == 1
-    assert set_same.replies[0].contains("\"op\":\"set-presence-ok\"")
-    assert set_same.peer_messages.len() == 0
+        // Unchanged data is a fan-out no-op.
+        let set_same = handle_message(mut store, mut s1, r#"{"op":"set-presence","room-id":"lobby","client-event-id":"p2","data":{"name":"alice2"}}"#, 7)
+        assert set_same.replies.len() == 1
+        assert set_same.replies[0].contains("\"op\":\"set-presence-ok\"")
+        assert set_same.peer_messages.len() == 0
 
-    let set2 = handle_message(mut store, mut s2, r#"{"op":"set-presence","room-id":"lobby","client-event-id":"p3","data":{"name":"bob2"}}"#, 8)
-    assert set2.replies.len() == 2
-    assert set2.replies[1].contains("\"name\":\"alice2\"")
-    assert set2.replies[1].contains("\"name\":\"bob2\"")
-    assert set2.peer_messages.len() == 1
-    assert set2.peer_messages[0].session_id == "s1"
+        let set2 = handle_message(mut store, mut s2, r#"{"op":"set-presence","room-id":"lobby","client-event-id":"p3","data":{"name":"bob2"}}"#, 8)
+        assert set2.replies.len() == 2
+        assert set2.replies[1].contains("\"name\":\"alice2\"")
+        assert set2.replies[1].contains("\"name\":\"bob2\"")
+        assert set2.peer_messages.len() == 1
+        assert set2.peer_messages[0].session_id == "s1"
 
-    let leave1 = handle_message(mut store, mut s1, r#"{"op":"leave-room","room-id":"lobby","client-event-id":"l1"}"#, 9)
-    assert leave1.replies.len() == 1
-    assert leave1.replies[0].contains("\"op\":\"leave-room-ok\"")
-    assert leave1.replies[0].contains("\"client-event-id\":\"l1\"")
-    assert leave1.peer_messages.len() == 1
-    assert leave1.peer_messages[0].session_id == "s2"
-    assert leave1.peer_messages[0].text.contains("\"peer-id\":\"s2\"")
-    assert !leave1.peer_messages[0].text.contains("\"peer-id\":\"s1\"")
-    assert !store.rooms.in_room("app-a", "s1", "lobby")
-    assert store.rooms.in_room("app-a", "s2", "lobby")
+        let leave1 = handle_message(mut store, mut s1, r#"{"op":"leave-room","room-id":"lobby","client-event-id":"l1"}"#, 9)
+        assert leave1.replies.len() == 1
+        assert leave1.replies[0].contains("\"op\":\"leave-room-ok\"")
+        assert leave1.replies[0].contains("\"client-event-id\":\"l1\"")
+        assert leave1.peer_messages.len() == 1
+        assert leave1.peer_messages[0].session_id == "s2"
+        assert leave1.peer_messages[0].text.contains("\"peer-id\":\"s2\"")
+        assert !leave1.peer_messages[0].text.contains("\"peer-id\":\"s1\"")
+        assert !store.rooms.in_room("app-a", "s1", "lobby")
+        assert store.rooms.in_room("app-a", "s2", "lobby")
 
-    let leave2 = handle_message(mut store, mut s2, r#"{"op":"leave-room","room-id":"lobby","client-event-id":"l2"}"#, 10)
-    assert leave2.replies[0].contains("\"op\":\"leave-room-ok\"")
-    assert leave2.peer_messages.len() == 0
-    assert store.rooms.members_of_room("app-a", "lobby").len() == 0
-    assert store.rooms.rooms.len() == 0
+        let leave2 = handle_message(mut store, mut s2, r#"{"op":"leave-room","room-id":"lobby","client-event-id":"l2"}"#, 10)
+        assert leave2.replies[0].contains("\"op\":\"leave-room-ok\"")
+        assert leave2.peer_messages.len() == 0
+        assert store.rooms.members_of_room("app-a", "lobby").len() == 0
+        assert store.rooms.rooms.len() == 0
+    }
 }
 
 test "refresh-presence returns full room, patches edits, and ignores empty edits" {
-    let store = Store.new()
-    let s1 = Session.new("s1")
-    let s2 = Session.new("s2")
-    let s3 = Session.new("s3")
-    handle_message(mut store, mut s1, init_msg("app-r", "i1"), 1)
-    handle_message(mut store, mut s2, init_msg("app-r", "i2"), 2)
-    handle_message(mut store, mut s3, init_msg("app-r", "i3"), 3)
-    handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"r1","data":{"cursor":1}}"#, 4)
-    handle_message(mut store, mut s2, r#"{"op":"join-room","room-id":"r1","data":{"cursor":2}}"#, 5)
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let s1 = Session.new("s1")
+        let s2 = Session.new("s2")
+        let s3 = Session.new("s3")
+        handle_message(mut store, mut s1, init_msg("app-r", "i1"), 1)
+        handle_message(mut store, mut s2, init_msg("app-r", "i2"), 2)
+        handle_message(mut store, mut s3, init_msg("app-r", "i3"), 3)
+        handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"r1","data":{"cursor":1}}"#, 4)
+        handle_message(mut store, mut s2, r#"{"op":"join-room","room-id":"r1","data":{"cursor":2}}"#, 5)
 
-    let full = handle_message(mut store, mut s1, r#"{"op":"refresh-presence","room-id":"r1"}"#, 6)
-    assert full.replies.len() == 1
-    assert full.replies[0].contains("\"op\":\"refresh-presence\"")
-    assert full.replies[0].contains("\"peer-id\":\"s1\"")
-    assert full.replies[0].contains("\"peer-id\":\"s2\"")
-    assert full.peer_messages.len() == 0
+        let full = handle_message(mut store, mut s1, r#"{"op":"refresh-presence","room-id":"r1"}"#, 6)
+        assert full.replies.len() == 1
+        assert full.replies[0].contains("\"op\":\"refresh-presence\"")
+        assert full.replies[0].contains("\"peer-id\":\"s1\"")
+        assert full.replies[0].contains("\"peer-id\":\"s2\"")
+        assert full.peer_messages.len() == 0
 
-    let empty = handle_message(mut store, mut s1, r#"{"op":"refresh-presence","room-id":"r1","edits":[]}"#, 7)
-    assert empty.replies.len() == 0
-    assert empty.peer_messages.len() == 0
+        let empty = handle_message(mut store, mut s1, r#"{"op":"refresh-presence","room-id":"r1","edits":[]}"#, 7)
+        assert empty.replies.len() == 0
+        assert empty.peer_messages.len() == 0
 
-    let patch = handle_message(mut store, mut s1, r#"{"op":"refresh-presence","room-id":"r1","edits":[{"op":"replace","path":["/cursor"],"value":3}]}"#, 8)
-    assert patch.replies.len() == 1
-    assert patch.replies[0].contains("\"op\":\"patch-presence\"")
-    assert patch.replies[0].contains("\"room-id\":\"r1\"")
-    assert patch.replies[0].contains("\"edits\":[")
-    assert patch.peer_messages.len() == 0
+        let patch = handle_message(mut store, mut s1, r#"{"op":"refresh-presence","room-id":"r1","edits":[{"op":"replace","path":["/cursor"],"value":3}]}"#, 8)
+        assert patch.replies.len() == 1
+        assert patch.replies[0].contains("\"op\":\"patch-presence\"")
+        assert patch.replies[0].contains("\"room-id\":\"r1\"")
+        assert patch.replies[0].contains("\"edits\":[")
+        assert patch.peer_messages.len() == 0
 
-    let non_array = handle_message(mut store, mut s1, r#"{"op":"refresh-presence","room-id":"r1","edits":{"op":"replace"}}"#, 9)
-    assert non_array.replies.len() == 1
-    assert non_array.replies[0].contains("\"op\":\"refresh-presence\"")
+        let non_array = handle_message(mut store, mut s1, r#"{"op":"refresh-presence","room-id":"r1","edits":{"op":"replace"}}"#, 9)
+        assert non_array.replies.len() == 1
+        assert non_array.replies[0].contains("\"op\":\"refresh-presence\"")
 
-    let outsider = handle_message(mut store, mut s3, r#"{"op":"refresh-presence","room-id":"r1"}"# , 10)
-    assert outsider.replies.len() == 1
-    assert outsider.replies[0].contains("\"op\":\"error\"")
-    assert outsider.replies[0].contains("You have not entered this room yet.")
+        let outsider = handle_message(mut store, mut s3, r#"{"op":"refresh-presence","room-id":"r1"}"# , 10)
+        assert outsider.replies.len() == 1
+        assert outsider.replies[0].contains("\"op\":\"error\"")
+        assert outsider.replies[0].contains("You have not entered this room yet.")
+    }
 }
 
 test "client-broadcast reaches only other room members in the same app" {
-    let store = Store.new()
-    let s1 = Session.new("s1")
-    let s2 = Session.new("s2")
-    let outsider = Session.new("s3")
-    let other_app = Session.new("s1")
-    handle_message(mut store, mut s1, init_msg("app-b", "i1"), 1)
-    handle_message(mut store, mut s2, init_msg("app-b", "i2"), 2)
-    handle_message(mut store, mut outsider, init_msg("app-b", "i3"), 3)
-    handle_message(mut store, mut other_app, init_msg("app-other", "i4"), 4)
-    handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"shared"}"#, 5)
-    handle_message(mut store, mut s2, r#"{"op":"join-room","room-id":"shared"}"#, 6)
-    handle_message(mut store, mut other_app, r#"{"op":"join-room","room-id":"shared"}"#, 7)
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let s1 = Session.new("s1")
+        let s2 = Session.new("s2")
+        let outsider = Session.new("s3")
+        let other_app = Session.new("s1")
+        handle_message(mut store, mut s1, init_msg("app-b", "i1"), 1)
+        handle_message(mut store, mut s2, init_msg("app-b", "i2"), 2)
+        handle_message(mut store, mut outsider, init_msg("app-b", "i3"), 3)
+        handle_message(mut store, mut other_app, init_msg("app-other", "i4"), 4)
+        handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"shared"}"#, 5)
+        handle_message(mut store, mut s2, r#"{"op":"join-room","room-id":"shared"}"#, 6)
+        handle_message(mut store, mut other_app, r#"{"op":"join-room","room-id":"shared"}"#, 7)
 
-    let sent = handle_message(mut store, mut s1, r#"{"op":"client-broadcast","room-id":"shared","topic":"cursor","client-event-id":"b1","data":{"x":1}}"#, 8)
-    assert sent.replies.len() == 1
-    assert sent.replies[0].contains("\"op\":\"client-broadcast-ok\"")
-    assert sent.replies[0].contains("\"room-id\":\"shared\"")
-    assert sent.replies[0].contains("\"topic\":\"cursor\"")
-    assert sent.replies[0].contains("\"peer-id\":\"s1\"")
-    assert sent.replies[0].contains("\"user\":null")
-    assert sent.replies[0].contains("\"data\":{\"x\":1}")
-    assert sent.replies[0].contains("\"client-event-id\":\"b1\"")
-    assert sent.peer_messages.len() == 1
-    assert sent.peer_messages[0].app_id == "app-b"
-    assert sent.peer_messages[0].session_id == "s2"
-    assert sent.peer_messages[0].text.contains("\"op\":\"server-broadcast\"")
-    assert sent.peer_messages[0].text.contains("\"topic\":\"cursor\"")
-    assert sent.peer_messages[0].text.contains("\"peer-id\":\"s1\"")
-    assert sent.peer_messages[0].text.contains("\"data\":{\"x\":1}")
+        let sent = handle_message(mut store, mut s1, r#"{"op":"client-broadcast","room-id":"shared","topic":"cursor","client-event-id":"b1","data":{"x":1}}"#, 8)
+        assert sent.replies.len() == 1
+        assert sent.replies[0].contains("\"op\":\"client-broadcast-ok\"")
+        assert sent.replies[0].contains("\"room-id\":\"shared\"")
+        assert sent.replies[0].contains("\"topic\":\"cursor\"")
+        assert sent.replies[0].contains("\"peer-id\":\"s1\"")
+        assert sent.replies[0].contains("\"user\":null")
+        assert sent.replies[0].contains("\"data\":{\"x\":1}")
+        assert sent.replies[0].contains("\"client-event-id\":\"b1\"")
+        assert sent.peer_messages.len() == 1
+        assert sent.peer_messages[0].app_id == "app-b"
+        assert sent.peer_messages[0].session_id == "s2"
+        assert sent.peer_messages[0].text.contains("\"op\":\"server-broadcast\"")
+        assert sent.peer_messages[0].text.contains("\"topic\":\"cursor\"")
+        assert sent.peer_messages[0].text.contains("\"peer-id\":\"s1\"")
+        assert sent.peer_messages[0].text.contains("\"data\":{\"x\":1}")
 
-    // Outsider in the same app is not a member; same room in another app is isolated.
-    let outsider_send = handle_message(mut store, mut outsider, r#"{"op":"client-broadcast","room-id":"shared","topic":"cursor","data":{"x":2}}"#, 9)
-    assert outsider_send.replies[0].contains("You have not entered this room yet.")
-    assert outsider_send.peer_messages.len() == 0
+        // Outsider in the same app is not a member; same room in another app is isolated.
+        let outsider_send = handle_message(mut store, mut outsider, r#"{"op":"client-broadcast","room-id":"shared","topic":"cursor","data":{"x":2}}"#, 9)
+        assert outsider_send.replies[0].contains("You have not entered this room yet.")
+        assert outsider_send.peer_messages.len() == 0
 
-    let other_send = handle_message(mut store, mut other_app, r#"{"op":"client-broadcast","room-id":"shared","topic":"cursor","data":{"x":3}}"#, 10)
-    assert other_send.replies[0].contains("\"op\":\"client-broadcast-ok\"")
-    assert other_send.peer_messages.len() == 0
-    assert !other_send.replies[0].contains("app-b")
+        let other_send = handle_message(mut store, mut other_app, r#"{"op":"client-broadcast","room-id":"shared","topic":"cursor","data":{"x":3}}"#, 10)
+        assert other_send.replies[0].contains("\"op\":\"client-broadcast-ok\"")
+        assert other_send.peer_messages.len() == 0
+        assert !other_send.replies[0].contains("app-b")
+    }
 }
 
 test "room validation rejects malformed and oversized input" {
-    let store = Store.new()
-    let s1 = Session.new("s1")
-    let uninitialized = Session.new("s2")
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let s1 = Session.new("s1")
+        let uninitialized = Session.new("s2")
 
-    let no_init = handle_message(mut store, mut uninitialized, r#"{"op":"join-room","room-id":"lobby","client-event-id":"u1"}"#, 1)
-    assert no_init.replies[0].contains("\"op\":\"error\"")
-    assert no_init.replies[0].contains("`init` has not run")
-    assert no_init.replies[0].contains("\"client-event-id\":\"u1\"")
+        let no_init = handle_message(mut store, mut uninitialized, r#"{"op":"join-room","room-id":"lobby","client-event-id":"u1"}"#, 1)
+        assert no_init.replies[0].contains("\"op\":\"error\"")
+        assert no_init.replies[0].contains("`init` has not run")
+        assert no_init.replies[0].contains("\"client-event-id\":\"u1\"")
 
-    handle_message(mut store, mut s1, init_msg("app-v", "i1"), 2)
-    let bad_json = handle_message(mut store, mut s1, r#"{"op":"join-room""#, 3)
-    assert bad_json.replies[0].contains("invalid JSON")
+        handle_message(mut store, mut s1, init_msg("app-v", "i1"), 2)
+        let bad_json = handle_message(mut store, mut s1, r#"{"op":"join-room""#, 3)
+        assert bad_json.replies[0].contains("invalid JSON")
 
-    let missing_room = handle_message(mut store, mut s1, r#"{"op":"join-room","client-event-id":"e1"}"#, 4)
-    assert missing_room.replies[0].contains("room-id must be a non-empty string up to 256 bytes")
-    assert missing_room.replies[0].contains("\"client-event-id\":\"e1\"")
+        let missing_room = handle_message(mut store, mut s1, r#"{"op":"join-room","client-event-id":"e1"}"#, 4)
+        assert missing_room.replies[0].contains("room-id must be a non-empty string up to 256 bytes")
+        assert missing_room.replies[0].contains("\"client-event-id\":\"e1\"")
 
-    let numeric_room = handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":123,"client-event-id":"e2"}"#, 5)
-    assert numeric_room.replies[0].contains("room-id must be a non-empty string up to 256 bytes")
-    assert numeric_room.replies[0].contains("\"op\":\"join-room\"")
+        let numeric_room = handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":123,"client-event-id":"e2"}"#, 5)
+        assert numeric_room.replies[0].contains("room-id must be a non-empty string up to 256 bytes")
+        assert numeric_room.replies[0].contains("\"op\":\"join-room\"")
 
-    let empty_room = handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"","client-event-id":"e3"}"#, 6)
-    assert empty_room.replies[0].contains("room-id must be a non-empty string up to 256 bytes")
+        let empty_room = handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"","client-event-id":"e3"}"#, 6)
+        assert empty_room.replies[0].contains("room-id must be a non-empty string up to 256 bytes")
 
-    let long_room = repeated_a(257)
-    let long_room_msg = "{\"op\":\"join-room\",\"room-id\":\"${long_room}\",\"client-event-id\":\"e4\"}"
-    let too_long_room = handle_message(mut store, mut s1, long_room_msg, 7)
-    assert too_long_room.replies[0].contains("room-id must be a non-empty string up to 256 bytes")
+        let long_room = repeated_a(257)
+        let long_room_msg = "{\"op\":\"join-room\",\"room-id\":\"${long_room}\",\"client-event-id\":\"e4\"}"
+        let too_long_room = handle_message(mut store, mut s1, long_room_msg, 7)
+        assert too_long_room.replies[0].contains("room-id must be a non-empty string up to 256 bytes")
 
-    let missing_member = handle_message(mut store, mut s1, r#"{"op":"set-presence","room-id":"lobby","client-event-id":"e5","data":{"x":1}}"#, 8)
-    assert missing_member.replies[0].contains("You have not entered this room yet.")
-    assert missing_member.replies[0].contains("\"client-event-id\":\"e5\"")
+        let missing_member = handle_message(mut store, mut s1, r#"{"op":"set-presence","room-id":"lobby","client-event-id":"e5","data":{"x":1}}"#, 8)
+        assert missing_member.replies[0].contains("You have not entered this room yet.")
+        assert missing_member.replies[0].contains("\"client-event-id\":\"e5\"")
 
-    handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"lobby"}"#, 9)
-    let missing_member_broadcast = handle_message(mut store, mut s1, r#"{"op":"client-broadcast","room-id":"nope","topic":"t","client-event-id":"e6","data":{}}"#, 10)
-    assert missing_member_broadcast.replies[0].contains("You have not entered this room yet.")
+        handle_message(mut store, mut s1, r#"{"op":"join-room","room-id":"lobby"}"#, 9)
+        let missing_member_broadcast = handle_message(mut store, mut s1, r#"{"op":"client-broadcast","room-id":"nope","topic":"t","client-event-id":"e6","data":{}}"#, 10)
+        assert missing_member_broadcast.replies[0].contains("You have not entered this room yet.")
 
-    let big = oversized_payload_json()
-    let big_join = "{\"op\":\"join-room\",\"room-id\":\"big-room\",\"client-event-id\":\"o1\",\"data\":${big}}"
-    let too_big_join = handle_message(mut store, mut s1, big_join, 11)
-    assert too_big_join.replies[0].contains("too large")
-    assert !store.rooms.in_room("app-v", "s1", "big-room")
+        let big = oversized_payload_json()
+        let big_join = "{\"op\":\"join-room\",\"room-id\":\"big-room\",\"client-event-id\":\"o1\",\"data\":${big}}"
+        let too_big_join = handle_message(mut store, mut s1, big_join, 11)
+        assert too_big_join.replies[0].contains("too large")
+        assert !store.rooms.in_room("app-v", "s1", "big-room")
 
-    let big_presence = "{\"op\":\"set-presence\",\"room-id\":\"lobby\",\"client-event-id\":\"o2\",\"data\":${big}}"
-    let too_big_presence = handle_message(mut store, mut s1, big_presence, 12)
-    assert too_big_presence.replies[0].contains("too large")
-    assert too_big_presence.peer_messages.len() == 0
+        let big_presence = "{\"op\":\"set-presence\",\"room-id\":\"lobby\",\"client-event-id\":\"o2\",\"data\":${big}}"
+        let too_big_presence = handle_message(mut store, mut s1, big_presence, 12)
+        assert too_big_presence.replies[0].contains("too large")
+        assert too_big_presence.peer_messages.len() == 0
 
-    let big_broadcast = "{\"op\":\"client-broadcast\",\"room-id\":\"lobby\",\"topic\":\"blob\",\"client-event-id\":\"o3\",\"data\":${big}}"
-    let too_big_broadcast = handle_message(mut store, mut s1, big_broadcast, 13)
-    assert too_big_broadcast.replies[0].contains("too large")
+        let big_broadcast = "{\"op\":\"client-broadcast\",\"room-id\":\"lobby\",\"topic\":\"blob\",\"client-event-id\":\"o3\",\"data\":${big}}"
+        let too_big_broadcast = handle_message(mut store, mut s1, big_broadcast, 13)
+        assert too_big_broadcast.replies[0].contains("too large")
 
-    let missing_topic = handle_message(mut store, mut s1, r#"{"op":"client-broadcast","room-id":"lobby","client-event-id":"t1","data":{}}"#, 14)
-    assert missing_topic.replies[0].contains("topic must be a non-empty string up to 256 bytes")
+        let missing_topic = handle_message(mut store, mut s1, r#"{"op":"client-broadcast","room-id":"lobby","client-event-id":"t1","data":{}}"#, 14)
+        assert missing_topic.replies[0].contains("topic must be a non-empty string up to 256 bytes")
 
-    let long_topic = repeated_a(257)
-    let long_topic_msg = "{\"op\":\"client-broadcast\",\"room-id\":\"lobby\",\"topic\":\"${long_topic}\",\"client-event-id\":\"t2\",\"data\":{}}"
-    let too_long_topic = handle_message(mut store, mut s1, long_topic_msg, 15)
-    assert too_long_topic.replies[0].contains("topic must be a non-empty string up to 256 bytes")
+        let long_topic = repeated_a(257)
+        let long_topic_msg = "{\"op\":\"client-broadcast\",\"room-id\":\"lobby\",\"topic\":\"${long_topic}\",\"client-event-id\":\"t2\",\"data\":{}}"
+        let too_long_topic = handle_message(mut store, mut s1, long_topic_msg, 15)
+        assert too_long_topic.replies[0].contains("topic must be a non-empty string up to 256 bytes")
+    }
 }
 
 test "rooms are isolated by app and disconnect removes memberships and presence" {
-    let store = Store.new()
-    let s_a = Session.new("same-id")
-    let peer_a = Session.new("peer-a")
-    let s_b = Session.new("same-id")
-    handle_message(mut store, mut s_a, init_msg("app-x", "i1"), 1)
-    handle_message(mut store, mut peer_a, init_msg("app-x", "i2"), 2)
-    handle_message(mut store, mut s_b, init_msg("app-y", "i3"), 3)
-    handle_message(mut store, mut s_a, r#"{"op":"join-room","room-id":"room","data":{"who":"a"}}"#, 4)
-    handle_message(mut store, mut peer_a, r#"{"op":"join-room","room-id":"room","data":{"who":"pa"}}"#, 5)
-    let join_b = handle_message(mut store, mut s_b, r#"{"op":"join-room","room-id":"room","data":{"who":"b"}}"#, 6)
-    assert join_b.peer_messages.len() == 0
-    assert join_b.replies[1].contains("\"who\":\"b\"")
-    assert !join_b.replies[1].contains("\"who\":\"a\"")
-    assert store.rooms.in_room("app-x", "same-id", "room")
-    assert store.rooms.in_room("app-y", "same-id", "room")
+    provide { std.sys.Random.Live } {
+        let store = Store.new()
+        let s_a = Session.new("same-id")
+        let peer_a = Session.new("peer-a")
+        let s_b = Session.new("same-id")
+        handle_message(mut store, mut s_a, init_msg("app-x", "i1"), 1)
+        handle_message(mut store, mut peer_a, init_msg("app-x", "i2"), 2)
+        handle_message(mut store, mut s_b, init_msg("app-y", "i3"), 3)
+        handle_message(mut store, mut s_a, r#"{"op":"join-room","room-id":"room","data":{"who":"a"}}"#, 4)
+        handle_message(mut store, mut peer_a, r#"{"op":"join-room","room-id":"room","data":{"who":"pa"}}"#, 5)
+        let join_b = handle_message(mut store, mut s_b, r#"{"op":"join-room","room-id":"room","data":{"who":"b"}}"#, 6)
+        assert join_b.peer_messages.len() == 0
+        assert join_b.replies[1].contains("\"who\":\"b\"")
+        assert !join_b.replies[1].contains("\"who\":\"a\"")
+        assert store.rooms.in_room("app-x", "same-id", "room")
+        assert store.rooms.in_room("app-y", "same-id", "room")
 
-    let changes = store.rooms.disconnect("app-x", "same-id")
-    assert changes.len() == 1
-    assert changes[0].app_id == "app-x"
-    assert changes[0].room_id == "room"
-    assert changes[0].members.len() == 1
-    assert changes[0].members[0] == "peer-a"
-    assert !store.rooms.in_room("app-x", "same-id", "room")
-    assert store.rooms.in_room("app-x", "peer-a", "room")
-    assert store.rooms.in_room("app-y", "same-id", "room")
-    let refresh = store.rooms.room_refresh_json("app-x", "room") ?? ""
-    assert refresh.contains("\"peer-id\":\"peer-a\"")
-    assert !refresh.contains("\"peer-id\":\"same-id\"")
+        let changes = store.rooms.disconnect("app-x", "same-id")
+        assert changes.len() == 1
+        assert changes[0].app_id == "app-x"
+        assert changes[0].room_id == "room"
+        assert changes[0].members.len() == 1
+        assert changes[0].members[0] == "peer-a"
+        assert !store.rooms.in_room("app-x", "same-id", "room")
+        assert store.rooms.in_room("app-x", "peer-a", "room")
+        assert store.rooms.in_room("app-y", "same-id", "room")
+        let refresh = store.rooms.room_refresh_json("app-x", "room") ?? ""
+        assert refresh.contains("\"peer-id\":\"peer-a\"")
+        assert !refresh.contains("\"peer-id\":\"same-id\"")
 
-    let peer_changes = store.rooms.disconnect("app-x", "peer-a")
-    assert peer_changes.len() == 0
-    assert !store.rooms.in_room("app-x", "peer-a", "room")
-    assert store.rooms.members_of_room("app-x", "room").len() == 0
-    assert store.rooms.in_room("app-y", "same-id", "room")
+        let peer_changes = store.rooms.disconnect("app-x", "peer-a")
+        assert peer_changes.len() == 0
+        assert !store.rooms.in_room("app-x", "peer-a", "room")
+        assert store.rooms.members_of_room("app-x", "room").len() == 0
+        assert store.rooms.in_room("app-y", "same-id", "room")
 
-    // Presence is ephemeral: restarting with a fresh store retains nothing.
-    let restarted = Store.new()
-    assert restarted.rooms.rooms.len() == 0
-    assert restarted.rooms.memberships.len() == 0
-    assert !restarted.rooms.in_room("app-y", "same-id", "room")
+        // Presence is ephemeral: restarting with a fresh store retains nothing.
+        let restarted = Store.new()
+        assert restarted.rooms.rooms.len() == 0
+        assert restarted.rooms.memberships.len() == 0
+        assert !restarted.rooms.in_room("app-y", "same-id", "room")
+    }
 }
 
 @tag("postgres")

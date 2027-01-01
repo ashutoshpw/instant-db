@@ -1,0 +1,967 @@
+namespace instant_blood
+
+// Task A (snapshot path) tests: start-sync mints a subscription, streams the
+// whole-table snapshot as sync-load-batch frames, and closes with
+// sync-init-finish carrying the app's current tx id.
+
+fn sync_test_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn sync_test_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn sync_test_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: sync_test_database_url() })?
+}
+
+fn sync_test_close_opt(move slot: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+fn sync_test_take(mut slot: Option<Storage>) -> Storage fails { StorageError } {
+    match std.mem.replace(mut slot, Option.None<Storage>) {
+        .Some(s) => s,
+        .None => fail .Config { message: "test storage slot is empty" },
+    }
+}
+
+fn sync_test_restore(mut slot: Option<Storage>, move s: Storage) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut slot, Option.Some(move s))
+    match move old {
+        .None => {}
+        .Some(stale) => Storage.close(move stale),
+    }
+}
+
+fn sync_test_commit(mut slot: Option<Storage>, app_id: str, plan: TransactionPlan) -> CommitResult needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = sync_test_take(mut slot)?
+    let res: Result<CommitResult, StorageError> = try {
+        .Ok(Storage.commit_plan(mut s, app_id, plan)?)
+    } catch { e => .Err(e) }
+    sync_test_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn sync_test_cleanup_app(mut slot: Option<Storage>, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let aid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let s = sync_test_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(s.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 511, .Auto) catch { e => fail StorageError.Database { message: std.text.show(e) } })
+    } catch { e => .Err(e) }
+    sync_test_restore(mut slot, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+fn sync_test_exec(mut slot: Option<Storage>, sql: str, params: Vec<pg.Param>) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let s = sync_test_take(mut slot)?
+    let res: Result<i64, StorageError> = try {
+        .Ok(s.conn.exec(sql, params, 511, .Auto) catch { e => fail StorageError.Database { message: std.text.show(e) } })
+    } catch { e => .Err(e) }
+    sync_test_restore(mut slot, move s)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+@tag("postgres")
+test "postgres start-sync streams an ordered snapshot and finishes with the app tx id" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(sync_test_open_storage()?)
+        defer sync_test_close_opt(move opt)
+        let aid = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid)?
+
+        let attr_title = sync_test_new_uuid()?
+        let attr_status = sync_test_new_uuid()?
+        let attr_task_name = sync_test_new_uuid()?
+        let ident_title = sync_test_new_uuid()?
+        let ident_status = sync_test_new_uuid()?
+        let ident_task_name = sync_test_new_uuid()?
+        let g1 = sync_test_new_uuid()?
+        let g2 = sync_test_new_uuid()?
+        let g3 = sync_test_new_uuid()?
+        let t1 = sync_test_new_uuid()?
+        let t2 = sync_test_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let status_attr = Attr {
+            id: attr_status.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_status.clone(), etype: "goals".clone(), label: "status".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let task_name_attr = Attr {
+            id: attr_task_name.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_task_name.clone(), etype: "tasks".clone(), label: "name".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone(), status_attr.clone(), task_name_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: g1.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"alpha\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g1.clone(), a: attr_status.clone(), v: std.json.Value.parse("\"open\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g2.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"beta\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g2.clone(), a: attr_status.clone(), v: std.json.Value.parse("\"done\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g3.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"gamma\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: g3.clone(), a: attr_status.clone(), v: std.json.Value.parse("\"open\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: t1.clone(), a: attr_task_name.clone(), v: std.json.Value.parse("\"task one\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: t2.clone(), a: attr_task_name.clone(), v: std.json.Value.parse("\"task two\"") ?? std.json.Value.Null, t: 1 },
+            ],
+            triples_delete: [],
+        }
+        let committed = sync_test_commit(mut opt, aid.clone(), plan)?
+
+        // Production handle_init always clears admin, so craft an inited admin
+        // session directly: start-sync requires an admin session.
+        let session = Session.new("sync-sess-a")
+        session.app_id = aid.clone()
+        session.inited = true
+        session.admin = true
+
+        let store = Store.new()
+        let msg = "{\"op\":\"start-sync\",\"client-event-id\":\"se-1\",\"q\":{\"goals\":{\"$\":{\"order\":{\"title\":\"asc\"}}}}}"
+        let result = handle_message_with_storage(mut store, mut session, msg, 1, mut opt)
+
+        // ok frame, one batch frame, finish frame.
+        assert result.replies.len() == 3
+        let ok = result.replies[0]
+        assert ok.contains("\"start-sync-ok\"")
+        assert ok.contains("\"client-event-id\":\"se-1\"")
+        assert ok.contains("\"q\":{\"goals\":{\"$\":{\"order\":{\"title\":\"asc\"}}}}")
+        let ok_parsed = std.json.Value.parse(ok) ?? std.json.Value.Null
+        let sub_id = json_str_field(ok_parsed.clone(), "subscription-id") ?? ""
+        let token = json_str_field(ok_parsed.clone(), "token") ?? ""
+        assert sub_id.len() == 36
+        assert token.len() == 36
+
+        let batch = result.replies[1]
+        assert batch.contains("\"sync-load-batch\"")
+        assert batch.contains("\"subscription-id\":\"${sub_id}\"")
+        let batch_parsed = std.json.Value.parse(batch) ?? std.json.Value.Null
+        let rows = json_get(batch_parsed.clone(), "join-rows") ?? std.json.Value.Null
+        assert rows.is_array()
+        assert rows.len() == 3
+        let want_e = [g1.clone(), g2.clone(), g3.clone()]
+        let i: u64 = 0
+        while i < rows.len() {
+            let row = rows.at(i) catch { NotFound {} => std.json.Value.Null }
+            assert row.is_array()
+            assert row.len() == 2
+            let tr0 = row.at(0) catch { NotFound {} => std.json.Value.Null }
+            let ent = (tr0.at(0) catch { NotFound {} => std.json.Value.Null }).as_str() ?? ""
+            assert ent == want_e[i]
+            let j: u64 = 0
+            while j < row.len() {
+                let tr = row.at(j) catch { NotFound {} => std.json.Value.Null }
+                assert tr.len() == 4
+                let a_id = (tr.at(1) catch { NotFound {} => std.json.Value.Null }).as_str() ?? ""
+                assert a_id == attr_title || a_id == attr_status
+                let n_v = tr.at(3) catch { NotFound {} => std.json.Value.Null }
+                let n = n_v.as_i64() ?? -1
+                // `n` is the triple's tx stamp, preserved from the seeded plan.
+                assert n == 1
+                j += 1
+            }
+            i += 1
+        }
+        assert !batch.contains(attr_task_name.clone())
+        assert !batch.contains(t1.clone())
+
+        let fin = result.replies[2]
+        assert fin.contains("\"sync-init-finish\"")
+        assert fin.contains("\"subscription-id\":\"${sub_id}\"")
+        let fin_parsed = std.json.Value.parse(fin) ?? std.json.Value.Null
+        let fin_tx = match json_get(fin_parsed.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert fin_tx == committed.tx_id
+
+        match store.sync_subs.lookup(sub_id.clone()) {
+            .Some(sub) => {
+                assert sub.app_id == aid
+                assert sub.table == "goals"
+                assert sub.token == token
+                assert sub.watermark == committed.tx_id
+                assert sub.session_id == "sync-sess-a"
+            }
+            .None => fail StorageError.Codec { message: "start-sync did not register the subscription" },
+        }
+    }
+}
+
+// Task A.5 (admin sessions on init) test: init resolves `__admin-token`
+// against app_admin_tokens scoped by both token and app id, init-ok echoes
+// the resolved admin state (reply string and session field), and start-sync
+// stays admin-only.
+@tag("postgres")
+test "postgres init resolves the admin token and start-sync is admin-only" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(sync_test_open_storage()?)
+        defer sync_test_close_opt(move opt)
+        let aid = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid)?
+
+        // Seed the app (commit_plan upserts the apps row) with a `title` attr
+        // on goals so the start-sync query below evaluates.
+        let attr_title = sync_test_new_uuid()?
+        let ident_title = sync_test_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [],
+            triples_delete: [],
+        }
+        let _ = sync_test_commit(mut opt, aid.clone(), plan)?
+
+        // Seed an admin token bound to this app.
+        let good_token = sync_test_new_uuid()?
+        let good_uuid = try { pg.decode_uuid(good_token.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let app_uuid = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let ins = sync_test_exec(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [pg.Param.uuid(good_uuid), pg.Param.uuid(app_uuid)])?
+        assert ins == 1
+
+        // (1) init with a valid __admin-token yields an admin session and the
+        // init-ok reply echoes admin? true; start-sync then succeeds. The
+        // table is empty, so the reply is ok + finish with no batch frames.
+        let store = Store.new()
+        let session = Session.new("sync-sess-a5-admin")
+        let init_admin_msg = "{\"op\":\"init\",\"client-event-id\":\"a5-init-1\",\"app-id\":\"${aid}\",\"__admin-token\":\"${good_token}\"}"
+        let r_admin = handle_message_with_storage(mut store, mut session, init_admin_msg, 1, mut opt)
+        assert r_admin.replies.len() == 1
+        assert r_admin.replies[0].contains("\"op\":\"init-ok\"")
+        assert r_admin.replies[0].contains("\"admin?\":true")
+        assert session.inited
+        assert session.admin
+
+        let sync_msg = "{\"op\":\"start-sync\",\"client-event-id\":\"a5-sync-1\",\"q\":{\"goals\":{\"$\":{\"order\":{\"title\":\"asc\"}}}}}"
+        let r_sync = handle_message_with_storage(mut store, mut session, sync_msg, 1, mut opt)
+        assert r_sync.replies.len() == 2
+        assert r_sync.replies[0].contains("\"op\":\"start-sync-ok\"")
+        assert r_sync.replies[1].contains("\"op\":\"sync-init-finish\"")
+
+        // (2) a well-formed but unknown token fails the init with the
+        // upstream message.
+        let bad_token = sync_test_new_uuid()?
+        let store_bad = Store.new()
+        let session_bad = Session.new("sync-sess-a5-bad")
+        let bad_msg = "{\"op\":\"init\",\"client-event-id\":\"a5-init-2\",\"app-id\":\"${aid}\",\"__admin-token\":\"${bad_token}\"}"
+        let r_bad = handle_message_with_storage(mut store_bad, mut session_bad, bad_msg, 1, mut opt)
+        assert r_bad.replies.len() == 1
+        assert r_bad.replies[0].contains("\"message\":\"This admin token may be expired or invalid. Or you may have provided an incorrect app ID.\"")
+        assert !session_bad.inited
+        assert !session_bad.admin
+
+        // (3) a malformed (non-UUID) token fails the init with the same
+        // upstream message.
+        let store_mal = Store.new()
+        let session_mal = Session.new("sync-sess-a5-malformed")
+        let mal_msg = "{\"op\":\"init\",\"client-event-id\":\"a5-init-3\",\"app-id\":\"${aid}\",\"__admin-token\":\"not-a-uuid\"}"
+        let r_mal = handle_message_with_storage(mut store_mal, mut session_mal, mal_msg, 1, mut opt)
+        assert r_mal.replies.len() == 1
+        assert r_mal.replies[0].contains("\"message\":\"This admin token may be expired or invalid. Or you may have provided an incorrect app ID.\"")
+        assert !session_mal.inited
+        assert !session_mal.admin
+
+        // (4) init without a token stays non-admin and start-sync is
+        // rejected with the upstream message.
+        let store_plain = Store.new()
+        let session_plain = Session.new("sync-sess-a5-plain")
+        let plain_msg = "{\"op\":\"init\",\"client-event-id\":\"a5-init-4\",\"app-id\":\"${aid}\"}"
+        let r_plain = handle_message_with_storage(mut store_plain, mut session_plain, plain_msg, 1, mut opt)
+        assert r_plain.replies.len() == 1
+        assert r_plain.replies[0].contains("\"op\":\"init-ok\"")
+        assert r_plain.replies[0].contains("\"admin?\":false")
+        assert session_plain.inited
+        assert !session_plain.admin
+        let r_denied = handle_message_with_storage(mut store_plain, mut session_plain, sync_msg, 1, mut opt)
+        assert r_denied.replies.len() == 1
+        assert r_denied.replies[0].contains("\"message\":\"start-sync is currently supported for admins only.\"")
+    }
+}
+
+// Task B (commit-driven pushes + resync) test: a committed transaction on the
+// subscribing app pushes exactly one sync-update-triples frame to the
+// subscribing session only, carrying the add/retract diffs filtered to the
+// subscribed namespace with every triple's 4th component (`n`) equal to the
+// triple's stored created-at timestamp (never the committing tx id, which
+// stays only on the message envelope); resync-table from the stale start-sync
+// watermark replays exactly that tx with identical 4th components, an
+// up-to-date watermark replays nothing and advances the subscription
+// watermark, and a bad token errors.
+@tag("postgres")
+test "postgres transact pushes sync-update-triples to the subscriber and resync-table replays after the watermark" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(sync_test_open_storage()?)
+        defer sync_test_close_opt(move opt)
+        let aid = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid)?
+
+        // Seed a `title` attr on goals, a `label` attr on tasks, and one
+        // goals triple that the transaction below will retract.
+        let attr_title = sync_test_new_uuid()?
+        let ident_title = sync_test_new_uuid()?
+        let attr_label = sync_test_new_uuid()?
+        let ident_label = sync_test_new_uuid()?
+        let g1 = sync_test_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let label_attr = Attr {
+            id: attr_label.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_label.clone(), etype: "tasks".clone(), label: "label".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let seed_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone(), label_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: g1.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"seed\"") ?? std.json.Value.Null, t: 1 },
+            ],
+            triples_delete: [],
+        }
+        let seed = sync_test_commit(mut opt, aid.clone(), seed_plan)?
+
+        // (1) subscribe as admin on session 1.
+        let store = Store.new()
+        let session1 = Session.new("sync-sess-b-sub")
+        session1.app_id = aid.clone()
+        session1.inited = true
+        session1.admin = true
+        let start_msg = "{\"op\":\"start-sync\",\"client-event-id\":\"b-start-1\",\"q\":{\"goals\":{\"$\":{\"order\":{\"title\":\"asc\"}}}}}"
+        let r_start = handle_message_with_storage(mut store, mut session1, start_msg, 1, mut opt)
+        assert r_start.replies.len() == 3
+        assert r_start.replies[0].contains("\"op\":\"start-sync-ok\"")
+        let ok_parsed = std.json.Value.parse(r_start.replies[0]) ?? std.json.Value.Null
+        let sub_id = json_str_field(ok_parsed.clone(), "subscription-id") ?? ""
+        let token = json_str_field(ok_parsed.clone(), "token") ?? ""
+        assert sub_id.len() == 36
+        assert token.len() == 36
+
+        // The snapshot's stored created-at timestamps anchor the 4th-component
+        // space: the seeded goal streams as the single sync-load-batch row.
+        let snap_parsed = std.json.Value.parse(r_start.replies[1]) ?? std.json.Value.Null
+        let snap_rows = json_get(snap_parsed.clone(), "join-rows") ?? std.json.Value.Null
+        assert snap_rows.is_array()
+        assert snap_rows.len() == 1
+        let snap_row = snap_rows.at(0) catch { NotFound {} => std.json.Value.Null }
+        // Each join-row is one entity's triple list: [ [e, a, v, t], ... ].
+        let snap_triple = snap_row.at(0) catch { NotFound {} => std.json.Value.Null }
+        let snap_t = (snap_triple.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+
+        // (2) a second, plain session on the same app commits a transaction
+        // touching goals (one add, one retract) and another namespace (tasks).
+        // The push must carry exactly the goals diffs once, to the
+        // subscribing session only, each diff carrying the stored triple's
+        // created-at timestamp.
+        let g2 = sync_test_new_uuid()?
+        let t1 = sync_test_new_uuid()?
+        let session2 = Session.new("sync-sess-b-tx")
+        session2.app_id = aid.clone()
+        session2.inited = true
+        let tx_msg = "{\"op\":\"transact\",\"client-event-id\":\"b-tx-1\",\"tx-steps\":[[\"add-triple\",\"${g2}\",\"${attr_title}\",\"fresh\"],[\"retract-triple\",\"${g1}\",\"${attr_title}\",\"seed\"],[\"add-triple\",\"${t1}\",\"${attr_label}\",\"lab\"]]}"
+        let r_tx = handle_message_with_storage(mut store, mut session2, tx_msg, 2, mut opt)
+        assert r_tx.replies.len() == 1
+        assert r_tx.replies[0].contains("\"op\":\"transact-ok\"")
+        let tx_ok_parsed = std.json.Value.parse(r_tx.replies[0]) ?? std.json.Value.Null
+        let tx1 = match json_get(tx_ok_parsed.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        // Tx ids are opaque ordering tokens from a sequence shared across
+        // concurrently committing tests: require only that this tx lands
+        // after the seed, which is what the resync watermark filter needs.
+        assert tx1 > seed.tx_id
+
+        assert r_tx.peer_messages.len() == 1
+        let push = r_tx.peer_messages[0]
+        assert push.app_id == aid
+        assert push.session_id == "sync-sess-b-sub"
+        assert push.text.contains("\"op\":\"sync-update-triples\"")
+        assert push.text.contains("\"subscription-id\":\"${sub_id}\"")
+        assert !push.text.contains(attr_label.clone())
+        assert !push.text.contains(t1.clone())
+        let push_parsed = std.json.Value.parse(push.text) ?? std.json.Value.Null
+        let push_txes = json_get(push_parsed.clone(), "txes") ?? std.json.Value.Null
+        assert push_txes.is_array()
+        assert push_txes.len() == 1
+        let push_tx = push_txes.at(0) catch { NotFound {} => std.json.Value.Null }
+        let push_txid = match json_get(push_tx.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert push_txid == tx1
+        let push_chs = json_get(push_tx.clone(), "changes") ?? std.json.Value.Null
+        assert push_chs.is_array()
+        assert push_chs.len() == 2
+        let c_add = push_chs.at(0) catch { NotFound {} => std.json.Value.Null }
+        assert (json_str_field(c_add.clone(), "action") ?? "") == "added"
+        let tr_add = json_get(c_add.clone(), "triple") ?? std.json.Value.Null
+        assert tr_add.is_array()
+        assert tr_add.len() == 4
+        assert ((tr_add.at(0) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == g2
+        assert ((tr_add.at(1) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == attr_title
+        assert ((tr_add.at(2) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == "fresh"
+        // `n` (the 4th component) is the triple's stored created-at, not the
+        // committing tx id: the added triple is stamped strictly above the
+        // snapshot's largest stored timestamp.
+        let n_add = (tr_add.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+        assert n_add > snap_t
+        let c_rm = push_chs.at(1) catch { NotFound {} => std.json.Value.Null }
+        assert (json_str_field(c_rm.clone(), "action") ?? "") == "removed"
+        let tr_rm = json_get(c_rm.clone(), "triple") ?? std.json.Value.Null
+        assert tr_rm.is_array()
+        assert tr_rm.len() == 4
+        assert ((tr_rm.at(0) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == g1
+        assert ((tr_rm.at(1) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == attr_title
+        assert ((tr_rm.at(2) catch { NotFound {} => std.json.Value.Null }).as_str() ?? "") == "seed"
+        // The retract carries the removed triple's own stored created-at —
+        // exactly the timestamp its snapshot row showed.
+        let n_rm = (tr_rm.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+        assert n_rm == snap_t
+
+        // (3) resync-table with the stale start-sync watermark replays
+        // exactly the committed tx with the same diffs.
+        let resync_msg = "{\"op\":\"resync-table\",\"client-event-id\":\"b-resync-1\",\"subscription-id\":\"${sub_id}\",\"token\":\"${token}\",\"tx-id\":${i64_text(seed.tx_id)}}"
+        let r_resync = handle_message_with_storage(mut store, mut session1, resync_msg, 3, mut opt)
+        assert r_resync.replies.len() == 1
+        let replay = r_resync.replies[0]
+        assert replay.contains("\"op\":\"sync-update-triples\"")
+        assert replay.contains("\"subscription-id\":\"${sub_id}\"")
+        let replay_parsed = std.json.Value.parse(replay) ?? std.json.Value.Null
+        let rtxes = json_get(replay_parsed.clone(), "txes") ?? std.json.Value.Null
+        assert rtxes.is_array()
+        assert rtxes.len() == 1
+        let r_tx0 = rtxes.at(0) catch { NotFound {} => std.json.Value.Null }
+        let r_txid = match json_get(r_tx0.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert r_txid == tx1
+        let r_chs = json_get(r_tx0.clone(), "changes") ?? std.json.Value.Null
+        assert r_chs.is_array()
+        assert r_chs.len() == 2
+        // The replay must carry the same diffs as the original push, including
+        // identical stored created-at 4th components.
+        let r_c_add = r_chs.at(0) catch { NotFound {} => std.json.Value.Null }
+        let r_c_rm = r_chs.at(1) catch { NotFound {} => std.json.Value.Null }
+        let r_tr_add = json_get(r_c_add.clone(), "triple") ?? std.json.Value.Null
+        let r_tr_rm = json_get(r_c_rm.clone(), "triple") ?? std.json.Value.Null
+        let r_n_add = (r_tr_add.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+        let r_n_rm = (r_tr_rm.at(3) catch { NotFound {} => std.json.Value.Null }).as_i64() ?? -1
+        assert r_n_add == n_add
+        assert r_n_rm == n_rm
+        assert replay.contains("\"triple\":[\"${g2}\",\"${attr_title}\",\"fresh\",${i64_text(n_add)}]")
+        assert replay.contains("\"triple\":[\"${g1}\",\"${attr_title}\",\"seed\",${i64_text(n_rm)}]")
+        assert !replay.contains(attr_label.clone())
+        assert !replay.contains(t1.clone())
+
+        // (4) resync at the current tx id replays nothing and advances the
+        // subscription watermark; the replay log is retained.
+        let resync_now_msg = "{\"op\":\"resync-table\",\"client-event-id\":\"b-resync-2\",\"subscription-id\":\"${sub_id}\",\"token\":\"${token}\",\"tx-id\":${i64_text(tx1)}}"
+        let r_now = handle_message_with_storage(mut store, mut session1, resync_now_msg, 4, mut opt)
+        assert r_now.replies.len() == 1
+        let now_parsed = std.json.Value.parse(r_now.replies[0]) ?? std.json.Value.Null
+        let now_txes = json_get(now_parsed.clone(), "txes") ?? std.json.Value.Null
+        assert now_txes.is_array()
+        assert now_txes.len() == 0
+        match store.sync_subs.lookup(sub_id.clone()) {
+            .Some(sub) => {
+                assert sub.watermark == tx1
+                assert sub.tx_log.len() == 1
+            }
+            .None => fail StorageError.Codec { message: "resync lost the subscription" },
+        }
+
+        // (5) resync with a wrong token errors and leaves no replay.
+        let bad_token = sync_test_new_uuid()?
+        let bad_msg = "{\"op\":\"resync-table\",\"client-event-id\":\"b-resync-3\",\"subscription-id\":\"${sub_id}\",\"token\":\"${bad_token}\",\"tx-id\":0}"
+        let r_bad = handle_message_with_storage(mut store, mut session1, bad_msg, 5, mut opt)
+        assert r_bad.replies.len() == 1
+        assert r_bad.replies[0].contains("\"op\":\"error\"")
+        assert r_bad.replies[0].contains("requires a valid subscription id and token")
+    }
+}
+
+// Task C (lifecycle and edge cases): remove-sync keeps or tears down the
+// subscription, the start-sync error matrix returns distinct descriptive
+// errors keyed by client-event-id, an empty namespace streams ok + finish
+// with no batches, and pushes never cross apps.
+@tag("postgres")
+test "postgres remove-sync lifecycle, distinct error matrix, and empty-table sync" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(sync_test_open_storage()?)
+        defer sync_test_close_opt(move opt)
+        let aid = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid)?
+
+        // Seed one goals.title attr and a single goal; the tasks namespace
+        // stays empty for the no-batch assertion below.
+        let attr_title = sync_test_new_uuid()?
+        let ident_title = sync_test_new_uuid()?
+        let g1 = sync_test_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let seed_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: g1.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"seed\"") ?? std.json.Value.Null, t: 1 },
+            ],
+            triples_delete: [],
+        }
+        let seed = sync_test_commit(mut opt, aid.clone(), seed_plan)?
+
+        let store = Store.new()
+
+        // (1) error matrix — each violation replies through error_json keyed
+        // by client-event-id with its own distinct descriptive message.
+        let s_ni = Session.new("c-noinit")
+        s_ni.app_id = aid.clone()
+        let r_ni = handle_message_with_storage(mut store, mut s_ni, "{\"op\":\"start-sync\",\"client-event-id\":\"c-e1\",\"q\":{\"goals\":{}}}", 1, mut opt)
+        assert r_ni.replies.len() == 1
+        assert r_ni.replies[0].contains("\"op\":\"error\"")
+        assert r_ni.replies[0].contains("\"client-event-id\":\"c-e1\"")
+        let p_ni = std.json.Value.parse(r_ni.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_ni.clone(), "message") ?? "") == "`init` has not run for this session."
+
+        let s_na = Session.new("c-nonadmin")
+        s_na.app_id = aid.clone()
+        s_na.inited = true
+        let r_na = handle_message_with_storage(mut store, mut s_na, "{\"op\":\"start-sync\",\"client-event-id\":\"c-e2\",\"q\":{\"goals\":{}}}", 2, mut opt)
+        assert r_na.replies.len() == 1
+        assert r_na.replies[0].contains("\"op\":\"error\"")
+        assert r_na.replies[0].contains("\"client-event-id\":\"c-e2\"")
+        let p_na = std.json.Value.parse(r_na.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_na.clone(), "message") ?? "") == "start-sync is currently supported for admins only."
+
+        let c_admin = Session.new("c-admin")
+        c_admin.app_id = aid.clone()
+        c_admin.inited = true
+        c_admin.admin = true
+
+        let r_zero = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"c-e3\",\"q\":{}}", 3, mut opt)
+        assert r_zero.replies.len() == 1
+        assert r_zero.replies[0].contains("\"client-event-id\":\"c-e3\"")
+        let p_zero = std.json.Value.parse(r_zero.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_zero.clone(), "message") ?? "") == "`start-sync` requires exactly one top-level namespace in the query."
+
+        let r_multi = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"c-e4\",\"q\":{\"goals\":{},\"tasks\":{}}}", 4, mut opt)
+        assert r_multi.replies.len() == 1
+        assert r_multi.replies[0].contains("\"client-event-id\":\"c-e4\"")
+        let p_multi = std.json.Value.parse(r_multi.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_multi.clone(), "message") ?? "") == "`start-sync` requires exactly one top-level namespace in the query."
+
+        let r_where = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"c-e5\",\"q\":{\"goals\":{\"where\":{\"title\":\"x\"}}}}", 5, mut opt)
+        assert r_where.replies.len() == 1
+        assert r_where.replies[0].contains("\"client-event-id\":\"c-e5\"")
+        let p_where = std.json.Value.parse(r_where.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_where.clone(), "message") ?? "") == "`start-sync` does not support `where` restrictions."
+
+        let r_link = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"c-e6\",\"q\":{\"goals\":{\"link\":{\"foreign\":\"tasks\"}}}}", 6, mut opt)
+        assert r_link.replies.len() == 1
+        assert r_link.replies[0].contains("\"client-event-id\":\"c-e6\"")
+        let p_link = std.json.Value.parse(r_link.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_link.clone(), "message") ?? "") == "`start-sync` does not support `link` restrictions."
+
+        // (2) empty namespace: start-sync-ok + sync-init-finish, no
+        // sync-load-batch frames, and the finish carries the app's tx id.
+        let r_empty = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"c-empty\",\"q\":{\"tasks\":{}}}", 7, mut opt)
+        assert r_empty.replies.len() == 2
+        assert r_empty.replies[0].contains("\"op\":\"start-sync-ok\"")
+        assert !r_empty.replies[0].contains("sync-load-batch")
+        assert r_empty.replies[1].contains("\"op\":\"sync-init-finish\"")
+        assert !r_empty.replies[1].contains("sync-load-batch")
+        let fin_parsed = std.json.Value.parse(r_empty.replies[1]) ?? std.json.Value.Null
+        let fin_tx = match json_get(fin_parsed.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert fin_tx == seed.tx_id
+
+        // (3) subscribe to goals; the snapshot streams the seeded entity.
+        let r_start = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"c-start\",\"q\":{\"goals\":{\"$\":{\"order\":{\"title\":\"asc\"}}}}}", 8, mut opt)
+        assert r_start.replies.len() == 3
+        assert r_start.replies[0].contains("\"op\":\"start-sync-ok\"")
+        assert r_start.replies[1].contains("\"sync-load-batch\"")
+        assert r_start.replies[1].contains("\"${g1}\"")
+        let ok_parsed = std.json.Value.parse(r_start.replies[0]) ?? std.json.Value.Null
+        let sub1 = json_str_field(ok_parsed.clone(), "subscription-id") ?? ""
+        let token1 = json_str_field(ok_parsed.clone(), "token") ?? ""
+        assert sub1.len() == 36
+        assert token1.len() == 36
+
+        // (4) remove-sync with an unknown subscription id errors distinctly.
+        let ghost = sync_test_new_uuid()?
+        let r_ghost = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"remove-sync\",\"client-event-id\":\"c-rm-0\",\"subscription-id\":\"${ghost}\",\"keep-subscription\":false}", 9, mut opt)
+        assert r_ghost.replies.len() == 1
+        assert r_ghost.replies[0].contains("\"op\":\"error\"")
+        let p_ghost = std.json.Value.parse(r_ghost.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_ghost.clone(), "message") ?? "") == "`remove-sync` requires a subscription id minted by start-sync for this app."
+
+        // (5) keep-subscription: true — no reply frame, the subscription
+        // stays registered with its token.
+        let r_keep = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"remove-sync\",\"client-event-id\":\"c-rm-1\",\"subscription-id\":\"${sub1}\",\"keep-subscription\":true}", 10, mut opt)
+        assert r_keep.replies.len() == 0
+        match store.sync_subs.lookup(sub1.clone()) {
+            .Some(sub) => {
+                assert sub.token == token1
+            }
+            .None => fail StorageError.Codec { message: "keep-subscription dropped the subscription" },
+        }
+
+        // (6) a plain session commits: the kept subscription still receives
+        // exactly one push, addressed to the subscribing session.
+        let g2 = sync_test_new_uuid()?
+        let s2 = Session.new("c-tx")
+        s2.app_id = aid.clone()
+        s2.inited = true
+        let tx1_msg = "{\"op\":\"transact\",\"client-event-id\":\"c-tx-1\",\"tx-steps\":[[\"add-triple\",\"${g2}\",\"${attr_title}\",\"fresh\"],[\"retract-triple\",\"${g1}\",\"${attr_title}\",\"seed\"]]}"
+        let r_tx1 = handle_message_with_storage(mut store, mut s2, tx1_msg, 11, mut opt)
+        assert r_tx1.replies.len() == 1
+        assert r_tx1.replies[0].contains("\"op\":\"transact-ok\"")
+        let tx1_ok = std.json.Value.parse(r_tx1.replies[0]) ?? std.json.Value.Null
+        let tx1 = match json_get(tx1_ok.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        // Ordering only: the global transactions sequence interleaves with
+        // concurrently committing tests.
+        assert tx1 > seed.tx_id
+        assert r_tx1.peer_messages.len() == 1
+        let push1 = r_tx1.peer_messages[0]
+        assert push1.app_id == aid
+        assert push1.session_id == "c-admin"
+        assert push1.text.contains("\"op\":\"sync-update-triples\"")
+        assert push1.text.contains("\"subscription-id\":\"${sub1}\"")
+
+        // (7) while kept, the token still authorizes resync-table: it
+        // replays the committed tx from the seed watermark.
+        let keep_resync = "{\"op\":\"resync-table\",\"client-event-id\":\"c-resync-keep\",\"subscription-id\":\"${sub1}\",\"token\":\"${token1}\",\"tx-id\":${i64_text(seed.tx_id)}}"
+        let r_keep_resync = handle_message_with_storage(mut store, mut c_admin, keep_resync, 12, mut opt)
+        assert r_keep_resync.replies.len() == 1
+        let kr_parsed = std.json.Value.parse(r_keep_resync.replies[0]) ?? std.json.Value.Null
+        let kr_txes = json_get(kr_parsed.clone(), "txes") ?? std.json.Value.Null
+        assert kr_txes.is_array()
+        assert kr_txes.len() == 1
+
+        // (8) cross-app isolation: a transaction on another app pushes
+        // nothing to this app's subscriber.
+        let aid2 = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid2)?
+        let attr_other = sync_test_new_uuid()?
+        let ident_other = sync_test_new_uuid()?
+        let o1 = sync_test_new_uuid()?
+        let o2 = sync_test_new_uuid()?
+        let other_attr = Attr {
+            id: attr_other.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_other.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let seed2_plan = TransactionPlan {
+            app_id: aid2.clone(),
+            attrs_upsert: [other_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: o1.clone(), a: attr_other.clone(), v: std.json.Value.parse("\"other-seed\"") ?? std.json.Value.Null, t: 1 },
+            ],
+            triples_delete: [],
+        }
+        let _seed2 = sync_test_commit(mut opt, aid2.clone(), seed2_plan)?
+        let sx = Session.new("c-other-app")
+        sx.app_id = aid2.clone()
+        sx.inited = true
+        let tx_other = "{\"op\":\"transact\",\"client-event-id\":\"c-tx-other\",\"tx-steps\":[[\"add-triple\",\"${o2}\",\"${attr_other}\",\"other\"]]}"
+        let r_other = handle_message_with_storage(mut store, mut sx, tx_other, 13, mut opt)
+        assert r_other.replies.len() == 1
+        assert r_other.replies[0].contains("\"op\":\"transact-ok\"")
+        assert r_other.peer_messages.len() == 0
+
+        // (9) keep-subscription: false tears the subscription down — no
+        // reply frame, registry entry gone.
+        let r_drop = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"remove-sync\",\"client-event-id\":\"c-rm-2\",\"subscription-id\":\"${sub1}\",\"keep-subscription\":false}", 14, mut opt)
+        assert r_drop.replies.len() == 0
+        let dropped: bool = match store.sync_subs.lookup(sub1.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        assert !dropped
+
+        // (10) no pushes after teardown.
+        let g3 = sync_test_new_uuid()?
+        let tx2_msg = "{\"op\":\"transact\",\"client-event-id\":\"c-tx-2\",\"tx-steps\":[[\"add-triple\",\"${g3}\",\"${attr_title}\",\"third\"]]}"
+        let r_tx2 = handle_message_with_storage(mut store, mut s2, tx2_msg, 15, mut opt)
+        assert r_tx2.replies.len() == 1
+        assert r_tx2.replies[0].contains("\"op\":\"transact-ok\"")
+        assert r_tx2.peer_messages.len() == 0
+
+        // (11) the torn-down token no longer authorizes resync-table.
+        let dead_resync = "{\"op\":\"resync-table\",\"client-event-id\":\"c-resync-dead\",\"subscription-id\":\"${sub1}\",\"token\":\"${token1}\",\"tx-id\":0}"
+        let r_dead = handle_message_with_storage(mut store, mut c_admin, dead_resync, 16, mut opt)
+        assert r_dead.replies.len() == 1
+        assert r_dead.replies[0].contains("\"op\":\"error\"")
+        assert r_dead.replies[0].contains("requires a valid subscription id and token")
+        let resurrected: bool = match store.sync_subs.lookup(sub1.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        assert !resurrected
+    }
+}
+
+// Task D (bounds): per-session subscription caps reject deterministically,
+// tx logs stay bounded with earliest-retained tracking, resync-table answers
+// resync-required for trimmed watermarks, and same-app pushes stay isolated
+// to each subscribing session.
+@tag("postgres")
+test "postgres sync limits: per-session sub cap, bounded tx log, resync-required, cross-session push isolation" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(sync_test_open_storage()?)
+        defer sync_test_close_opt(move opt)
+        let aid = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid)?
+
+        // Seed one goals.title attr and a single goal.
+        let attr_title = sync_test_new_uuid()?
+        let ident_title = sync_test_new_uuid()?
+        let g1 = sync_test_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let seed_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: g1.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"seed\"") ?? std.json.Value.Null, t: 1 },
+            ],
+            triples_delete: [],
+        }
+        let seed = sync_test_commit(mut opt, aid.clone(), seed_plan)?
+
+        let store = Store.new()
+        store.sync_limits = SyncLimits {
+            max_sync_subs: 4096,
+            max_sync_subs_per_app: 64,
+            max_sync_subs_per_session: 1,
+            max_tx_log_entries: 2,
+        }
+
+        let c_admin = Session.new("c-admin")
+        c_admin.app_id = aid.clone()
+        c_admin.inited = true
+        c_admin.admin = true
+
+        // (1) the first subscription for the session fits the per-session
+        // cap of 1.
+        let r_start_a = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"sl-1\",\"q\":{\"goals\":{}}}", 1, mut opt)
+        assert r_start_a.replies.len() == 3
+        assert r_start_a.replies[0].contains("\"op\":\"start-sync-ok\"")
+        let ok_a = std.json.Value.parse(r_start_a.replies[0]) ?? std.json.Value.Null
+        let sub_a = json_str_field(ok_a.clone(), "subscription-id") ?? ""
+        let token_a = json_str_field(ok_a.clone(), "token") ?? ""
+        assert sub_a.len() == 36
+        assert token_a.len() == 36
+
+        // (2) a second subscription on the same session is rejected
+        // deterministically by the per-session cap.
+        let r_cap = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"sl-2\",\"q\":{\"goals\":{}}}", 2, mut opt)
+        assert r_cap.replies.len() == 1
+        assert r_cap.replies[0].contains("\"op\":\"error\"")
+        assert r_cap.replies[0].contains("subscription limit")
+        let p_cap = std.json.Value.parse(r_cap.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_cap.clone(), "message") ?? "").contains("for this session.")
+
+        // (3) a different session on the same app still gets its own
+        // subscription: per-session caps are independent.
+        let c_admin2 = Session.new("c-admin2")
+        c_admin2.app_id = aid.clone()
+        c_admin2.inited = true
+        c_admin2.admin = true
+        let r_start_b = handle_message_with_storage(mut store, mut c_admin2, "{\"op\":\"start-sync\",\"client-event-id\":\"sl-3\",\"q\":{\"goals\":{}}}", 3, mut opt)
+        assert r_start_b.replies.len() == 3
+        assert r_start_b.replies[0].contains("\"op\":\"start-sync-ok\"")
+        let ok_b = std.json.Value.parse(r_start_b.replies[0]) ?? std.json.Value.Null
+        let sub_b = json_str_field(ok_b.clone(), "subscription-id") ?? ""
+        assert sub_b.len() == 36
+
+        // (4) three committed txes against the bounded log (cap 2); each tx
+        // pushes to both same-app subscribers, each addressed to its own
+        // subscribing session.
+        let g2 = sync_test_new_uuid()?
+        let g3 = sync_test_new_uuid()?
+        let g4 = sync_test_new_uuid()?
+        let tx_a_msg = "{\"op\":\"transact\",\"client-event-id\":\"sl-tx-1\",\"tx-steps\":[[\"add-triple\",\"${g2}\",\"${attr_title}\",\"two\"]]}"
+        let r_tx_a = handle_message_with_storage(mut store, mut c_admin, tx_a_msg, 4, mut opt)
+        assert r_tx_a.replies.len() == 1
+        assert r_tx_a.replies[0].contains("\"op\":\"transact-ok\"")
+        let tx_a_ok = std.json.Value.parse(r_tx_a.replies[0]) ?? std.json.Value.Null
+        let tx1 = match json_get(tx_a_ok.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert tx1 > seed.tx_id
+        assert r_tx_a.peer_messages.len() == 2
+        let seen_a = false
+        let seen_b = false
+        let pi: u64 = 0
+        while pi < r_tx_a.peer_messages.len() {
+            let pm = r_tx_a.peer_messages[pi]
+            if pm.session_id == "c-admin" {
+                assert pm.text.contains("\"subscription-id\":\"${sub_a}\"")
+                seen_a = true
+            }
+            if pm.session_id == "c-admin2" {
+                assert pm.text.contains("\"subscription-id\":\"${sub_b}\"")
+                seen_b = true
+            }
+            pi += 1
+        }
+        assert seen_a
+        assert seen_b
+
+        let tx_b_msg = "{\"op\":\"transact\",\"client-event-id\":\"sl-tx-2\",\"tx-steps\":[[\"add-triple\",\"${g3}\",\"${attr_title}\",\"three\"]]}"
+        let r_tx_b = handle_message_with_storage(mut store, mut c_admin, tx_b_msg, 5, mut opt)
+        assert r_tx_b.replies[0].contains("\"op\":\"transact-ok\"")
+        let tx_b_ok = std.json.Value.parse(r_tx_b.replies[0]) ?? std.json.Value.Null
+        let tx2 = match json_get(tx_b_ok.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert tx2 > tx1
+        assert r_tx_b.peer_messages.len() == 2
+
+        let tx_c_msg = "{\"op\":\"transact\",\"client-event-id\":\"sl-tx-3\",\"tx-steps\":[[\"add-triple\",\"${g4}\",\"${attr_title}\",\"four\"]]}"
+        let r_tx_c = handle_message_with_storage(mut store, mut c_admin, tx_c_msg, 6, mut opt)
+        assert r_tx_c.replies[0].contains("\"op\":\"transact-ok\"")
+        let tx_c_ok = std.json.Value.parse(r_tx_c.replies[0]) ?? std.json.Value.Null
+        let tx3 = match json_get(tx_c_ok.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert tx3 > tx2
+        assert r_tx_c.peer_messages.len() == 2
+
+        // (5) the log kept only the newest two entries and tracks the
+        // earliest retained tx id.
+        match store.sync_subs.lookup(sub_a.clone()) {
+            .Some(sub) => {
+                assert sub.tx_log.len() == 2
+                assert sub.tx_log[0].tx_id == tx2
+                assert sub.tx_log[1].tx_id == tx3
+                assert sub.earliest_retained_tx == tx2
+            }
+            .None => fail StorageError.Codec { message: "bounded log test lost the subscription" },
+        }
+
+        // (6) resync at the trimmed watermark can no longer replay: the
+        // client must start-sync again.
+        let stale_resync = "{\"op\":\"resync-table\",\"client-event-id\":\"sl-resync-stale\",\"subscription-id\":\"${sub_a}\",\"token\":\"${token_a}\",\"tx-id\":${i64_text(tx1)}}"
+        let r_stale = handle_message_with_storage(mut store, mut c_admin, stale_resync, 7, mut opt)
+        assert r_stale.replies.len() == 1
+        assert r_stale.replies[0].contains("\"op\":\"error\"")
+        assert r_stale.replies[0].contains("resync required")
+
+        // (7) resync at the retained watermark replays exactly tx3.
+        let ok_resync = "{\"op\":\"resync-table\",\"client-event-id\":\"sl-resync-ok\",\"subscription-id\":\"${sub_a}\",\"token\":\"${token_a}\",\"tx-id\":${i64_text(tx2)}}"
+        let r_resync = handle_message_with_storage(mut store, mut c_admin, ok_resync, 8, mut opt)
+        assert r_resync.replies.len() == 1
+        let rr = std.json.Value.parse(r_resync.replies[0]) ?? std.json.Value.Null
+        let rr_txes = json_get(rr.clone(), "txes") ?? std.json.Value.Null
+        assert rr_txes.is_array()
+        assert rr_txes.len() == 1
+
+        // (8) once the log has been trimmed, an absent tx-id can no longer be
+        // answered faithfully: it must return resync-required as well.
+        let no_tx_resync = "{\"op\":\"resync-table\",\"client-event-id\":\"sl-resync-absent\",\"subscription-id\":\"${sub_a}\",\"token\":\"${token_a}\"}"
+        let r_no_tx = handle_message_with_storage(mut store, mut c_admin, no_tx_resync, 9, mut opt)
+        assert r_no_tx.replies.len() == 1
+        assert r_no_tx.replies[0].contains("\"op\":\"error\"")
+        assert r_no_tx.replies[0].contains("resync required")
+    }
+}

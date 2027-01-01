@@ -3,7 +3,7 @@ namespace instant_blood
 // Transaction planning seam shared with later protocol integration. The
 // protocol validates against AppDb first; Storage.commit_plan persists the
 // planned delta atomically in one SQL transaction.
-pub struct TripleKey { pub e: str, pub a: str, pub v: std.json.Value }
+pub struct TripleKey { pub e: str, pub a: str, pub v: std.json.Value, pub t: i64 }
 
 pub struct TransactionPlan {
     pub app_id: str,
@@ -118,7 +118,9 @@ pub fn TransactionPlan.between(before: AppDb, after: AppDb) -> TransactionPlan {
     let triples_delete: Vec<TripleKey> = []
     for old in before.triples {
         if !triple_exists(after.triples, old.e, old.a, old.v) {
-            triples_delete.push(TripleKey { e: old.e.clone(), a: old.a.clone(), v: old.v.clone() })
+            // `t` keeps the removed triple's stored created-at so sync pushes
+            // report the original timestamp instead of the committing tx id.
+            triples_delete.push(TripleKey { e: old.e.clone(), a: old.a.clone(), v: old.v.clone(), t: old.t })
         }
     }
     TransactionPlan {

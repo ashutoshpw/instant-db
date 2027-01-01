@@ -34,7 +34,7 @@ pub fn Session.new(id: str) -> Session {
     }
 }
 
-pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms: i64) -> HandleResult {
+pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms: i64) -> HandleResult needs { std.sys.Random } {
     let parsed = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => {
             return HandleResult {
@@ -51,7 +51,14 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
             .Some(value) => !value.is_null(),
             .None => false,
         }
-        return handle_init(mut store, mut session, parsed, event_id, Option.None<User>, token_present)
+        // The in-memory path has no storage to resolve an `__admin-token`
+        // against, so a token-bearing init fails closed with the upstream
+        // error, mirroring how an unresolvable refresh token is handled.
+        let admin: Result<bool, str> = match json_str_field(parsed.clone(), "__admin-token") {
+            .Some(_) => .Err(admin_token_invalid_message()),
+            .None => .Ok(false),
+        }
+        return handle_init(mut store, mut session, parsed, event_id, Option.None<User>, token_present, admin)
     }
     if !session.inited {
         return HandleResult {
@@ -69,6 +76,15 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
     if op == "transact" {
         return handle_transact(mut store, session, parsed, event_id, now_ms)
     }
+    if op == "start-sync" {
+        return handle_start_sync(mut store, session, parsed, event_id)
+    }
+    if op == "resync-table" {
+        return handle_resync_table(mut store, session, parsed, event_id)
+    }
+    if op == "remove-sync" {
+        return handle_remove_sync(mut store, session, parsed, event_id)
+    }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
     }
@@ -81,7 +97,7 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
 
 // Storage-aware entry point used by the server. Existing in-memory tests keep
 // using `handle_message` above; passing `Option.None` here behaves the same.
-pub fn handle_message_with_storage(mut store: Store, mut session: Session, text: str, now_ms: i64, mut storage: Option<Storage>) -> HandleResult needs { std.sys.Net, std.sys.Poll } {
+pub fn handle_message_with_storage(mut store: Store, mut session: Session, text: str, now_ms: i64, mut storage: Option<Storage>) -> HandleResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let parsed = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => {
             return HandleResult {
@@ -124,7 +140,12 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
                 }
             }
         }
-        return handle_init(mut store, mut session, parsed, event_id, auth_user, token_present)
+        let admin: Result<bool, str> = if session.inited || app_id.len() == 0 {
+            .Ok(false)
+        } else {
+            resolve_init_admin(mut storage, app_id.clone(), parsed.clone())
+        }
+        return handle_init(mut store, mut session, parsed, event_id, auth_user, token_present, admin)
     }
     if !session.inited {
         return HandleResult {
@@ -160,6 +181,35 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
         }
         return handle_transact_with_storage(mut store, session, parsed, event_id, now_ms, mut storage)
     }
+    if op == "start-sync" {
+        try {
+            ensure_app_loaded(mut storage, mut store, session.app_id.clone())?
+        } catch {
+            e => return HandleResult {
+                replies: [error_json(event_id, "start-sync", storage_error_message(e))],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+        return handle_start_sync(mut store, session, parsed, event_id)
+    }
+    if op == "resync-table" {
+        try {
+            ensure_app_loaded(mut storage, mut store, session.app_id.clone())?
+        } catch {
+            e => return HandleResult {
+                replies: [error_json(event_id, "resync-table", storage_error_message(e))],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+        return handle_resync_table(mut store, session, parsed, event_id)
+    }
+    if op == "remove-sync" {
+        // Registry-only op: no storage load needed. Teardown takes effect
+        // immediately for the commit-driven push loop and resync-table.
+        return handle_remove_sync(mut store, session, parsed, event_id)
+    }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
     }
@@ -190,6 +240,48 @@ priv fn resolve_init_user(mut storage: Option<Storage>, app_id: str, token: str)
     let old_storage = std.mem.replace(mut storage, Option.Some(move s))
     discard_storage_option(move old_storage)
     resolved
+}
+
+// Upstream's message for an `__admin-token` that does not resolve against
+// app_admin_tokens for the initing session's app (upstream handle-init!).
+priv fn admin_token_invalid_message() -> str {
+    "This admin token may be expired or invalid. Or you may have provided an incorrect app ID."
+}
+
+// Resolves the `__admin-token` field of an init message: absent -> .Ok(false)
+// (the session stays non-admin); present -> validate against app_admin_tokens
+// scoped by BOTH the token and the app id. A malformed token, an unknown
+// token (for this app), or a lookup failure fails closed with the upstream
+// error, failing the init.
+priv fn resolve_init_admin(mut storage: Option<Storage>, app_id: str, msg: std.json.Value) -> Result<bool, str> needs { std.sys.Net, std.sys.Poll } {
+    let token = match json_str_field(msg, "__admin-token") {
+        .Some(value) => value,
+        .None => return .Ok(false),
+    }
+    let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return .Err(admin_token_invalid_message()),
+        .Some(s) => s,
+    }
+    let res: Result<bool, str> = try {
+        let tok = pg.decode_uuid(token)?
+        let app = pg.decode_uuid(app_id.clone())?
+        let qres = s.conn.query(
+            "SELECT 1 FROM app_admin_tokens WHERE token=$1 AND app_id=$2 LIMIT 1",
+            [pg.Param.uuid(tok), pg.Param.uuid(app)],
+            603,
+            .Auto,
+        )?
+        if qres.rows.len() == 0 {
+            // A well-formed token that matches no row (for this app) is
+            // invalid, not merely non-admin: upstream fails the init.
+            .Err(admin_token_invalid_message())
+        } else {
+            .Ok(true)
+        }
+    } catch { _ => .Err(admin_token_invalid_message()) }
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    discard_storage_option(move old_storage)
+    res
 }
 
 priv fn ensure_app_loaded(mut storage: Option<Storage>, mut store: Store, app_id: str) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
@@ -233,6 +325,9 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
         }
     }
     let tx_id: i64 = 0
+    // sync-update-triples pushes for committed transactions; filled only on
+    // the storage-backed path, strictly after Storage.commit_plan succeeds.
+    let sync_pushes: Vec<PeerMessage> = []
     match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => { tx_id = next.tx_id }
         .Some(s) => {
@@ -252,6 +347,33 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
             }
             next.tx_id = committed.tx_id
             tx_id = committed.tx_id
+            // Map the committed transaction's triple diffs to every table
+            // subscription on this app and push only after the durable
+            // commit succeeded — the same no-broadcast-before-commit
+            // invariant as the storage milestone. Pushes go to the
+            // subscribing session only, never across apps.
+            let attrs_after = next.attrs.clone()
+            let sub_ids = store.sync_subs.keys()
+            for sid in sub_ids {
+                match store.sync_subs.lookup(sid.clone()) {
+                    .Some(sub) => {
+                        if sub.app_id == session.app_id {
+                            let changes = sync_table_changes(attrs_after.clone(), sub.table.clone(), plan.clone())
+                            if changes.len() > 0 {
+                                let update = SyncTxUpdate { tx_id, changes }
+                                let trimmed_sub = SyncSub.append_tx(sub.clone(), update.clone(), store.sync_limits.max_tx_log_entries)
+                                store.sync_subs.insert(sid.clone(), trimmed_sub)
+                                sync_pushes.push(PeerMessage {
+                                    app_id: session.app_id.clone(),
+                                    session_id: sub.session_id.clone(),
+                                    text: sync_updates_json(sid.clone(), [update]),
+                                })
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
         }
     }
     store.apps.insert(session.app_id.clone(), next)
@@ -264,11 +386,11 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
     HandleResult {
         replies: [out.to_str() ?? "{}"],
         refresh_app: .Some(session.app_id.clone()),
-        peer_messages: [],
+        peer_messages: sync_pushes,
     }
 }
 
-priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value, event_id: str, auth_user: Option<User>, token_present: bool) -> HandleResult {
+priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value, event_id: str, auth_user: Option<User>, token_present: bool, admin: Result<bool, str>) -> HandleResult {
     if session.inited {
         return HandleResult {
             replies: [error_json(event_id, "init", "`init` has already run for this session.")],
@@ -291,6 +413,16 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
             peer_messages: [],
         }
     }
+    let admin_ok = match admin {
+        .Ok(value) => value
+        .Err(message) => {
+            return HandleResult {
+                replies: [error_json(event_id, "init", message)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
     let user_json = match auth_user.clone() {
         .Some(user) => user_to_json(user)
         .None => "null".clone()
@@ -299,7 +431,7 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
     session.app_id = app_id.clone()
     session.inited = true
     session.user = auth_user.clone()
-    session.admin = false
+    session.admin = admin_ok
     let attrs = match store.apps.lookup(app_id.clone()) {
         .Some(db) => attrs_json(db)
         .None => "[]"
@@ -313,7 +445,13 @@ priv fn handle_init(mut store: Store, mut session: Session, msg: std.json.Value,
     json_escape_into(mut out, app_id)
     out.push_str("},\"user\":")
     out.push_str(user_json)
-    out.push_str(",\"admin?\":false},\"attrs\":")
+    out.push_str(",\"admin?\":")
+    if admin_ok {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str("},\"attrs\":")
     out.push_str(attrs)
     out.push_str(",\"app-status\":{\"status\":\"active\"}}")
     HandleResult {
@@ -668,4 +806,527 @@ pub fn error_json(event_id: str, op: str, message: str) -> str {
     json_escape_into(mut out, op)
     out.push_str("}}")
     out.to_str() ?? "{}"
+}
+
+// ---- sync tables (phase 3): start-sync snapshot path ----
+
+// Number of entities streamed per sync-load-batch message.
+const SYNC_BATCH_ENTITIES: u64 = 100
+
+priv fn sync_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+// start-sync accepts exactly one top-level namespace key.
+priv fn sync_extract_table(q: std.json.Value) -> Result<str, str> {
+    match q {
+        .Object { keys, .. } => {
+            if keys.len() != 1 {
+                return .Err("`start-sync` requires exactly one top-level namespace in the query.")
+            }
+            .Ok(keys[0].clone())
+        }
+        _ => .Err("`start-sync` requires an Instaql query object."),
+    }
+}
+
+priv fn sync_restriction_message(key: str) -> str {
+    if key == "where" {
+        return "`start-sync` does not support `where` restrictions."
+    }
+    if key == "link" {
+        return "`start-sync` does not support `link` restrictions."
+    }
+    "`start-sync` only supports the `$: {\"order\"}` option; got `${key}`."
+}
+
+// The `$` option may only carry `order` with `asc`/`desc` directions.
+priv fn sync_check_order(order_v: std.json.Value) -> Result<bool, str> {
+    match order_v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let bad = match values[i].as_str() {
+                    .Some(s) => s != "asc" && s != "desc",
+                    .None => true,
+                }
+                if bad {
+                    return .Err("We only support \"asc\" or \"desc\" in the `order` clause. Got ${values[i].encode()}.")
+                }
+                i += 1
+            }
+            .Ok(true)
+        }
+        _ => .Err("The `order` property should be an object."),
+    }
+}
+
+// A sync namespace body may only be `{}` or `{"$": {"order": {...}}}`.
+priv fn sync_check_body(table: str, body: std.json.Value) -> Result<bool, str> {
+    match body {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                if key != "$" {
+                    return .Err(sync_restriction_message(key))
+                }
+                // Inside `$`, only the `order` option is allowed.
+                match values[i].clone() {
+                    .Object { keys: dkeys, values: dvalues } => {
+                        let j: u64 = 0
+                        while j < dkeys.len() {
+                            let dkey = dkeys[j].clone()
+                            if dkey != "order" {
+                                return .Err("`start-sync` only supports the `$: {\"order\"}` option; got `${dkey}`.")
+                            }
+                            match sync_check_order(dvalues[j].clone()) {
+                                .Ok(v) => {
+                                    let _ = v
+                                }
+                                .Err(message) => {
+                                    return .Err(message)
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                    _ => {
+                        return .Err("`start-sync` only supports the `$: {\"order\"}` option.")
+                    }
+                }
+                i += 1
+            }
+            let _ = table
+            .Ok(true)
+        }
+        _ => .Err("The `${table}` namespace body should be an object."),
+    }
+}
+
+// start-sync: mint a subscription, stream the whole-table snapshot as
+// sync-load-batch messages, then close with sync-init-finish. The snapshot is
+// read through the existing storage-backed query path: the dispatcher has
+// already run ensure_app_loaded, so `store.apps` holds the app's persisted
+// triples and eval_query evaluates the verbatim instaql query (honoring
+// `$.order`) with no implicit truncation.
+pub fn handle_start_sync(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult needs { std.sys.Random } {
+    if !session.admin {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "start-sync is currently supported for admins only.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    // Deterministic subscription caps keep sync state bounded (see SyncLimits).
+    let limits = store.sync_limits
+    let total_subs: u64 = 0
+    let app_subs: u64 = 0
+    let session_subs: u64 = 0
+    for sid in store.sync_subs.keys() {
+        match store.sync_subs.lookup(sid) {
+            .Some(sub) => {
+                total_subs += 1
+                if sub.app_id == session.app_id {
+                    app_subs += 1
+                }
+                if sub.session_id == session.id {
+                    session_subs += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    if total_subs >= limits.max_sync_subs {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "subscription limit reached: no more sync subscriptions are allowed on this server.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    if app_subs >= limits.max_sync_subs_per_app {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "subscription limit reached: no more sync subscriptions are allowed for this app.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    if session_subs >= limits.max_sync_subs_per_session {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "subscription limit reached: no more sync subscriptions are allowed for this session.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let q = json_get(msg, "q") ?? std.json.Value.Null
+    if q.is_null() || !q.is_object() {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "`start-sync` requires an Instaql query object.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let table = match sync_extract_table(q.clone()) {
+        .Ok(t) => t,
+        .Err(message) => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", message)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let body = json_get(q.clone(), table.clone()) ?? std.json.Value.Null
+    match sync_check_body(table.clone(), body) {
+        .Ok(v) => {
+            let _ = v
+        }
+        .Err(message) => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", message)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let db = match store.apps.lookup(session.app_id.clone()) {
+        .Some(v) => v.clone(),
+        .None => AppDb.new(session.app_id.clone()),
+    }
+    let triples: Vec<Triple> = try {
+        eval_query(db.clone(), q.clone())?
+    } catch {
+        e => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", query_error_message(e))],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let sub_id = try {
+        sync_new_uuid()?
+    } catch {
+        std.os.Errno { .. } => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", "failed to allocate a subscription id.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let token = try {
+        sync_new_uuid()?
+    } catch {
+        std.os.Errno { .. } => {
+            return HandleResult {
+                replies: [error_json(event_id, "start-sync", "failed to allocate a sync token.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    // Group snapshot triples per entity, preserving the engine's ordering.
+    let ents: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for t in triples {
+        if !seen.contains(t.e.clone()) {
+            seen.insert(t.e.clone(), true)
+            ents.push(t.e.clone())
+        }
+    }
+    let groups: Map<str, Vec<Triple>> = Map.new()
+    for t in triples {
+        let rows: Vec<Triple> = match groups.lookup(t.e.clone()) {
+            .Some(v) => v.clone(),
+            .None => [],
+        }
+        rows.push(t.clone())
+        groups.insert(t.e.clone(), rows)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"start-sync-ok\",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_str(",\"subscription-id\":")
+    json_escape_into(mut out, sub_id.clone())
+    out.push_str(",\"q\":")
+    out.push_str(q.encode())
+    out.push_str(",\"token\":")
+    json_escape_into(mut out, token.clone())
+    out.push_byte(0x7d)
+    let replies: Vec<str> = [out.to_str() ?? "{}"]
+    let bi: u64 = 0
+    while bi < ents.len() {
+        let end = bi + SYNC_BATCH_ENTITIES
+        if end > ents.len() {
+            end = ents.len()
+        }
+        let bout = std.bytes.Bytes.new()
+        bout.push_str("{\"op\":\"sync-load-batch\",\"subscription-id\":")
+        json_escape_into(mut bout, sub_id.clone())
+        bout.push_str(",\"join-rows\":[")
+        let ri: u64 = bi
+        let row_first = true
+        while ri < end {
+            let rows: Vec<Triple> = match groups.lookup(ents[ri].clone()) {
+                .Some(v) => v.clone(),
+                .None => [],
+            }
+            if !row_first {
+                bout.push_byte(0x2c)
+            }
+            row_first = false
+            bout.push_byte(0x5b)
+            let triple_first = true
+            for t in rows {
+                if !triple_first {
+                    bout.push_byte(0x2c)
+                }
+                triple_first = false
+                bout.push_byte(0x5b)
+                json_escape_into(mut bout, t.e.clone())
+                bout.push_byte(0x2c)
+                json_escape_into(mut bout, t.a.clone())
+                bout.push_byte(0x2c)
+                bout.push_str(t.v.encode())
+                bout.push_byte(0x2c)
+                bout.push_str(i64_text(t.t))
+                bout.push_byte(0x5d)
+            }
+            bout.push_byte(0x5d)
+            ri += 1
+        }
+        bout.push_str("]}")
+        replies.push(bout.to_str() ?? "{}")
+        bi = end
+    }
+    let fin = std.bytes.Bytes.new()
+    fin.push_str("{\"op\":\"sync-init-finish\",\"subscription-id\":")
+    json_escape_into(mut fin, sub_id.clone())
+    fin.push_str(",\"tx-id\":")
+    fin.push_str(i64_text(db.tx_id))
+    fin.push_byte(0x7d)
+    replies.push(fin.to_str() ?? "{}")
+    store.sync_subs.insert(sub_id.clone(), SyncSub {
+        app_id: session.app_id.clone(),
+        table: table.clone(),
+        query: q.clone(),
+        token: token.clone(),
+        watermark: db.tx_id,
+        session_id: session.id.clone(),
+        tx_log: [],
+        earliest_retained_tx: 0,
+    })
+    HandleResult {
+        replies,
+        refresh_app: Option.None<str>,
+        peer_messages: [],
+    }
+}
+
+// True when `attr_id` belongs to the subscribed namespace: the attr's forward
+// identity etype must equal the table name.
+priv fn sync_attr_in_table(attrs: Map<str, Attr>, attr_id: str, table: str) -> bool {
+    match attrs.lookup(attr_id.clone()) {
+        .Some(attr) => attr.forward.etype == table,
+        .None => false,
+    }
+}
+
+// Triple-level changes one committed transaction contributes to a subscribed
+// table: plan upserts become `added`, plan deletes become `removed`, filtered
+// by the namespace's forward-identity etype. Each change carries the stored
+// triple's `t` (created-at wall-clock ms, the same space the snapshot path
+// sends); the committing tx id stays on the sync-update-triples envelope
+// (`tx-id`), which is what the client uses for its watermark.
+priv fn sync_table_changes(attrs: Map<str, Attr>, table: str, plan: TransactionPlan) -> Vec<SyncTripleChange> {
+    let changes: Vec<SyncTripleChange> = []
+    for t in plan.triples_upsert {
+        if sync_attr_in_table(attrs.clone(), t.a.clone(), table.clone()) {
+            changes.push(SyncTripleChange { added: true, triple: t.clone() })
+        }
+    }
+    for k in plan.triples_delete {
+        if sync_attr_in_table(attrs.clone(), k.a.clone(), table.clone()) {
+            changes.push(SyncTripleChange { added: false, triple: Triple { e: k.e.clone(), a: k.a.clone(), v: k.v.clone(), t: k.t } })
+        }
+    }
+    changes
+}
+
+// Encode a sync-update-triples message: one tx entry per replayed transaction.
+priv fn sync_updates_json(sub_id: str, txes: Vec<SyncTxUpdate>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"sync-update-triples\",\"subscription-id\":")
+    json_escape_into(mut out, sub_id.clone())
+    out.push_str(",\"txes\":[")
+    let first_tx = true
+    for tx in txes {
+        if !first_tx {
+            out.push_byte(0x2c)
+        }
+        first_tx = false
+        out.push_str("{\"tx-id\":")
+        out.push_str(i64_text(tx.tx_id))
+        out.push_str(",\"changes\":[")
+        let first_ch = true
+        for ch in tx.changes {
+            if !first_ch {
+                out.push_byte(0x2c)
+            }
+            first_ch = false
+            if ch.added {
+                out.push_str("{\"action\":\"added\",\"triple\":[")
+            } else {
+                out.push_str("{\"action\":\"removed\",\"triple\":[")
+            }
+            json_escape_into(mut out, ch.triple.e.clone())
+            out.push_byte(0x2c)
+            json_escape_into(mut out, ch.triple.a.clone())
+            out.push_byte(0x2c)
+            out.push_str(ch.triple.v.encode())
+            out.push_byte(0x2c)
+            out.push_str(i64_text(ch.triple.t))
+            out.push_str("]}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+// resync-table: client reconnect/reattach. Validate the (subscription-id,
+// token) pair minted at start-sync-ok — the token is opaque and bound to the
+// subscription and app, usable only on a session inited for the same app —
+// replay committed txes after the client's tx-id watermark from the
+// subscription's replay log, then advance the watermark to the app's current
+// tx id. The replay is delivered as a sync-update-triples message on the
+// calling session.
+pub fn handle_resync_table(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let sub_id = json_str_field(msg.clone(), "subscription-id") ?? ""
+    let token = json_str_field(msg.clone(), "token") ?? ""
+    let client_tx: i64 = match json_get(msg.clone(), "tx-id") {
+        .Some(v) => v.as_i64() ?? -1,
+        .None => -1,
+    }
+    match store.sync_subs.lookup(sub_id.clone()) {
+        .Some(sub) => {
+            if sub.token != token || sub.app_id != session.app_id || token.len() == 0 {
+                return HandleResult {
+                    replies: [error_json(event_id, "resync-table", "`resync-table` requires a valid subscription id and token for this app.")],
+                    refresh_app: Option.None<str>,
+                    peer_messages: [],
+                }
+            }
+            // A client watermark older than the oldest retained log entry can
+            // no longer be replayed faithfully: the client must start-sync.
+            // Once entries have been trimmed (earliest > 0), an absent or
+            // unparsable tx-id (-1) is no longer answerable faithfully either;
+            // an untrimmed log (earliest == 0) still replays everything.
+            if sub.earliest_retained_tx > 0 && client_tx < sub.earliest_retained_tx {
+                return HandleResult {
+                    replies: [error_json(event_id, "resync-table", "resync required: the requested tx is no longer in the subscription log; run start-sync again.")],
+                    refresh_app: Option.None<str>,
+                    peer_messages: [],
+                }
+            }
+            let replay: Vec<SyncTxUpdate> = []
+            for tx in sub.tx_log {
+                if tx.tx_id > client_tx {
+                    replay.push(tx.clone())
+                }
+            }
+            let watermark: i64 = match store.apps.lookup(session.app_id.clone()) {
+                .Some(db) => db.tx_id,
+                .None => sub.watermark,
+            }
+            let new_watermark: i64 = if watermark > sub.watermark { watermark } else { sub.watermark }
+            store.sync_subs.insert(sub_id.clone(), SyncSub {
+                app_id: sub.app_id,
+                table: sub.table,
+                query: sub.query,
+                token: sub.token,
+                watermark: new_watermark,
+                session_id: sub.session_id,
+                tx_log: sub.tx_log,
+                earliest_retained_tx: sub.earliest_retained_tx,
+            })
+            HandleResult {
+                replies: [sync_updates_json(sub_id.clone(), replay)],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+        .None => {
+            HandleResult {
+                replies: [error_json(event_id, "resync-table", "`resync-table` requires a valid subscription id and token for this app.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+}
+
+// remove-sync: `keep-subscription: false` tears the subscription down — the
+// registry entry is dropped, so the commit-driven push loop stops delivering
+// sync-update-triples for it and the minted token no longer authorizes
+// resync-table. `keep-subscription: true` keeps tracking: the subscription
+// stays registered, pushes continue, and the token stays valid for a later
+// resync-table. The sync-table client contract defines no reply frame for
+// this op, so success returns no replies; failures use the standard error
+// shape keyed by the client-event-id, each with its own distinct message.
+pub fn handle_remove_sync(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    if !session.admin {
+        return HandleResult {
+            replies: [error_json(event_id, "remove-sync", "remove-sync is currently supported for admins only.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let sub_id = json_str_field(msg.clone(), "subscription-id") ?? ""
+    if sub_id.len() == 0 {
+        return HandleResult {
+            replies: [error_json(event_id, "remove-sync", "`remove-sync` requires the subscription id minted by start-sync.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    let keep_v = json_get(msg.clone(), "keep-subscription") ?? std.json.Value.Null
+    let keep: bool = match keep_v.as_bool() {
+        .Some(b) => b,
+        .None => {
+            return HandleResult {
+                replies: [error_json(event_id, "remove-sync", "`remove-sync` requires a boolean `keep-subscription` flag.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    match store.sync_subs.lookup(sub_id.clone()) {
+        .Some(sub) => {
+            let sub_app = sub.app_id.clone()
+            if sub_app != session.app_id {
+                return HandleResult {
+                    replies: [error_json(event_id, "remove-sync", "`remove-sync` requires a subscription id minted by start-sync for this app.")],
+                    refresh_app: Option.None<str>,
+                    peer_messages: [],
+                }
+            }
+            if !keep {
+                store.sync_subs.remove(sub_id.clone())
+            }
+        }
+        .None => {
+            return HandleResult {
+                replies: [error_json(event_id, "remove-sync", "`remove-sync` requires a subscription id minted by start-sync for this app.")],
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    HandleResult {
+        replies: [],
+        refresh_app: Option.None<str>,
+        peer_messages: [],
+    }
 }
