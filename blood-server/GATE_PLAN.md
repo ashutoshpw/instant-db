@@ -1,0 +1,250 @@
+# Blood Phase 3 combined-head gate plan
+
+Status: plan only (no merges, no gate run). Base: `origin/main` `788e7963`.
+Scope: docs-only; source/tests untouched.
+
+## 1. Purpose and scope
+
+One integrated combined-head gate after all Phase 3 Blood streams land, proving the
+union on one fresh Postgres DB set with unmodified `@instantdb/core`/`@instantdb/admin`.
+Streams, inspected heads (2027-01-01):
+
+| Stream | Branch | Head | Contribution |
+| --- | --- | --- | --- |
+| #11 docs | `docs/blood-phase3-progress` | `be95b280` | `PROGRESS.md` ledger |
+| #12 aggregates | `feat/blood-server-rewrite` | `7f90f41e` | `aggregate: "count"` (admin-only) |
+| #13 admin API | `feat/blood-admin-api` | `938320c2` | `/admin/*`, `admin.blood`, `app_admin_tokens`, body framing |
+| #14 storage | `feat/blood-file-storage` | `0a92ce05` | `$files`, `/storage/*`, blobs |
+| #15 sync | `feat/blood-sync-tables` | `c7f57285` | `start-sync`/`resync-table`/`remove-sync`, `sync_subs`/`tx_log` |
+| #16 TLS | `feat/blood-tls` | `7eebfa1b` | `SSL_PORT`, `INSTANT_BLOOD_TLS_*`, `tls.mjs` |
+| #17 load docs | `docs/blood-load-evidence` | `e65451a2` | `LOAD_EVIDENCE.md` |
+| #18 review docs | `docs/blood-pr-review` | `606ebd41` | `phase3-pr-review.md` blockers/order |
+| Parity docs | `docs/blood-parity-inventory` | `64f47362` | `PARITY.md`, README/PROGRESS |
+| Pending CEL | `feat/blood-cel-permissions` | `4d8879d4` | CEL rules storage/endpoints/enforcement, `$files` seam |
+| Scaling | `feat/blood-scaling` (on TLS) | `d37a2d85` | Spec only; NOTIFY fan-out slice, rooms slice 2 later |
+| Auth parity | `feat/blood-auth-parity` | `788e7963` (empty) | Magic codes, guests, signup, OAuth later, revocation |
+| Streams | `feat/blood-streams` | `788e7963` (empty) | Consumer streams |
+| Ops | `feat/blood-rate-limit` | `788e7963` (empty) | 429/`Retry-After`, `GET /ready` |
+| Cascades | `feat/blood-cascades` | `788e7963` (empty) | `on-delete` cascades |
+
+## 2. Integration sequence and conflicts
+
+Recommended merge order: **#11 → #12 → #13 → #14 → #15 → #16**; CEL after #13/#14
+merge and rebase; scaling rebases on TLS/main when slices land; auth parity, streams,
+rate-limit and cascades are independent (rebase on main). #12→#15 overlap
+protocol/model; #13→#15 share `app_admin_tokens` DDL; CEL depends on #13/#14; #16
+lands last to avoid rebasing the largest `server.blood` change. Docs merge any time;
+reconcile `PROGRESS.md`/`README.md` last.
+
+Combined-head assembly (orchestrator only, not executed here): create one integration
+branch from the then-current `origin/main`, merge each PR head in the order above
+keeping all features (CEL after #13/#14), rebase scaling onto the combined TLS/main
+head and auth/streams/rate-limit/cascades once non-empty, then run this gate once.
+Individual PRs stay unmerged until it passes (see §9).
+
+Expected cross-stream conflicts:
+
+- `server.blood`: dispatch for `/admin/*` (#13), `/storage/*` (#14), `/ready`/rate
+  limit, `/admin/rules` + CEL hooks, TLS (#16), sync frames (#15).
+- `protocol.blood`: `HandleResult`, `handle_message_with_storage`, `handle_init`
+  admin token/sync (#15), CEL, streams, aggregates (#12).
+- `storage.blood`/`storage_tx.blood`: attr columns, `TripleKey.t`, rule checks.
+- `model.blood`: `Attr` fields, `Store` maps (`sync_subs`, `tx_log`, CEL caches).
+- `storage_schema.blood`: duplicate `app_admin_tokens` DDL (#13/#15), `$files`/
+  blobs (#14), `rules` (CEL), bootstrap/migration order.
+- `admin.blood`/`storage_files.blood`: CEL edits #13/#14 files.
+- `scripts/test.sh`: TLS port/env vs rate-limit/stream/scaling wiring;
+  `package.blood`/lock: TLS deps, regenerate lock; docs reconcile last.
+
+## 3. Gate matrix and exact commands
+
+Allocated ports (no overlap with defaults 8888/8889, test 8899, load 8918, per-PR
+8893/8904/8913/8919): **8940–8959** — primary HTTP `8940`, TLS `8941`, scaling A
+`8942`/TLS `8943`, scaling B `8944`/TLS `8945`, restart `8946`, memory `8947`.
+DBs: `instant_blood_gate_{test,mig_test,memory,scaling,scaling_mig_test}`; restore
+reuses `gate_test`. Postgres connection:
+`postgres://instant_blood:instant_blood@127.0.0.1:5433`.
+
+Environment block (fresh shell):
+
+```sh
+cd blood-server
+export PATH="$HOME/.blood:$HOME/.blood/bin:$PATH"
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_CC=clang-18
+export PG=postgres://instant_blood:instant_blood@127.0.0.1:5433
+export INSTANT_BLOOD_DB_URL="$PG/instant_blood_gate_test?sslmode=disable"
+export INSTANT_BLOOD_MIG_DB_URL="$PG/instant_blood_gate_mig_test?sslmode=disable"
+export INSTANT_BLOOD_PORT=8940
+# SSL_PORT=8941 inline per server/test.sh; never export TLS envs (leak into restart.mjs).
+```
+
+1. **Fresh DBs** (`test.sh` also drops/recreates the migration DB from
+   `INSTANT_BLOOD_MIG_DB_URL` and replays `../server/resources/migrations/*.up.sql`):
+
+```sh
+for db in instant_blood_gate_test instant_blood_gate_mig_test instant_blood_gate_memory instant_blood_gate_scaling instant_blood_gate_scaling_mig_test; do
+  psql "$PG/postgres" -v ON_ERROR_STOP=1 \
+    -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db"
+done
+```
+
+2. **Unit + release build + baseline integration** (`scripts/test.sh`: `blood test`,
+   `blood build --release -o instant-blood`, in-memory server on
+   `$INSTANT_BLOOD_PORT` with TLS on `$SSL_PORT`, `live.mjs`, `tls.mjs`, then
+   `restart.mjs` against Postgres; `@tag("postgres")` tests need migrated DB):
+
+```sh
+INSTANT_BLOOD_RESTART_PORT=8946 ./scripts/test.sh
+```
+
+   Pass: `blood test` 0 failed/refused; `tls.mjs` and `restart.mjs` exit 0.
+
+3. **Postgres-backed integration sequence** (do NOT set `INSTANT_BLOOD_IN_MEMORY`;
+   start release binary with TLS envs, wait for `/health` on `8940` and `/ready`):
+
+```sh
+INSTANT_BLOOD_PORT=8940 SSL_PORT=8941 \
+  INSTANT_BLOOD_TLS_CERT="$PWD/testdata/tls/cert.pem" \
+  INSTANT_BLOOD_TLS_KEY="$PWD/testdata/tls/key.pem" ./instant-blood &
+# wait: curl -sf http://127.0.0.1:8940/health && curl -sf http://127.0.0.1:8940/ready
+cd integration
+INSTANT_BLOOD_PORT=8940 node live.mjs
+SSL_PORT=8941 node tls.mjs
+INSTANT_BLOOD_RESTART_PORT=8946 node restart.mjs    # writes, restarts gate_test
+INSTANT_BLOOD_DB_URL="$PG/instant_blood_gate_memory?sslmode=disable" \
+  INSTANT_BLOOD_MEMORY_PORT=8947 INSTANT_BLOOD_MEMORY_WARMUP=8 \
+  INSTANT_BLOOD_MEMORY_ROUNDS=48 INSTANT_BLOOD_MEMORY_GOALS=12 \
+  INSTANT_BLOOD_MEMORY_REPORT=/tmp/opencode/gate-memory-report.json \
+  node memory.mjs
+```
+
+   New-stream checks: rate-limit burst returns 429 + `Retry-After` and `/ready`
+   stays 2xx; stream subscribe/receive/close; cascade delete removes children
+   (no orphans); auth magic-code/guest/signup/refresh; CEL denies non-admin
+   query/transact with upstream errors, admin bypasses; `/admin/query` aggregate
+   count; sync `start-sync`→updates→`resync-table`→`remove-sync`.
+
+## 4. Unmodified upstream packages
+
+Never patch/fork/vendor-edit `@instantdb/core` or `@instantdb/admin`.
+`integration/package.json` pins only `@instantdb/core@1.0.67` and
+`fake-indexeddb@6.0.0` (`@instantdb/admin` absent). Install the stock matching
+version into the harness/temp dir without editing package sources:
+
+```sh
+cd blood-server/integration
+npm install --no-save @instantdb/admin@<matching-version>
+node -e "console.log(require('./node_modules/@instantdb/core/package.json').version)"
+git -C ../.. status --porcelain -- blood-server/integration/package.json blood-server/integration/package-lock.json
+```
+
+| Check | How (stock behavior, no package edits) | Pass |
+| --- | --- | --- |
+| init/refresh auth | `live.mjs`, auth-parity flow; core `init` with refresh token | init-ok, refresh, query |
+| transact/query/deep-merge/pagination | `live.mjs` | exit 0 |
+| aggregates count | admin session + core query `aggregate: "count"` | count matches; non-admin denied |
+| sync tables | stock core `_syncTableExperimental` + admin token | snapshot, updates, resync, stop |
+| storage upload/download | stock core upload + `/storage/*` signed URL/consume | round trip; 403/413/503 |
+| admin API | stock `@instantdb/admin` query/transact/schema; `asEmail`/`asToken`/`asGuest` headers | routes work, auth required, impersonation enforced |
+| CEL perms | stock core non-admin query/transact against rules | per-rule allow/deny; admin bypass |
+| TLS | `tls.mjs` (`NODE_TLS_REJECT_UNAUTHORIZED=0`), wss round trip | exit 0, plaintext dropped |
+| restart persistence | `restart.mjs` | goal persisted after restart |
+| cascade/delete | stock core delete + query children | children removed per spec |
+
+## 5. Restart/restore evidence
+
+- `restart.mjs` goal persistence: write via unmodified core, kill server, restart
+  same DB/port/app, verify query/live subscription. CEL branch seeds app/admin
+  token/schema via psql + `/admin/transact`; run modified script, record goal id.
+- Backup zip restore: `blood test` covers `migrations_compat_tests.blood`
+  `restore_app` on `zeneca-backup.zip` plus `backup_tests`/`restore_tests`; all
+  assertions pass (attrs, idents, triples, failure rollback, blobs).
+- Cascade snapshot: restoring a pre-delete snapshot restores children with no
+  dangling links; app isolation holds.
+- Readiness/restart: poll `/ready` + `/health` on plain/TLS listeners (non-2xx
+  until DB/migrations ready); same TLS cert/key/`SSL_PORT` reused, plaintext dropped.
+
+## 6. Two-process scaling behavior
+
+Start two release binaries sharing `instant_blood_gate_scaling` with Postgres
+NOTIFY envs (in-memory + channel must fail startup):
+
+```sh
+# A: INSTANT_BLOOD_PORT=8942 SSL_PORT=8943
+# B: INSTANT_BLOOD_PORT=8944 SSL_PORT=8945
+# both: INSTANT_BLOOD_DB_URL="$PG/instant_blood_gate_scaling?sslmode=disable"
+#       INSTANT_BLOOD_PG_NOTIFY_CHANNEL=blood_gate_notify
+#       INSTANT_BLOOD_PROCESS_ID=<distinct per process>  (or random per startup)
+```
+
+Checks: subscriber on B gets `refresh-ok` after transact on A; same-app only;
+self-echo suppressed via `INSTANT_BLOOD_PROCESS_ID`; malformed/oversized NOTIFY
+ignored; pg connections/process = baseline + listener + per-request (no leak or
+backoff loop); no cross-app/process talk. Rooms/presence/broadcast is slice 2.
+Adapt `restart.mjs` spawn/probe in a copy; do not modify `restart.mjs`.
+
+## 7. Per-milestone load/RSS evidence
+
+Baseline (`LOAD_EVIDENCE.md`, `788e7963`): 8 warmup + 48 rounds, 12 goals/round,
+672 writes; RSS start 3748 KB, peak/HWM 3920 KB, growth 172 KB, slope 3.28
+KB/round, pg connections max 1. Thresholds: growth ≤12 MB (or 25% baseline),
+slope <160 KB/round, pg max ≤ baseline+1, no connection leak, RSS settles after
+clients close, `memory.mjs` exit 0. Labels follow this gate brief (not
+`PARITY.md`'s M1–M7).
+
+| Milestone / surface | Re-measure | Pass threshold |
+| --- | --- | --- |
+| M1 storage | memory.mjs baseline, combined binary | growth ≤12 MB, slope <160 KB/round, pg max ≤ baseline+1 |
+| M3 InstaQL (#12) | memory.mjs + count query | same + query correctness |
+| M4 sync/streams | memory.mjs + `sync_subs`/`tx_log` bound | same; bounded maps, disconnect cleanup |
+| M5 auth/CEL | memory.mjs + rules cache/deny | same; no rules-cache leak |
+| M6 admin/storage HTTP | memory.mjs + upload/download/delete burst | same; 16 MiB cap, no buffer growth |
+| Scaling NOTIFY | two-process fan-out, RSS per process | same per process; pg connections bounded |
+| Cascades | memory.mjs + cascade deletes | same; no orphan/leak growth |
+
+Record in a `Combined-head` section of `LOAD_EVIDENCE.md` or new
+`COMBINED_GATE_RESULTS.md`: env, SHA, binary, report path, RSS/slope/pg, exit
+codes. Do not overwrite baseline figures.
+
+## 8. Ownership and dependencies
+
+Delegate IDs share prefix `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A`
+(suffixes below); owners are orchestration streams. Gate entrance: fix #13 blockers
+(admin auth bypass, impersonation ignored, unbounded body buffering) and #15 blocker
+(unbounded `sync_subs`/`tx_log` growth) first; document CEL deviations + dashboard/isolation gaps.
+
+| Workstream | Owner / delegate | Branch / head | Status | Dependency gate |
+| --- | --- | --- | --- | --- |
+| #11 docs | orchestration | `docs/blood-phase3-progress` `be95b280` | open PR | docs, reconcile last |
+| #12 aggregates | orchestration | `feat/blood-server-rewrite` `7f90f41e` | open PR | first feature merge |
+| #13 admin API | orchestration | `feat/blood-admin-api` `938320c2` | open PR, blockers | fix auth bypass/impersonation ignored/unbounded body first |
+| #14 storage | orchestration | `feat/blood-file-storage` `0a92ce05` | open PR | after #13; share body cap |
+| #15 sync | orchestration | `feat/blood-sync-tables` `c7f57285` | open PR, blocker | after #13/#14; cap `sync_subs`/`tx_log` + cleanup first |
+| #16 TLS | orchestration | `feat/blood-tls` `7eebfa1b` | open PR | last of #11–#16; scaling base |
+| #17 load docs | orchestration | `docs/blood-load-evidence` `e65451a2` | open PR | docs, baseline ref |
+| #18 review docs | delegate `a222a4fb-...` (done) | `docs/blood-pr-review` `606ebd41` | open PR | blockers source |
+| Parity docs | delegate `b409f1f6-...` (done) | `docs/blood-parity-inventory` `64f47362` | open PR | parity/gaps |
+| CEL | orchestration | `feat/blood-cel-permissions` `4d8879d4` | branch, no PR | after #13/#14; deviations documented (no `ref`, rateLimit, matches, pushdown, rule_versions, `/dash`) |
+| Scaling | delegate `575c560b-...` | `feat/blood-scaling` `d37a2d85` | spec on TLS, slices pending | rebase on TLS/main; slice 2 rooms later |
+| Auth parity | delegate `7bd263ef-...` | `feat/blood-auth-parity` (empty) | pending | independent; OAuth/admin token/revocation residuals |
+| Streams | delegate `c1b33c8f-...` | `feat/blood-streams` (empty) | pending | independent |
+| Rate limit | delegate `958f4de5-...` | `feat/blood-rate-limit` (empty) | pending | independent; gate needs `/ready` |
+| Cascades | newly launched | `feat/blood-cascades` (empty) | pending | independent; restore snapshot check |
+| Gate plan | newly launched | `docs/blood-combined-gate` | this doc | none |
+| Integrated testing | orchestrator | integration from main | not started | after all above + #13/#15 fixes |
+| Dashboard/isolation | orchestrator | — | gap/to verify | wire parity only; `/dash/*` out of gate; verify multi-app isolation all surfaces |
+
+## 9. Exit criteria, failure handling, rollback
+
+Exit criteria: unit tests pass (0 failed/refused/skipped beyond platform skips);
+release build succeeds; `live`, `tls`, `restart`, `memory`, new-stream and two-process/
+isolation checks exit 0; RSS thresholds met/recorded (§7); lockfile/stock versions
+unchanged; `/ready` healthy after restart and TLS reuse; results recorded with SHA/env.
+
+Failure handling: stop at first failing stage, capture exit code/log/RSS/psql state
+and combined-head SHA; fix forward on integration/owning branch and rerun the full
+gate from step 1 (no skipped stages, recreate DBs).
+
+Rollback: individual PRs stay unmerged during the gate; on failure abandon/revert
+the integration branch. If a head was merged to main, revert that merge commit
+(never force-push) and redeploy previous main. Keep this plan and results for audit.
