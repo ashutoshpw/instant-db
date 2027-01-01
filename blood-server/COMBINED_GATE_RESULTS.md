@@ -1873,3 +1873,61 @@ migrations + seeded app/token, port 8940):
   review corrections if any (none blocking; no source change requested).
 - Still in flight (no poll): org fix `2203dcb4`, slice-4 writer `5ac745aa`,
   auth verifier `3ae2ff8b`.
+
+### Auth-lifecycle stock/isolation/RSS verifier `3ae2ff8b` COMPLETE at `daec073c`: Suite 1 FAIL, Suites 2/3 PASS
+
+- Task `3ae2ff8b-7820-4a43-92a4-76f1549424ea` COMPLETE (test/verification-only,
+  target `opencode/aistack/coding-pro`). Report
+  `/tmp/opencode/verify-authlifecycle-daec073c/summary.md`, evidence same dir
+  (`stock-daec073c.json`, `stock-run.log`, `auth-delta-send-probe.txt`,
+  `iso-results.json`, `iso-run.log`, `memory-report.json`, `memory-diff.txt`,
+  `binary-sha.txt`). Worktree `review/authverify-daec073c` clean at
+  `daec073c`; binary copy sha256
+  `6aa6ab3e79870f94fc37246a5ed348556cfda2fbb1be947aa7d07830af2ec5b6`
+  (2,859,200 B) matched expected.
+- **Suite 1 (stock `compare-magic.mjs`) FAIL** vs dispatched `failed:false, 0
+  unexpected` criterion: exit 1, `failed:true`, 30 rows, 29/30 identical to
+  `/tmp/opencode/verify-compose-rss-66360a5f/stock-66360a5f.json` (row names/
+  order, classified `$attrs` divergence row preserved, all other magic-code
+  rows green), exactly one differing row (index 13): `send_magic_code
+  sendMagicCode via SDK` now `ok:false` HTTP 500 `{"message":"failed to send
+  magic code"}` vs `66360a5f` `ok:true {hasCode:true}`; `ok:false` 13 vs 12.
+  Raw probe `auth-delta-send-probe.txt`: `/admin/send_magic_code` 500,
+  `/admin/magic_code` 200 `{"code":"903286"}`, 2 stored rows, server log
+  redacted notice only.
+- **Suite 1 root cause (deliberate slice-1 behavior, not harness error)**:
+  commit `873242bc` routes `/admin/send_magic_code` through `MagicCodeMail`
+  whose production default `MagicCodeMail.LogOnly` performs no I/O and
+  reports failure; route maps to static 500 (`server.blood:1133-1142`,
+  `auth.blood:533-671`). Documented as intentional in
+  `blood-server/PROGRESS.md:474-475` and `specs/auth.md:103` (send route
+  returns code-free send shape instead of upstream admin `{:code}`; failed
+  send keeps stored code and leaks neither recipient nor code). This is an
+  auth-slice behavior delta vs `66360a5f`, not an approved-head regression;
+  stock harness/reference expectation for that one row is now stale if the
+  deliberate 500-without-delivery is accepted as the new default.
+- **Suite 2 (isolation fixture) PASS**: 68/68 checks, check-ID set/order
+  identical to reference `2027-01-01T16-41-12-results.json`, magic-code 10/10,
+  cap-framing 4/4, 0 cross-tenant violations, 0 connections after cleanup,
+  txCount 762, RSS peak/end 5.0 MiB (matches `66360a5f` shape), fixture
+  self-teardown ok; new artifacts
+  `2027-01-01T19-37-11-results.json`/`-run.log`.
+- **Suite 3 (sustained-load/RSS) PASS with documented seed-only copy**:
+  unmodified worktree `memory.mjs` exit 1 (`Permission denied:
+  not perms-pass?`, known task-F staleness), patched copy
+  `memory-verify.mjs` (insertion-only diff, 89 lines, no deletions; seeded app
+  + admin token + `goals` attrs before clients) 480 updates / 40 rounds, RSS
+  4536→4536 KB, slope 0.0 KB/round, PG connections max 1 / settled 1, 35
+  samples; same shape as `66360a5f` report.
+- **Teardown verified**: 0 DBs matching `instant_blood_gate_verifyauth_%`,
+  ports 8952/8956/8958 free, 8948 free, no own server processes, evidence
+  `node_modules` symlink removed, worktree clean at `daec073c`, worktree
+  binary unchanged sha `6aa6ab3e…`. Other owners' resources untouched.
+- **Unresolved adjudication (not silently changed)**: approved auth head
+  `daec073c` left untouched; stock-gate mismatch recorded. Slice owner to
+  decide whether the deliberate send-route 500 means the stock harness row/
+  reference should be updated (new expected default) or a code change is
+  warranted. Until adjudicated, auth slice 1 stays APPROVED for composition
+  eligibility but is NOT recorded as fully green on the stock gate; optional
+  4th merge in future composition remains gated on this decision. No auth
+  edits, harness changes, or reference changes were made by this verifier.

@@ -918,3 +918,37 @@ limit, and upload staging under `TMPDIR`.
   (throttling blocked on #24, runtime/OAuth); dashboard prerequisites
   (session tokens, CLI ticket store, routes); #13/#14/#28 and CEL PR landing
   await user merge approval; full composed multi-server/compat/load.
+
+### 19:45 UTC — auth-lifecycle verifier `3ae2ff8b` COMPLETE: Suite 1 FAIL (deliberate 500), Suites 2/3 PASS
+
+- **Auth-lifecycle `daec073c` stock/isolation/RSS verifier `3ae2ff8b`
+  COMPLETE** at `daec073c` (binary sha `6aa6ab3e…`, 2,859,200 B; report
+  `/tmp/opencode/verify-authlifecycle-daec073c/summary.md`). **Suite 1 stock
+  `compare-magic.mjs` FAIL** on dispatched `failed:false` criterion: exit 1,
+  30 rows, 29/30 identical to `66360a5f`, sole differing row index 13
+  `send_magic_code sendMagicCode via SDK` HTTP 500 `failed to send magic
+  code` (`ok:false` 13 vs 12). Root cause: `873242bc` routes send through
+  `MagicCodeMail.LogOnly` default (no I/O, reports failure → static 500,
+  `server.blood:1133-1142`, `auth.blood:533-671`); documented deliberate in
+  `PROGRESS.md:474-475`/`specs/auth.md:103` (code-free send shape, stored
+  code retained, no leak). Not a harness error; stock expectation/reference
+  is stale if deliberate 500 is accepted. **Suite 2 isolation PASS** 68/68
+  (IDs identical to reference `2027-01-01T16-41-12`, magic-code 10/10,
+  cap-framing 4/4, 0 cross-tenant, 0 conns after cleanup, RSS peak/end 5.0
+  MiB). **Suite 3 memory PASS** via documented seed-only copy: 480 updates/
+  40 rounds, slope 0.0 KB/round, PG conns 1/1 (unmodified `memory.mjs`
+  exit 1 task-F staleness, unchanged). Teardown clean (0 verifyauth DBs,
+  ports 8952/8956/8958/8948 free, still-binary sha unchanged, worktree clean
+  at `daec073c`).
+- **Adjudication open**: `daec073c` left untouched (no auth edits/harness/
+  reference changes). Slice owner to decide harness/reference update vs
+  code change. Auth slice 1 remains APPROVED but NOT fully green on stock
+  gate; optional 4th composition merge gated on this decision.
+- In flight (no poll): org fix `2203dcb4` (dirty in `feat/blood-org-schema`),
+  slice-4 writer `5ac745aa` (dirty in `feat/blood-schema-ops-slice4`).
+- Open: org fix + independent recheck; slice-3 verdict complete (APPROVE);
+  slice 4 review after publish; slices 5–8 + F3; next composition dispatch
+  after org fix verified; auth adjudication + remaining auth (throttling
+  blocked on #24, runtime/OAuth); dashboard prerequisites; #13/#14/#28 and
+  CEL PR landing await user merge approval; full composed multi-server/
+  compat/load.
