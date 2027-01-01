@@ -903,3 +903,37 @@ migrations + seeded app/token, port 8940):
   verification of `8c09e53b` (`review-compose28-8c09e53b-20270101-1640`,
   running) and bounded session-RSS remediation
   (`session-rss-20270101-1634`, running on `feat/blood-session-rss`).
+
+### Independent exact-head review `review-compose28-8c09e53b-20270101-1640` — APPROVE
+
+- Head `8c09e53b891d68c25a745f130142e7d349347e64` == `origin/feat/blood-cel-compose`,
+  detached review checkout clean; diff vs `318cde48` exactly the 51-line
+  `migrations_compat_tests.blood` expiry regression test; `auth.blood` blob
+  `9981eb34…` identical across `5107f952`/`8c09e53b`/`318cde48`; zero
+  production-code delta.
+- Independent gate fresh DBs port 8938 (`/tmp/opencode/compose28-review/review-gate.log`):
+  exit 0, `picked=146 executed=146 passed=146 failed=0 skipped=0 refused=0`,
+  integration + restart ok; the new test name fired (targeted run picked=1
+  passed=1).
+- Stock harness on port 8939 with `INSTANT_BLOOD_EXPECT_GUEST_200=1` +
+  `INSTANT_BLOOD_EXPECT_ATTRS_REJECT=1`
+  (`/tmp/opencode/compose28-review/stock-compose28.json`): exit 0,
+  `failed:false`, 30 rows, zero unclassified-unexpected (sole `unexpected`
+  field is the classified `$attrs` divergence); `as-guest query` 200 success
+  control; magic-code/tenant rows green.
+- Live guest success/deny controls (i)–(viii) all pass on port 8941
+  (`/tmp/opencode/compose28-review/live-results.txt`): no-rules guest query 200
+  full data, guest tx 200 persisted; deny rules → query 200 `{"goal":[]}`, tx
+  403 with G4 absent; as-email/as-token owner vs other split; cross-app token
+  400 `param-missing`; admin perms-check 400 `Cannot test perms as admin`;
+  admin query/transact unchanged.
+- Negative controls (`negative-controls.txt`): unknown as-email 400, invalid
+  as-token 400, missing bearer 401 on magic-code routes (400 record-not-found
+  on `/admin/query`, documented upstream shape), app-B token on app A **403**
+  magic-code / 400 query (brief's "401" matches no route on this head; same as
+  base behavior, not candidate-introduced), missing app_id 400.
+- Teardown: 0 review processes, ports 8938/8939/8941 free, all 4 review DBs
+  dropped; repo/worktree untouched (detached review checkout removed by
+  coordinator).
+- Composed candidate `8c09e53b` is now independently verified end-to-end;
+  `318cde48` remains preserved as the prior approved guest-CEL evidence.

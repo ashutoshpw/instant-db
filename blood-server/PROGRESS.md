@@ -570,3 +570,12 @@ limit, and upload staging under `TMPDIR`.
   ~16.8 MiB/conn setup cost still open under `feat/blood-session-rss` owner.
 - In flight: independent exact-head review + stock/live fixtures of `8c09e53b`;
   bounded session-RSS remediation on `feat/blood-session-rss`.
+
+### Independent review of composed 8c09e53b — APPROVE
+
+- `review-compose28-8c09e53b-20270101-1640`: APPROVE. Independent gate 146/146
+  (port 8938), stock harness 30 rows `failed:false` with classified
+  guest-200 + `$attrs` divergence (port 8939), live guest success/deny
+  controls (i)–(viii) pass (port 8941), negative controls consistent (app-B
+  token on app A 403 magic-code / 400 query is base behavior), teardown clean.
+- Still in flight: `session-rss-20270101-1634` on `feat/blood-session-rss`.
