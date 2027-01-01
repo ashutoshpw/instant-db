@@ -245,6 +245,51 @@ test "postgres admin transact commits steps then query reads them back" {
 }
 
 @tag("postgres")
+test "postgres admin transact handles stock update create delete link steps" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(adm_open_storage()?)
+        defer adm_close_opt(move opt)
+        let app_id = adm_new_uuid()?
+        defer adm_cleanup_opt(mut opt, app_id.clone())?
+        adm_create_app_slot(mut opt, app_id.clone())?
+
+        let token = adm_new_uuid()?
+        let n = adm_exec_slot(mut opt, "INSERT INTO app_admin_tokens(token, app_id) VALUES($1,$2)", [adm_uuid_param(token.clone())?, adm_uuid_param(app_id.clone())?], 731)?
+        assert n == 1
+
+        let g1 = adm_new_uuid()?
+        let u1 = adm_new_uuid()?
+        let u2 = adm_new_uuid()?
+
+        // The exact body shape the stock @instantdb/admin client sends:
+        // update/create/delete ops keyed by etype + uuid with plain attr
+        // objects, plus throw-on-missing-attrs? (false: create the
+        // missing attrs instead of failing).
+        let tx_body = "{\"steps\":[[\"update\",\"goals\",\"${g1}\",{\"title\":\"stock-title\",\"points\":10}],[\"create\",\"users\",\"${u1}\",{\"handle\":\"ada\"}],[\"create\",\"users\",\"${u2}\",{\"handle\":\"bob\"}],[\"link\",\"goals\",\"${g1}\",{\"owner\":\"${u1}\"}],[\"delete\",\"users\",\"${u2}\",null]],\"throw-on-missing-attrs?\":false}"
+        let r = admin_handle_transact(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), tx_body)
+        assert r.status == 200
+        assert r.body.contains("\"tx-id\":")
+        assert !r.body.contains("\"tx-id\":\"")
+
+        // The committed rows read back through POST /admin/query: the
+        // goal carries the stock-created blob attrs plus the link attr,
+        // the created user survives and the deleted one is gone.
+        let q_body = "{\"query\":{\"goals\":{},\"users\":{}}}"
+        let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), q_body)
+        assert r.status == 200
+        assert r.body.contains("\"goals\":[")
+        assert r.body.contains(g1.clone())
+        assert r.body.contains("\"title\":\"stock-title\"")
+        assert r.body.contains("\"points\":10")
+        assert r.body.contains("\"owner\":[\"${u1}\"]")
+        assert r.body.contains("\"users\":[")
+        assert r.body.contains("\"handle\":\"ada\"")
+        assert !r.body.contains(u2.clone())
+        assert !r.body.contains("bob")
+    }
+}
+
+@tag("postgres")
 test "postgres admin query returns a plain object tree for valid tokens" {
     provide { std.sys.Host } {
         let opt = Option.Some(adm_open_storage()?)

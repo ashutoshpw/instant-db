@@ -375,6 +375,241 @@ pub fn apply_tx_step(mut db: AppDb, step: std.json.Value, now_ms: i64) fails { M
     fail .BadStep { message: "unsupported tx op" }
 }
 
+// ---- @instantdb/admin stock tx-step compatibility ----
+
+// The stock @instantdb/admin client sends POST /admin/transact bodies whose
+// steps look like ["update", etype, uuid, {"title": "x"}], ["create", ...],
+// ["delete", etype, uuid, null], ["link", etype, uuid, {rel: target}] and
+// ["unlink", etype, uuid, {rel: target}]. Map those onto the internal ops:
+// attrs missing from the catalog get an add-attr step first (upstream
+// create-missing-attrs defaults: blob value type, cardinality one, and
+// ref + cardinality many for link attrs, with unique/index/required off),
+// then add-triple / retract-triple / delete-entity steps do the work.
+// Internal ops pass through untouched so apply_tx_step keeps rejecting
+// unknown ops with "unsupported tx op". The stock body's
+// throw-on-missing-attrs? flag defaults to false from the stock client;
+// this compat layer always creates missing attrs (the false behavior).
+
+priv fn stock_step_op(step: std.json.Value) -> str {
+    if !step.is_array() || step.len() == 0 {
+        return ""
+    }
+    let op_v = step.at(0) catch {
+        NotFound {} => return ""
+    }
+    match op_v.as_str() {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+}
+
+// Stable attr uuid for a missing (etype, label) pair so repeated stock
+// transactions re-use the same attr id instead of duplicating attrs.
+priv fn stock_attr_uuid(etype: str, label: str) -> str {
+    let payload = json_str("attr:${etype}/${label}")
+    let raw_hi = fnv1a(14695981039346656037, payload.clone())
+    let raw_lo = fnv1a(1099511628211, payload)
+    let hi = (raw_hi & 0xffffffffffff0fff) | 0x4000
+    let lo = (raw_lo & 0x3fffffffffffffff) | 0x8000000000000000
+    let u = std.Uuid { hi: hi, lo: lo }
+    u.text()
+}
+
+// JSON text for one add-attr step wrapped in a single-element array (or ""
+// when the attr already exists).
+priv fn stock_missing_attr_text(db: AppDb, etype: str, label: str, ref_attr: bool) -> str {
+    match db.find_fwd(etype, label) {
+        .Some(_) => ""
+        .None => {
+            let attr_id = stock_attr_uuid(etype.clone(), label.clone())
+            let value_type = if ref_attr { "ref" } else { "blob" }
+            let cardinality = if ref_attr { "many" } else { "one" }
+            let out = std.bytes.Bytes.new()
+            out.push_str("[\"add-attr\",{\"id\":")
+            out.push_str(json_str(attr_id.clone()))
+            out.push_str(",\"value-type\":")
+            out.push_str(json_str(value_type))
+            out.push_str(",\"cardinality\":")
+            out.push_str(json_str(cardinality))
+            out.push_str(",\"forward-identity\":[")
+            out.push_str(json_str(attr_id.clone()))
+            out.push_byte(0x2c)
+            out.push_str(json_str(etype))
+            out.push_byte(0x2c)
+            out.push_str(json_str(label))
+            out.push_str("],\"unique?\":false,\"index?\":false,\"required?\":false}]")
+            out.to_str() ?? ""
+        }
+    }
+}
+
+priv fn stock_emit_triple(mut out: std.bytes.Bytes, wrote: u64, add: bool, eid: str, aid: str, v: std.json.Value) -> u64 {
+    if wrote > 0 { out.push_byte(0x2c) }
+    out.push_str(if add { "[\"add-triple\"," } else { "[\"retract-triple\"," })
+    out.push_str(json_str(eid))
+    out.push_byte(0x2c)
+    out.push_str(json_str(aid))
+    out.push_byte(0x2c)
+    out.push_str(v.encode())
+    out.push_byte(0x5d)
+    wrote + 1
+}
+
+// Maps one stock tx-step onto internal tx ops, rendered as a JSON array of
+// steps (possibly empty for no-op steps such as unlink on a missing link
+// attr).
+priv fn stock_step_to_internal(db: AppDb, step: std.json.Value) -> std.json.Value fails { ModelError } {
+    let op = stock_step_op(step.clone())
+    if step.len() < 3 {
+        fail .BadStep { message: "stock tx step requires op, etype and entity id" }
+    }
+    let etype_v = step.at(1) catch {
+        NotFound {} => fail .BadStep { message: "stock tx step etype missing" }
+    }
+    let etype = etype_v.as_str() ?? fail .BadStep { message: "stock tx step etype must be a string" }
+    let eid_v = step.at(2) catch {
+        NotFound {} => fail .BadStep { message: "stock tx step entity id missing" }
+    }
+    let eid = eid_v.as_str() ?? fail .BadStep { message: "stock tx step entity id must be a uuid string" }
+    let obj = if step.len() >= 4 {
+        step.at(3) catch {
+            NotFound {} => std.json.Value.Null
+        }
+    } else {
+        std.json.Value.Null
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let wrote: u64 = 0
+
+    if op == "delete" {
+        out.push_str("[\"delete-entity\",")
+        out.push_str(json_str(eid))
+        out.push_byte(0x5d)
+        wrote += 1
+    }
+    if op == "update" || op == "create" {
+        match obj {
+            .Object { keys, values } => {
+                let k: u64 = 0
+                while k < keys.len() {
+                    let label = keys[k].clone()
+                    let attr_text = stock_missing_attr_text(db, etype.clone(), label.clone(), false)
+                    if attr_text != "" {
+                        if wrote > 0 { out.push_byte(0x2c) }
+                        out.push_str(attr_text)
+                        wrote += 1
+                    }
+                    let aid = match db.find_fwd(etype.clone(), label.clone()) {
+                        .Some(a) => a.id.clone()
+                        .None => stock_attr_uuid(etype.clone(), label.clone())
+                    }
+                    let v = values[k].clone()
+                    wrote = stock_emit_triple(mut out, wrote, true, eid.clone(), aid, v)
+                    k += 1
+                }
+            }
+            _ => {
+                fail .BadStep { message: "stock ${op} step requires an attrs object" }
+            }
+        }
+    }
+    if op == "link" || op == "unlink" {
+        match obj {
+            .Object { keys, values } => {
+                let k: u64 = 0
+                while k < keys.len() {
+                    let label = keys[k].clone()
+                    let exists = match db.find_fwd(etype.clone(), label.clone()) {
+                        .Some(_) => true
+                        .None => false
+                    }
+                    let attr_text = if op == "link" && !exists {
+                        stock_missing_attr_text(db, etype.clone(), label.clone(), true)
+                    } else {
+                        ""
+                    }
+                    if attr_text != "" {
+                        if wrote > 0 { out.push_byte(0x2c) }
+                        out.push_str(attr_text)
+                        wrote += 1
+                    }
+                    // Unlink on a missing link attr is a no-op; link creates
+                    // the attr above, so resolve the id after that.
+                    if op == "link" || exists {
+                        let aid = match db.find_fwd(etype.clone(), label.clone()) {
+                            .Some(a) => a.id.clone()
+                            .None => stock_attr_uuid(etype.clone(), label.clone())
+                        }
+                        // One add/retract-triple per target; targets are a
+                        // uuid string or a list of them.
+                        let v = values[k].clone()
+                        if v.is_array() {
+                            let m: u64 = 0
+                            while m < v.len() {
+                                let tv = v.at(m) catch {
+                                    NotFound {} => std.json.Value.Null
+                                }
+                                wrote = stock_emit_triple(mut out, wrote, op == "link", eid.clone(), aid.clone(), tv)
+                                m += 1
+                            }
+                        } else {
+                            wrote = stock_emit_triple(mut out, wrote, op == "link", eid.clone(), aid.clone(), v.clone())
+                        }
+                    }
+                    k += 1
+                }
+            }
+            _ => {
+                fail .BadStep { message: "stock ${op} step requires a targets object" }
+            }
+        }
+    }
+
+    out.push_byte(0x5d)
+    std.json.Value.parse(out.to_str() ?? "[]") ?? std.json.Value.Null
+}
+
+// Entry point used by the /admin/transact routes: converts the stock
+// @instantdb/admin tx-steps array into internal tx ops. Non-arrays pass
+// through so apply_tx_steps reports the usual "must be an array" error.
+pub fn stock_tx_steps_to_internal(db: AppDb, steps: std.json.Value) -> std.json.Value fails { ModelError } {
+    if !steps.is_array() {
+        return steps.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let wrote: u64 = 0
+    let i: u64 = 0
+    while i < steps.len() {
+        let step = steps.at(i) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        let op = stock_step_op(step.clone())
+        if op == "update" || op == "create" || op == "delete" || op == "link" || op == "unlink" {
+            let mapped = stock_step_to_internal(db, step)?
+            let j: u64 = 0
+            while j < mapped.len() {
+                let item = mapped.at(j) catch {
+                    NotFound {} => std.json.Value.Null
+                }
+                if wrote > 0 { out.push_byte(0x2c) }
+                out.push_str(item.encode())
+                wrote += 1
+                j += 1
+            }
+        } else {
+            if wrote > 0 { out.push_byte(0x2c) }
+            out.push_str(step.encode())
+            wrote += 1
+        }
+        i += 1
+    }
+    out.push_byte(0x5d)
+    std.json.Value.parse(out.to_str() ?? "[]") ?? std.json.Value.Null
+}
+
 priv fn apply_add_triple(mut db: AppDb, step: std.json.Value, now_ms: i64, merge: bool) fails { ModelError } {
     if step.len() < 4 {
         fail .BadStep { message: "add-triple requires lookup, attr, value" }
