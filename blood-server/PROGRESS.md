@@ -677,6 +677,24 @@ exactly the expected `a53bf5e457806b65c5a0d16abf7fd89b821145f9`.
 - Tests (`auth_tests.blood`): hermetic Spool unit test (in-memory FS + test env/clock/random/captured stderr: message contents, redacted filenames and notices, second-delivery uniqueness, blocked-outbox failure path) and a postgres end-to-end test (send route under the production default layer delivers exactly one message whose rendered code round-trips through `verify_magic_code`, while neither HTTP response carries the code).
 - Not changed: stock harness/reference expectations (`compare-magic.mjs` row 13 must pass unmodified), throttling blockers, runtime route parity.
 
+## Composed candidate: auth-compatible compose-compat (2027-01-01)
+
+Candidate `compose-compat`, composed by a single writer on
+`feat/blood-compose-auth-delivery`: base `66360a5f` + org-schema `ca27f5a0`
++ schema-ops slice 3 `b26d732c` (i.e. `527c8d98`) + the approved
+auth-delivery lineage `3b1c327e` (one commit on approved `daec073c`).
+`git merge-tree 527c8d98 3b1c327e` showed the expected modify/modify
+conflict in `blood-server/PROGRESS.md` only; resolution keeps both sides'
+appended records in chronological order (composition records, then the two
+auth-delivery records; heading levels of the auth records aligned to `##`,
+text verbatim) and keeps `527c8d98`'s queued follow-up additions
+(`3b1c327e` did not touch that section). `daec073c` enters as an ancestor
+via `3b1c327e` only, not as a merge parent. Excluded (deliberately):
+schema-ops slice 4 (`7d339e08`), rooms (`27b613fe`), rate limit
+(`1a93fcb4`), streams (`41b80367`), sync (`8bf29a33`), TLS (`7eebfa1b`),
+scaling (`bdf382d8`). Independent validation (uncached gate, native
+postgres sweep, stock-harness comparison, delivery smoke) pending.
+
 ## Queued follow-up pieces
 
 - **Org dashboard routes** (unblocked by the org schema slice): build the
