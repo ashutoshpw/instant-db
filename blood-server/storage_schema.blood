@@ -46,6 +46,16 @@ BEGIN
     AND to_regclass('app_backup_jobs') IS NOT NULL
     AND to_regclass('app_restore_jobs') IS NOT NULL
     AND to_regclass('transactions') IS NOT NULL
+    AND to_regclass('app_admin_tokens') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_admin_tokens' AND column_name IN ('token','app_id','created_at'))=3
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_admin_tokens' AND column_name='token' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_admin_tokens' AND column_name='app_id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_admin_tokens' AND column_name='created_at' AND is_nullable='NO')
+    AND (SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='app_admin_tokens' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%(token)%')>=1
+    AND (SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='app_admin_tokens' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%(app_id)%')>=1
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('app_admin_tokens') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (token)%')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('app_admin_tokens') AND contype='u' AND pg_get_constraintdef(oid) LIKE 'UNIQUE (app_id)%')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('app_admin_tokens') AND conname='fk_app_id' AND contype='f' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE%')
     AND EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typname='isn' AND n.nspname=ANY(current_schemas(false)))
     AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('id','app_id','value_type','cardinality','is_unique','is_indexed','forward_ident','reverse_ident','on_delete','on_delete_reverse','is_required','deletion_marked_at','etype','label','reverse_etype','reverse_label','checked_data_type'))=17
     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('etype','label') AND is_nullable='YES')
@@ -131,6 +141,16 @@ BEGIN
     AND to_regclass('app_backup_jobs') IS NOT NULL
     AND to_regclass('app_restore_jobs') IS NOT NULL
     AND to_regclass('transactions') IS NOT NULL
+    AND to_regclass('app_admin_tokens') IS NOT NULL
+    AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_admin_tokens' AND column_name IN ('token','app_id','created_at'))=3
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_admin_tokens' AND column_name='token' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_admin_tokens' AND column_name='app_id' AND udt_name='uuid' AND is_nullable='NO')
+    AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='app_admin_tokens' AND column_name='created_at' AND is_nullable='NO')
+    AND (SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='app_admin_tokens' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%(token)%')>=1
+    AND (SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='app_admin_tokens' AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '%(app_id)%')>=1
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('app_admin_tokens') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (token)%')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('app_admin_tokens') AND contype='u' AND pg_get_constraintdef(oid) LIKE 'UNIQUE (app_id)%')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('app_admin_tokens') AND conname='fk_app_id' AND contype='f' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE%')
     AND EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typname='isn' AND n.nspname=ANY(current_schemas(false)))
     AND (SELECT count(*) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('id','app_id','value_type','cardinality','is_unique','is_indexed','forward_ident','reverse_ident','on_delete','on_delete_reverse','is_required','deletion_marked_at','etype','label','reverse_etype','reverse_label','checked_data_type'))=17
     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name IN ('etype','label') AND is_nullable='YES')
@@ -421,6 +441,12 @@ BEFORE UPDATE ON app_restore_jobs
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at_column();
 CREATE TABLE transactions(id BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL DEFAULT NOW());
+CREATE TABLE app_admin_tokens(
+  token uuid PRIMARY KEY,
+  app_id uuid NOT NULL UNIQUE,
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  CONSTRAINT fk_app_id FOREIGN KEY(app_id) REFERENCES apps(id) ON DELETE CASCADE
+);
 INSERT INTO apps(id,creator_id,title) VALUES('a1111111-1111-1111-1111-111111111ca7','e1111111-1111-1111-1111-111111111ca7','System catalog') ON CONFLICT DO NOTHING;
 INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,checked_data_type,on_delete,forward_ident,reverse_ident,etype,label,reverse_etype,reverse_label) VALUES
   ('96653230-13ff-ffff-a4b4-81ffffffffff','a1111111-1111-1111-1111-111111111ca7','blob','one',true,true,NULL,NULL,'96653231-03ff-ffff-a4b4-81ffffffffff',NULL,'$users','id',NULL,NULL),

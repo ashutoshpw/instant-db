@@ -1,0 +1,1051 @@
+namespace instant_blood
+
+// Phase 3 app-admin HTTP API (step A). App admin tokens are matched against
+// app_admin_tokens by both token and app id; POST /admin/query evaluates
+// InstaQL and renders the plain object tree expected by @instantdb/admin
+// (no {data} wrapper). Every authentication failure - missing identity,
+// missing token, malformed uuid, unknown pair or storage error - renders
+// the exact upstream record-not-found body with status 400.
+
+pub struct AdminResponse {
+    pub status: u64,
+    pub body: str,
+}
+
+priv enum QueryOutcome {
+    Invalid,
+    StorageFail,
+    Bad { message: str },
+    Ready { body: str },
+}
+
+pub fn admin_error_json(error_type: str, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    json_escape_into(mut out, error_type)
+    out.push_str(",\"message\":")
+    json_escape_into(mut out, message)
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+pub fn admin_invalid_token_body() -> str {
+    admin_error_json("record-not-found", "This admin token may be expired or invalid. Or you may have provided an incorrect app ID.")
+}
+
+priv fn admin_param_response(message: str) -> AdminResponse {
+    AdminResponse { status: 400, body: admin_error_json("param-missing", message) }
+}
+
+priv fn admin_discard_storage_option(move storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match storage {
+        .None => {}
+        .Some(s) => Storage.close(move s),
+    }
+}
+
+// Admin tokens are plain uuids stored in app_admin_tokens; both the token
+// and the app id must match a row. Malformed uuids and storage failures
+// simply fail verification (the caller renders the exact invalid body).
+pub fn verify_admin_token(mut storage: Storage, app_id: str, token: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let app_uuid = pg.decode_uuid(app_id) catch { _ => return false }
+    let token_uuid = pg.decode_uuid(token) catch { _ => return false }
+    let rows = storage.conn.query("SELECT 1 FROM app_admin_tokens WHERE token=$1 AND app_id=$2 LIMIT 1", [pg.Param.uuid(token_uuid), pg.Param.uuid(app_uuid)], 701, .Auto) catch { _ => return false }
+    rows.rows.len() > 0
+}
+
+// Entry point for POST /admin/query. `storage` is borrowed and restored so
+// the server loop keeps its connection; nothing here consumes it.
+pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let q = match json_get(parsed, "query") {
+        .Some(v) => v,
+        .None => return admin_param_response("The query param is missing."),
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    // Every /admin/* route requires the admin Bearer token, regardless
+    // of impersonation headers. Verify it before resolving any
+    // user/email/refresh-token row.
+    let token_v = match token {
+        .Some(v) => v,
+        .None => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return invalid
+        }
+    }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
+    }
+    let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
+    match principal {
+        .Admin => {}
+        .Guest => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_impersonation_unavailable_response()
+        }
+        .Entity { .. } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_impersonation_unavailable_response()
+        }
+        .Bad { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_param_response(message)
+        }
+        .Malformed { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_malformed_param_response(message)
+        }
+    }
+    let outcome = admin_run_query(mut s, app_id_v, q)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    match outcome {
+        .Invalid => invalid,
+        .StorageFail => invalid,
+        .Bad { message } => admin_param_response(message),
+        .Ready { body } => AdminResponse { status: 200, body: body },
+    }
+}
+
+// Entry point for POST /admin/transact. Same auth and JSON parsing path as
+// /admin/query; applies the tx steps through the normal transaction
+// machinery and returns the committed tx id.
+pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let steps = match json_get(parsed, "steps") {
+        .Some(v) => v,
+        .None => return admin_param_response("The steps param is missing."),
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    // Every /admin/* route requires the admin Bearer token, regardless
+    // of impersonation headers. Verify it before resolving any
+    // user/email/refresh-token row.
+    let token_v = match token {
+        .Some(v) => v,
+        .None => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return invalid
+        }
+    }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
+    }
+    let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
+    match principal {
+        .Admin => {}
+        .Guest => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_impersonation_unavailable_response()
+        }
+        .Entity { .. } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_impersonation_unavailable_response()
+        }
+        .Bad { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_param_response(message)
+        }
+        .Malformed { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_malformed_param_response(message)
+        }
+    }
+    let outcome = admin_run_transact(mut s, app_id_v, steps)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    match outcome {
+        .Invalid => invalid,
+        .StorageFail => invalid,
+        .Bad { message } => admin_param_response(message),
+        .Ready { body } => AdminResponse { status: 200, body: body },
+    }
+}
+
+// ---- GET/POST /admin/schema ----
+
+// System attrs outside $users (the $user_refresh_tokens catalog) never
+// appear in the schema document; $users system attrs do.
+priv fn admin_schema_attr_visible(a: Attr) -> bool {
+    if is_user_refresh_token_attr_id(a.id.clone()) {
+        return false
+    }
+    if is_system_catalog_attr_id(a.id.clone()) {
+        return a.forward.etype == SYSTEM_USERS_ETYPE
+    }
+    true
+}
+
+// One refs entry keyed by attr id, in the upstream identity shape.
+priv fn admin_schema_ref_json(a: Attr) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, a.id)
+    out.push_str(",\"cardinality\":")
+    match a.cardinality {
+        .One => out.push_str("\"one\"")
+        .Many => out.push_str("\"many\"")
+    }
+    out.push_str(",\"forwardIdentity\":[")
+    json_escape_into(mut out, a.forward.id)
+    out.push_byte(0x2c)
+    json_escape_into(mut out, a.forward.etype)
+    out.push_byte(0x2c)
+    json_escape_into(mut out, a.forward.label)
+    out.push_byte(0x5d)
+    out.push_str(",\"reverseIdentity\":")
+    match a.reverse {
+        .Some(r) => {
+            out.push_byte(0x5b)
+            json_escape_into(mut out, r.id)
+            out.push_byte(0x2c)
+            json_escape_into(mut out, r.etype)
+            out.push_byte(0x2c)
+            json_escape_into(mut out, r.label)
+            out.push_byte(0x5d)
+        }
+        .None => out.push_str("null")
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+// One blobs entry keyed by label under the attr's etype. The catalog does
+// not carry a checked data type, so it renders as null.
+priv fn admin_schema_blob_json(a: Attr) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, a.id)
+    out.push_str(",\"valueType\":\"blob\",\"cardinality\":")
+    match a.cardinality {
+        .One => out.push_str("\"one\"")
+        .Many => out.push_str("\"many\"")
+    }
+    out.push_str(",\"forwardIdentity\":[")
+    json_escape_into(mut out, a.forward.id)
+    out.push_byte(0x2c)
+    json_escape_into(mut out, a.forward.etype)
+    out.push_byte(0x2c)
+    json_escape_into(mut out, a.forward.label)
+    out.push_byte(0x5d)
+    out.push_str(",\"reverseIdentity\":")
+    match a.reverse {
+        .Some(r) => {
+            out.push_byte(0x5b)
+            json_escape_into(mut out, r.id)
+            out.push_byte(0x2c)
+            json_escape_into(mut out, r.etype)
+            out.push_byte(0x2c)
+            json_escape_into(mut out, r.label)
+            out.push_byte(0x5d)
+        }
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"unique?\":")
+    out.push_str(if a.unique { "true" } else { "false" })
+    out.push_str(",\"index?\":")
+    out.push_str(if a.index { "true" } else { "false" })
+    out.push_str(",\"required?\":")
+    out.push_str(if a.required { "true" } else { "false" })
+    out.push_str(",\"checked-data-type\":null,\"inferred-types\":[")
+    let i: u64 = 0
+    while i < a.inferred_types.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        json_escape_into(mut out, a.inferred_types[i])
+        i += 1
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+// The schema document groups blob attrs by etype then label and lists ref
+// attrs by id, in catalog order.
+priv fn admin_schema_json(db: AppDb) -> str {
+    let out = std.bytes.Bytes.new()
+    let ids = db.attrs.keys()
+    out.push_str("{\"schema\":{\"refs\":{")
+    let first = true
+    let i: u64 = 0
+    while i < ids.len() {
+        match db.attrs.lookup(ids[i].clone()) {
+            .Some(a) => {
+                let is_ref = match a.value_type {
+                    .Ref => true
+                    .Blob => false
+                }
+                if is_ref && admin_schema_attr_visible(a) {
+                    if !first { out.push_byte(0x2c) }
+                    first = false
+                    out.push_str(json_str(a.id.clone()))
+                    out.push_byte(0x3a)
+                    out.push_str(admin_schema_ref_json(a))
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out.push_str("},\"blobs\":{")
+    let etypes: Vec<str> = []
+    let j: u64 = 0
+    while j < ids.len() {
+        match db.attrs.lookup(ids[j].clone()) {
+            .Some(a) => {
+                let is_ref = match a.value_type {
+                    .Ref => true
+                    .Blob => false
+                }
+                if !is_ref && admin_schema_attr_visible(a) {
+                    if !etypes.contains(a.forward.etype.clone()) {
+                        etypes.push(a.forward.etype.clone())
+                    }
+                }
+            }
+            .None => {}
+        }
+        j += 1
+    }
+    let e: u64 = 0
+    while e < etypes.len() {
+        if e > 0 { out.push_byte(0x2c) }
+        out.push_str(json_str(etypes[e].clone()))
+        out.push_byte(0x3a)
+        out.push_byte(0x7b)
+        let labels: Vec<str> = []
+        let k: u64 = 0
+        while k < ids.len() {
+            match db.attrs.lookup(ids[k].clone()) {
+                .Some(a) => {
+                    let is_ref = match a.value_type {
+                        .Ref => true
+                        .Blob => false
+                    }
+                    if !is_ref && a.forward.etype == etypes[e] && admin_schema_attr_visible(a) {
+                        labels.push(a.forward.label.clone())
+                    }
+                }
+                .None => {}
+            }
+            k += 1
+        }
+        let l: u64 = 0
+        while l < labels.len() {
+            if l > 0 { out.push_byte(0x2c) }
+            out.push_str(json_str(labels[l].clone()))
+            out.push_byte(0x3a)
+            match db.find_fwd(etypes[e].clone(), labels[l].clone()) {
+                .Some(a) => out.push_str(admin_schema_blob_json(a))
+                .None => {}
+            }
+            l += 1
+        }
+        out.push_byte(0x7d)
+        e += 1
+    }
+    out.push_str("}}}")
+    out.to_str() ?? "{}"
+}
+
+// Entry point for GET (and POST) /admin/schema. Same admin token auth as
+// the other admin routes; returns the app catalog in the upstream
+// {"schema": {"refs", "blobs"}} shape.
+pub fn admin_handle_schema(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let token_v = match token {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
+    }
+    let loaded = Storage.load_app(mut s, app_id_v) catch {
+        _ => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return invalid
+        }
+    }
+    let body = match loaded {
+        .Some(snapshot) => admin_schema_json(AppDb.from_snapshot(snapshot)),
+        .None => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return invalid
+        }
+    }
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    AdminResponse { status: 200, body: body }
+}
+
+// ---- Impersonation (as-email / as-token / as-guest headers) ----
+
+// Impersonation arrives as HTTP request headers set by @instantdb/admin's
+// withImpersonation: "as-email", "as-token" and "as-guest", with
+// precedence as-token > as-email > as-guest. Every admin route still
+// requires the admin Bearer token regardless of impersonation headers.
+pub struct AdminImpersonation {
+    pub email: Option<str>,
+    pub token: Option<str>,
+    pub guest: Option<str>,
+}
+
+// No impersonation headers: the request runs as the admin principal.
+pub fn admin_impersonation_none() -> AdminImpersonation {
+    AdminImpersonation { email: Option.None<str>, token: Option.None<str>, guest: Option.None<str> }
+}
+
+priv enum Impersonation {
+    Admin,
+    Guest,
+    Bad { message: str },
+    Malformed { message: str },
+    Entity { id: str },
+}
+
+priv fn as_user_unresolved() -> str {
+    "The impersonation target could not be resolved: no matching user was found."
+}
+
+priv fn as_token_malformed() -> str {
+    "The as-token header must be a UUID."
+}
+
+priv fn admin_malformed_param_response(message: str) -> AdminResponse {
+    AdminResponse { status: 400, body: admin_error_json("malformed-param", message) }
+}
+
+// Impersonated query/transact must not fall back to default-allow: until
+// permission rule evaluation is wired for impersonated principals, fail
+// closed so an impersonated request can never bypass future rules.
+pub fn admin_impersonation_unavailable_response() -> AdminResponse {
+    AdminResponse { status: 403, body: admin_error_json("permission-denied", "Permission enforcement for impersonated admin requests is not available yet.") }
+}
+
+// Resolves {"email": <string>} against the app's $users triples.
+priv fn admin_user_by_email(mut s: Storage, app_id: str, email: str) -> Impersonation needs { std.sys.Net, std.sys.Poll } {
+    let app_uuid = pg.decode_uuid(app_id) catch {
+        _ => return .Bad { message: as_user_unresolved() }
+    }
+    let del = if auth_has_column(mut s, "triples", "deletion") { " AND NOT deletion" } else { "" }
+    let sql = "SELECT entity_id::text FROM triples WHERE app_id=$1::uuid AND attr_id='${SYSTEM_USERS_EMAIL_ATTR}'::uuid AND value=to_jsonb($2::text)${del} LIMIT 1"
+    let res = s.conn.query(sql, [pg.Param.uuid(app_uuid), pg.Param.text(email)], 721, .Auto) catch {
+        _ => return .Bad { message: as_user_unresolved() }
+    }
+    if res.rows.len() == 0 {
+        return .Bad { message: as_user_unresolved() }
+    }
+    match auth_row_text(res.rows[0].clone(), 0) {
+        .Some(eid) => .Entity { id: eid }
+        .None => .Bad { message: as_user_unresolved() }
+    }
+}
+
+// Resolves the impersonation headers the same way the runtime ops do:
+// as-token looks up the refresh token, as-email matches the app's
+// $users triples and as-guest is an anonymous guest (current-user nil
+// upstream). No impersonation header means the admin principal.
+priv fn resolve_impersonation(mut s: Storage, app_id: str, imp: AdminImpersonation) -> Impersonation needs { std.sys.Net, std.sys.Poll } {
+    match imp.token {
+        .Some(token) => {
+            let _token_uuid = pg.decode_uuid(token) catch {
+                _ => return .Malformed { message: as_token_malformed() }
+            }
+            match resolve_refresh_token(mut s, app_id, token) {
+                .Some(user) => return .Entity { id: user.id }
+                .None => return .Bad { message: as_user_unresolved() }
+            }
+        }
+        .None => {}
+    }
+    match imp.email {
+        .Some(email) => return admin_user_by_email(mut s, app_id, email)
+        .None => {}
+    }
+    match imp.guest {
+        .Some(_) => return .Guest
+        .None => {}
+    }
+    .Admin
+}
+
+// ---- Perm-check routes (POST /admin/query_perms_check and
+// POST /admin/transact_perms_check) ----
+
+priv fn perms_admin_rejection() -> AdminResponse {
+    AdminResponse { status: 400, body: admin_error_json("bad-request", "Cannot test perms as admin") }
+}
+
+// Entry point for POST /admin/query_perms_check. Same auth as
+// /admin/query; evaluates the InstaQL as the impersonated principal
+// against the app's permission rules. There is no rule engine yet, so
+// evaluation uses default-allow semantics (no rules => every check
+// passes) and each checked rule renders as the reduced tuple
+// ["view", <etype>, true]; rule-wheres is empty. `result` carries the
+// plain object tree.
+pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let q = match json_get(parsed, "query") {
+        .Some(v) => v,
+        .None => return admin_param_response("The query param is missing."),
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    // Every /admin/* route requires the admin Bearer token, regardless
+    // of impersonation headers. Verify it before resolving any
+    // user/email/refresh-token row.
+    let token_v = match token {
+        .Some(v) => v,
+        .None => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return invalid
+        }
+    }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
+    }
+    let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
+    match principal {
+        // Only the perm-check routes reject the admin principal.
+        .Admin => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return perms_admin_rejection()
+        }
+        .Guest => {}
+        .Entity { .. } => {}
+        .Bad { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_param_response(message)
+        }
+        .Malformed { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_malformed_param_response(message)
+        }
+    }
+    let outcome = admin_run_perms_query(mut s, app_id_v, q, principal)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    match outcome {
+        .Invalid => invalid,
+        .StorageFail => invalid,
+        .Bad { message } => admin_param_response(message),
+        .Ready { body } => AdminResponse { status: 200, body: body },
+    }
+}
+
+priv fn admin_run_perms_query(mut s: Storage, app_id: str, q: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
+    // The impersonated principal rides along for rule evaluation; with no
+    // rules installed, checks stay default-allow regardless of who it is.
+    let _as_user = match principal {
+        .Admin => "admin".clone()
+        .Guest => "".clone()
+        .Bad { .. } => "".clone()
+        .Malformed { .. } => "".clone()
+        .Entity { id } => id
+    }
+    let loaded = Storage.load_app(mut s, app_id) catch { _ => return .StorageFail }
+    let db = match loaded {
+        .Some(snapshot) => AppDb.from_snapshot(snapshot),
+        .None => return .Invalid,
+    }
+    let output = eval_query_with_page_info(db, q) catch {
+        e => return .Bad { message: query_error_message(e) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"check-results\":[")
+    let wrote: u64 = 0
+    match q {
+        .Object { keys, .. } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if wrote > 0 { out.push_byte(0x2c) }
+                out.push_byte(0x5b)
+                out.push_str(json_str("view"))
+                out.push_byte(0x2c)
+                out.push_str(json_str(keys[i].clone()))
+                out.push_byte(0x2c)
+                out.push_str("true")
+                out.push_byte(0x5d)
+                wrote += 1
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out.push_str("],\"result\":")
+    out.push_str(admin_object_tree_json(db, q, output))
+    out.push_str(",\"rule-wheres\":[]}")
+    .Ready { body: out.to_str() ?? "{}" }
+}
+
+// Entry point for POST /admin/transact_perms_check. Same auth as
+// /admin/transact; plans the tx through the normal TransactionPlan
+// machinery WITHOUT committing and reports whether every planned step
+// would pass the app's permission rules. No rule engine exists yet, so
+// checks use default-allow semantics and each planned program step
+// renders as a reduced tuple; committed? is always false and tx-id is
+// the prospective next transaction id.
+pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: Option<str>, token: Option<str>, impersonation: AdminImpersonation, body_text: str) -> AdminResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let invalid = AdminResponse { status: 400, body: admin_invalid_token_body() }
+    let app_id_v = match app_id {
+        .Some(v) => v,
+        .None => return invalid,
+    }
+    let parsed = std.json.Value.parse(body_text) catch {
+        _ => return admin_param_response("The request body must be valid JSON.")
+    }
+    let steps = match json_get(parsed, "steps") {
+        .Some(v) => v,
+        .None => return admin_param_response("The steps param is missing."),
+    }
+    let s = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return invalid,
+        .Some(v) => v,
+    }
+    // Every /admin/* route requires the admin Bearer token, regardless
+    // of impersonation headers. Verify it before resolving any
+    // user/email/refresh-token row.
+    let token_v = match token {
+        .Some(v) => v,
+        .None => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return invalid
+        }
+    }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
+    }
+    let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
+    match principal {
+        // Only the perm-check routes reject the admin principal.
+        .Admin => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return perms_admin_rejection()
+        }
+        .Guest => {}
+        .Entity { .. } => {}
+        .Bad { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_param_response(message)
+        }
+        .Malformed { message } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_malformed_param_response(message)
+        }
+    }
+    let outcome = admin_run_perms_transact(mut s, app_id_v, steps, principal)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    admin_discard_storage_option(move old_storage)
+    match outcome {
+        .Invalid => invalid,
+        .StorageFail => invalid,
+        .Bad { message } => admin_param_response(message),
+        .Ready { body } => AdminResponse { status: 200, body: body },
+    }
+}
+
+priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Value, principal: Impersonation) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // The impersonated principal rides along for rule evaluation; with no
+    // rules installed, checks stay default-allow regardless of who it is.
+    let _as_user = match principal {
+        .Admin => "admin".clone()
+        .Guest => "".clone()
+        .Bad { .. } => "".clone()
+        .Malformed { .. } => "".clone()
+        .Entity { id } => id
+    }
+    let base_tx: i64 = 0
+    let loaded = Storage.load_app(mut s, app_id.clone()) catch { _ => return .StorageFail }
+    let before = match loaded {
+        .Some(snapshot) => {
+            base_tx = snapshot.tx_id
+            AppDb.from_snapshot(snapshot)
+        }
+        .None => AppDb.new(app_id.clone()),
+    }
+    let next = before.clone()
+    let internal_steps = stock_tx_steps_to_internal(next.clone(), steps) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let _local_id = apply_tx_steps(mut next, internal_steps, admin_now_millis()) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let plan = TransactionPlan.between(before, next)
+    // Dry run: report the prospective tx id; nothing is committed.
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tx-id\":")
+    out.push_str(i64_text(base_tx + 1))
+    out.push_str(",\"all-checks-ok?\":true,\"committed?\":false,\"check-results\":[")
+    let wrote: u64 = 0
+    let i: u64 = 0
+    while i < plan.attrs_upsert.len() {
+        if wrote > 0 { out.push_byte(0x2c) }
+        out.push_byte(0x5b)
+        out.push_str(json_str("add-attr"))
+        out.push_byte(0x2c)
+        out.push_str(json_str(plan.attrs_upsert[i].id.clone()))
+        out.push_byte(0x2c)
+        out.push_str("true")
+        out.push_byte(0x5d)
+        wrote += 1
+        i += 1
+    }
+    let j: u64 = 0
+    while j < plan.triples_upsert.len() {
+        if wrote > 0 { out.push_byte(0x2c) }
+        out.push_byte(0x5b)
+        out.push_str(json_str("add-triple"))
+        out.push_byte(0x2c)
+        out.push_str(json_str(plan.triples_upsert[j].e.clone()))
+        out.push_byte(0x2c)
+        out.push_str(json_str(plan.triples_upsert[j].a.clone()))
+        out.push_byte(0x2c)
+        out.push_str("true")
+        out.push_byte(0x5d)
+        wrote += 1
+        j += 1
+    }
+    out.push_str("]}")
+    .Ready { body: out.to_str() ?? "{}" }
+}
+
+// Storage failures collapse into .StorageFail so the caller renders the
+// exact record-not-found body; malformed queries produce .Bad with a
+// human-readable message.
+priv fn admin_run_query(mut s: Storage, app_id: str, q: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll } {
+    let loaded = Storage.load_app(mut s, app_id) catch { _ => return .StorageFail }
+    let db = match loaded {
+        .Some(snapshot) => AppDb.from_snapshot(snapshot),
+        .None => return .Invalid,
+    }
+    let output = eval_query_with_page_info(db, q) catch {
+        e => return .Bad { message: query_error_message(e) }
+    }
+    .Ready { body: admin_object_tree_json(db, q, output) }
+}
+
+// Applies the transact steps with the same machinery as the runtime
+// /transact op: load the app snapshot, run
+// apply_tx_steps, diff a TransactionPlan and commit it. Bad steps carry
+// the model error message; storage failures collapse into .StorageFail
+// so the caller renders the exact invalid body (matching /admin/query).
+priv fn admin_run_transact(mut s: Storage, app_id: str, steps: std.json.Value) -> QueryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let loaded = Storage.load_app(mut s, app_id.clone()) catch { _ => return .StorageFail }
+    // Like the query path, a missing app renders the exact invalid body;
+    // never auto-create an app row just because a tx arrived for it.
+    let before = match loaded {
+        .Some(snapshot) => AppDb.from_snapshot(snapshot),
+        .None => return .Invalid,
+    }
+    let next = before.clone()
+    let internal_steps = stock_tx_steps_to_internal(next.clone(), steps) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let _local_id = apply_tx_steps(mut next, internal_steps, admin_now_millis()) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let plan = TransactionPlan.between(before, next.clone())
+    let committed = Storage.commit_plan(mut s, app_id.clone(), plan) catch { _ => return .StorageFail }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tx-id\":")
+    out.push_str(i64_text(committed.tx_id))
+    out.push_byte(0x7d)
+    .Ready { body: out.to_str() ?? "{}" }
+}
+
+priv fn admin_now_millis() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+// Renders the plain InstaQL object tree: one key per top-level etype in
+// query order, each mapping to the array of its matching entity objects.
+priv fn admin_object_tree_json(db: AppDb, q: std.json.Value, output: QueryOutput) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7b)
+    let wrote: u64 = 0
+    match q {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let etype = keys[i].clone()
+                let form = values[i].clone()
+                let ids = admin_root_ids(db, output.triples, etype.clone())
+                if wrote > 0 { out.push_byte(0x2c) }
+                json_escape_into(mut out, etype.clone())
+                out.push_byte(0x3a)
+                out.push_str(admin_entities_json(db, etype.clone(), form.clone(), ids))
+                wrote += 1
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+priv fn admin_ids_has(list: Vec<str>, s: str) -> bool {
+    for item in list {
+        if item == s { return true }
+    }
+    false
+}
+
+// Root entity ids are the subjects of output triples whose attr is owned by
+// the etype (forward ident). Self-referencing queries that nest the same
+// etype under itself may surface linked children as roots in step A.
+priv fn admin_root_ids(db: AppDb, triples: Vec<Triple>, etype: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in triples {
+        match db.attrs.lookup(t.a.clone()) {
+            .Some(attr) => {
+                if attr.forward.etype == etype && !admin_ids_has(out, t.e.clone()) {
+                    out.push(t.e.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn admin_entities_json(db: AppDb, etype: str, form: std.json.Value, ids: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let i: u64 = 0
+    while i < ids.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        out.push_str(admin_entity_json(db, etype.clone(), ids[i].clone(), form.clone()))
+        i += 1
+    }
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+// Builds one entity object: the id, every forward attr of the etype present
+// on the entity (blob values verbatim, unqueried refs as raw uuid strings,
+// queried refs as arrays of child objects) plus reverse labels that the
+// form queries as child objects.
+priv fn admin_entity_json(db: AppDb, etype: str, eid: str, form: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7b)
+    out.push_str("\"id\":")
+    json_escape_into(mut out, eid.clone())
+    let wrote: u64 = 1
+    for t in db.triples_for_entity(eid.clone()) {
+        match db.attrs.lookup(t.a.clone()) {
+            .Some(attr) => {
+                if attr.forward.etype == etype {
+                    let label = attr.forward.label.clone()
+                    let values = admin_dedup_values(db.values_for(eid.clone(), attr.id.clone()))
+                    if wrote > 0 { out.push_byte(0x2c) }
+                    json_escape_into(mut out, label.clone())
+                    out.push_byte(0x3a)
+                    match attr.value_type {
+                        .Ref => {
+                            if admin_form_has_key(form.clone(), label.clone()) {
+                                out.push_str(admin_child_entities_json(db, admin_fwd_child_etype(label.clone(), attr.clone()), admin_child_form(form.clone(), label.clone()), values))
+                            } else {
+                                out.push_str(admin_values_json(values, false))
+                            }
+                        }
+                        .Blob => {
+                            out.push_str(admin_values_json(values, attr.cardinality is .One))
+                        }
+                    }
+                    wrote += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    // Reverse labels appear only when queried (upstream resolves them via
+    // child nodes; unqueried reverse links are omitted from the object).
+    let attr_ids = db.attrs.keys()
+    for aid in attr_ids {
+        match db.attrs.lookup(aid.clone()) {
+            .Some(attr) => {
+                match attr.reverse {
+                    .Some(rev) => {
+                        if rev.etype == etype && admin_form_has_key(form.clone(), rev.label.clone()) {
+                            let label = rev.label.clone()
+                            let linked = admin_rev_linked_ids(db, attr.id.clone(), eid.clone())
+                            if wrote > 0 { out.push_byte(0x2c) }
+                            json_escape_into(mut out, label)
+                            out.push_byte(0x3a)
+                            out.push_str(admin_child_entities_json(db, attr.forward.etype.clone(), admin_child_form(form.clone(), label.clone()), linked))
+                            wrote += 1
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+priv fn admin_fwd_child_etype(label: str, attr: Attr) -> str {
+    match attr.reverse {
+        .Some(rev) => rev.etype.clone(),
+        .None => label.clone(),
+    }
+}
+
+priv fn admin_child_form(form: std.json.Value, label: str) -> std.json.Value {
+    json_get(form, label) ?? std.json.Value.Null
+}
+
+priv fn admin_form_has_key(form: std.json.Value, key: str) -> bool {
+    match json_get(form, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Renders the queried ref values as an array of child entity objects,
+// skipping ids that repeat.
+priv fn admin_child_entities_json(db: AppDb, child_etype: str, child_form: std.json.Value, ids: Vec<std.json.Value>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let wrote: u64 = 0
+    let seen: Vec<str> = []
+    for v in ids {
+        match v.as_str() {
+            .Some(id) => {
+                if !admin_ids_has(seen, id.clone()) {
+                    seen.push(id.clone())
+                    if wrote > 0 { out.push_byte(0x2c) }
+                    out.push_str(admin_entity_json(db, child_etype.clone(), id.clone(), child_form.clone()))
+                    wrote += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+// Singular (cardinality one) renders the first value or null; otherwise an
+// array of the values' encodings.
+priv fn admin_values_json(values: Vec<std.json.Value>, singular: bool) -> str {
+    if singular {
+        if values.len() > 0 {
+            return values[0].encode()
+        }
+        return "null"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5b)
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0 { out.push_byte(0x2c) }
+        out.push_str(values[i].encode())
+        i += 1
+    }
+    out.push_byte(0x5d)
+    out.to_str() ?? "[]"
+}
+
+priv fn admin_dedup_values(values: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for v in values {
+        let key = match v.as_str() {
+            .Some(s) => s,
+            .None => v.encode(),
+        }
+        if !admin_ids_has(seen, key.clone()) {
+            seen.push(key.clone())
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+// Inverse-linked ids: subjects of triples on the attr whose value is eid.
+priv fn admin_rev_linked_ids(db: AppDb, attr_id: str, eid: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for t in db.triples {
+        if t.a == attr_id {
+            match t.v.as_str() {
+                .Some(id) => {
+                    if id == eid && !admin_ids_has(seen, id.clone()) {
+                        seen.push(id.clone())
+                        out.push(t.v.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    out
+}
