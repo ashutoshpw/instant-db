@@ -189,7 +189,13 @@ BEGIN
     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='creator_id' AND is_nullable='NO')
     AND (SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='apps' AND indexdef LIKE '%(org_id)%')>=1
   INTO orgs_ready;
-  IF base_ready THEN
+  -- orgs_ready in the gate: while org relations are missing, the fill branch
+  -- may still need AccessExclusiveLock on `apps` (the guarded ALTERs below),
+  -- so this transaction must not read any user table before it queues on the
+  -- bootstrap advisory lock (catalog-only probes above are safe to read
+  -- first). Once orgs_ready holds, the guards make the ALTERs no-ops, so
+  -- these readiness data-reads cannot form a lock cycle with a filler.
+  IF base_ready AND orgs_ready THEN
     SELECT
       EXISTS (SELECT 1 FROM instant_users WHERE id='e1111111-1111-1111-1111-111111111ca7')
       AND EXISTS (
@@ -354,7 +360,13 @@ BEGIN
     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='creator_id' AND is_nullable='NO')
     AND (SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='apps' AND indexdef LIKE '%(org_id)%')>=1
   INTO orgs_ready;
-  IF base_ready THEN
+  -- orgs_ready in the gate: while org relations are missing, the fill branch
+  -- may still need AccessExclusiveLock on `apps` (the guarded ALTERs below),
+  -- so this transaction must not read any user table before it queues on the
+  -- bootstrap advisory lock (catalog-only probes above are safe to read
+  -- first). Once orgs_ready holds, the guards make the ALTERs no-ops, so
+  -- these readiness data-reads cannot form a lock cycle with a filler.
+  IF base_ready AND orgs_ready THEN
     SELECT
       EXISTS (SELECT 1 FROM instant_users WHERE id='e1111111-1111-1111-1111-111111111ca7')
       AND EXISTS (
@@ -578,8 +590,23 @@ BEGIN
       sent_at timestamptz DEFAULT now(),
       UNIQUE (org_id, invitee_email)
     );
-    ALTER TABLE apps ADD COLUMN IF NOT EXISTS org_id uuid REFERENCES orgs(id);
-    ALTER TABLE apps ALTER COLUMN creator_id DROP NOT NULL;
+    -- Catalog-guarded so already-shaped databases (upstream migration 79 ran,
+    -- or a previous fill) never re-request AccessExclusiveLock on `apps` for
+    -- a no-op ALTER. The real upgrades still run, at most once, under the
+    -- advisory lock taken above, while every other bootstrapper queues
+    -- without table locks.
+    IF NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='org_id'
+    ) THEN
+      ALTER TABLE apps ADD COLUMN IF NOT EXISTS org_id uuid REFERENCES orgs(id);
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='creator_id' AND is_nullable='NO'
+    ) THEN
+      ALTER TABLE apps ALTER COLUMN creator_id DROP NOT NULL;
+    END IF;
     CREATE INDEX IF NOT EXISTS org_members_user_id_idx ON org_members(user_id);
     CREATE INDEX IF NOT EXISTS org_member_invites_inviter_id_idx ON org_member_invites(inviter_id);
     CREATE INDEX IF NOT EXISTS apps_org_id_idx ON apps(org_id);
