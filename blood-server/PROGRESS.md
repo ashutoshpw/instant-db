@@ -71,15 +71,19 @@ tasks A–G plus local merges of #13/#14, queued on both merging);
 |---|---|---|---|
 | Parity inventory | `docs/blood-parity-inventory` (PR #19) | `b409f1f6` (completed `64f47362`) | Open PR #19, docs only |
 | Load evidence | `docs/blood-load-evidence` (PR #17) | completed `e65451a2` | Open PR #17, docs only |
-| PR review | `docs/blood-pr-review` (PR #18) | `a222a4fb` (completed `606ebd41`) | Open PR #18; blockers assigned to #13/#14/#15 owners before integrated gate |
+| PR review | `docs/blood-pr-review` (PR #18) | `a222a4fb` (completed `606ebd41`) | Open PR #18; blockers assigned to fix delegates below; independent re-review required on corrected heads |
+| PR #13 fix (admin auth, impersonation, body cap) | `feat/blood-admin-api` (PR #13) | `8ccbef21` | Active; **first merge gate**: token required on all `/admin/*` routes, impersonation fail-closed until CEL, bounded admin body; focused regression tests + re-review |
+| PR #14 fix (storage body cap, delete tx history) | `feat/blood-file-storage` (PR #14) | `37269c80` | Active; shares `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` semantics with #13 and ops `958f4de5`; focused regression tests + re-review |
+| PR #15 fix (bounded sync lifecycle/history) | `feat/blood-sync-tables` (PR #15) | `4c419010` | Active; bounded `sync_subs`/`tx_log`, disconnect cleanup, resync-required; tracked separately from #13/#14 body limits |
 | Scaling (NOTIFY refresh) | `feat/blood-scaling` stacked on `feat/blood-tls` | `575c560b` | Active; rooms/presence cross-process fan-out is next task after slice 1 |
 | Auth parity (magic codes) | `feat/blood-auth-parity` from `main` | `7bd263ef` | Active; OAuth, admin tokens, revocation are queued after this slice |
 | Streams (`StreamStore`) | `feat/blood-streams` from `main` | `c1b33c8f` | Active |
-| Ops hardening (rate limits + `/ready`) | `feat/blood-rate-limit` from `main` | `958f4de5` | Active |
-| M2 cascades + ref-aware attrs | `feat/blood-cascades` from `main` | `748e8c59` | Active; schema change and indexing jobs are queued after |
+| Ops hardening (rate limits + `/ready`) | `feat/blood-rate-limit` from `main` | `958f4de5` | Active; owns `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` global default coordinated with #13/#14 fixes |
+| M2 cascades + ref-aware attrs | `feat/blood-cascades` (PR #20) | `748e8c59` (completed `6efd94aa`); independent gate 123/123 passed | Open PR #20; schema change and indexing jobs are queued after |
 | Combined-head gate plan | `docs/blood-combined-gate` from `main` | `661cad0c` | Active, docs only (`GATE_PLAN.md`) |
 | CEL permissions | `feat/blood-cel-permissions@4d8879d4` | completed, no PR | Blocked on user merging PRs #13/#14 |
-| Dashboard compatibility | none | unowned | Wire parity only for now; `/dash/*` routes not started |
+| Dashboard contract inventory | `docs/blood-dashboard-contract` (PR #21) | `01db54f9` (completed `73f146a9`) | Open docs PR #21, read-only route/client contract doc while #13 is fixed |
+| Dashboard implementation | none | unowned | Wire parity only for now; `/dash/*` routes not started |
 | App isolation / integrated testing | combined-head gate | orchestration stream | Covered by `GATE_PLAN.md` gate matrix; runs after stream PRs land |
 
 ### Parity gap matrix (M1–M7)
