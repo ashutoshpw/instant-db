@@ -1217,8 +1217,10 @@ migrations + seeded app/token, port 8940):
     (`InstantError: Permission denied: not perms-pass?`), root-caused as
     pre-existing harness staleness (memory.mjs predates CEL task F commit
     `94cea25c`; non-admin ws add-attr is admin-only on any recent
-    Postgres-backed head; no prior successful memory.mjs run exists).
-    Passing run used copied `memory-verify.mjs` with only a seeding block
+    Postgres-backed head; prior successful reports exist only from pre-task-F
+    heads/saved names `memory-smoke.json`, `memory-full.json` (2026-12-29) and
+    `memory-postgres-48.json` (2027-01-01 08:32, slope 3.28 KB/round), not
+    from this head). Passing run used copied `memory-verify.mjs` with only a seeding block
     modeled on `restart.mjs` `bootstrapAppSchema` (app row + admin token
     via psql, `goals.id`/`goals.title` via POST `/admin/transact`);
     measurement logic untouched, worktree file unchanged, earlier failed
@@ -1255,3 +1257,35 @@ migrations + seeded app/token, port 8940):
   dependency = independent schemaops verdict; slice will base on
   `66360a5f` in its own worktree (inheriting #28 `5107f952` and #24
   `1a93fcb4`). No new delegate dispatched this checkpoint.
+
+### 18:15 UTC — coordinator writer-vs-reviewer bootstrap comparison (resolves live permission attribution)
+
+- Ran coordinator-owned 4-case comparison `/tmp/opencode/schemaops-compare-20270101/run-compare.sh`
+  (summary `/tmp/opencode/schemaops-compare-20270101/summary.md`), fresh
+  migrated DB per case (`instant_blood_gate_schemaopscompare_*`), ports
+  8952 (`8c09e53b`, sha `f2f97aa7…`) and 8953 (`6dcc26fa`, sha `2d355eb9…`).
+  - **Writer ordering (seed before any ws touch)**: both `8c09e53b` and
+    `6dcc26fa` → `seed ok tx-id 1`, `live.mjs` `integration ok: …` exit 0.
+  - **Reviewer ordering (ws `subscribeQuery` touch first, then same seed)**:
+    both `8c09e53b` and `6dcc26fa` → `empty-ws-touch {"data":{"goals":[]}}`,
+    then `InstantError: Permission denied: not perms-pass?` exit 1.
+  - Verdict: the reviewer's live denial is a pre-existing fixture-sequencing
+    artifact (server `Store.apps` caches an empty `AppDb` on first ws touch;
+    `admin/transact` does not refresh a stale cached `AppDb`) present on the
+    pre-schemaops baseline, cleared on both heads with the writer's
+    seed-first bootstrap; not introduced by `6dcc26fa`.
+  - Teardown: all 4 compare DBs dropped (0 rows), ports 8952/8953 free, no
+    compare server PIDs. Reviewer port 8948 / pid 2863954 untouched.
+- Independent schemaops review verdict (`ddcf8896`) still pending (probing
+  same-tx step order / update tombstone / `$`-ident behavior on 8948); slices
+  3–8 remain gated on that verdict.
+- Verifier `3c3154f5` summary corrected: prior successful `memory.mjs`
+  reports do exist under other names (`memory-smoke.json`, `memory-full.json`,
+  `memory-postgres-48.json`); ledger corrected above. On this head the
+  unmodified harness still fails deterministically (pre-task-F staleness),
+  and the passing run is flatter (slope 0.0 vs 3.28 KB/round, growth 0 vs
+  172 KB).
+- Rooms (`aff714a9`): added probe `room_probe.blood` + `scaling_tests.blood`
+  edit, still chasing two runtime assertion failures; not pushed. Org-schema
+  (`6847130f`): started `storage_schema.blood` edit, extracted
+  `bootstrap_extract.sql`, evidence dir created 18:13; no commit yet.

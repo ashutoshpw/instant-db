@@ -698,3 +698,22 @@ limit, and upload staging under `TMPDIR`.
 - Auth-lifecycle first disjoint slice: owner to be named after schemaops
   verdict; dependency = independent verdict; base `66360a5f` own
   worktree. No PR merged/deployed; Blood 0.0.26 preserved.
+
+### 18:15 UTC — coordinator bootstrap comparison + verifier report correction
+
+- Coordinator 4-case comparison (`/tmp/opencode/schemaops-compare-20270101/`,
+  summary `summary.md`) on fresh migrated DBs `instant_blood_gate_schemaopscompare_*`,
+  ports 8952/8953: writer seed-first ordering → `integration ok` exit 0 on
+  both `8c09e53b` and `6dcc26fa`; reviewer ws-touch-first ordering →
+  `empty-ws-touch {"data":{"goals":[]}}` + `Permission denied: not perms-pass?`
+  exit 1 on both. Confirms the reviewer live denial is a pre-existing
+  stale-`AppDb`-cache fixture artifact, not a `6dcc26fa` regression. Teardown
+  clean (0 compare DBs, ports free, no own PIDs).
+- Verifier summary corrected: prior successful `memory.mjs` reports exist
+  under `memory-smoke.json`, `memory-full.json`, `memory-postgres-48.json`;
+  this head's unmodified harness still fails pre-task-F; composed run flatter
+  (slope 0.0 vs 3.28 KB/round).
+- Schemaops independent review verdict still pending; slices 3–8 gated on it.
+  Rooms `aff714a9` still in progress (probe file + scaling tests edit, 2
+  runtime failures); org-schema `6847130f` first edit in `storage_schema.blood`
+  + `bootstrap_extract.sql`, no commit yet.
