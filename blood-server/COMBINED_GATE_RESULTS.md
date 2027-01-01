@@ -2332,3 +2332,81 @@ migrations + seeded app/token, port 8940):
   73/73 native sweep + live/restart on 8946 are consistent. Auth-compatible
   candidate `feat/blood-compose-auth-delivery` (writer `7181bab1`, merging
   PASSED `3b1c327e`) is the next composition to validate at its exact head.
+
+### 20:34 UTC — Dashboard prerequisite scoping `e4f6fa1b` COMPLETE (read-only): prerequisites already composed, first slice D1 on compose-compat
+
+- Task `e4f6fa1b-35a4-4b1b-8dcc-d49763d32197` COMPLETE (design, target
+  `opencode/aistack/coding-go`, read-only in detached
+  `review/dash-scope-527c8d98` at `527c8d98`; no servers/tests/edits).
+  Report `/tmp/opencode/dash-ownership-20270101/scoping.md` (161 lines).
+- **Prerequisite inventory (verified against git):**
+  - Authz core `43c9379c` (pure decision core `blood-server/authz.blood` +
+    `authz_tests.blood`) **already in `527c8d98`** via base `66360a5f`;
+    confirmed `merge-base --is-ancestor 43c9379c 527c8d98` = yes. Gap: pure-only,
+    no HTTP Bearer→`Caller` resolver exists in any branch.
+  - **#27 admin-api `57fd838d` is already an ancestor of `66360a5f`/`527c8d98`
+    and of `3b1c327e`** (`merge-base --is-ancestor 57fd838d 527c8d98` yes,
+    `57fd838d` ancestor of `66360a5f` yes; merge-trees
+    `527c8d98`×`57fd838d` clean tree `925124d1`, `3b1c327e`×`57fd838d` clean
+    tree `70456b17`). **Correction to earlier ledger notes:** "missing
+    `/admin/schema` or admin tx-step translation" was STALE — `/admin/schema`
+    is at `server.blood:504` and stock `@instantdb/admin` tx-step mapping
+    (commit `85200342`) is in via `57fd838d`. **No admin-api composition is
+    needed and #27 must NOT be composed first.**
+  - `/dash/auth/*`, `/dash/cli/auth/*`, HTTP dashboard session store and CLI
+    ticket store exist in **no branch** (swept all local branches incl.
+    `57fd838d`, `3b1c327e`, `527c8d98`, `feat/blood-admin-api`,
+    `feat/blood-auth-lifecycle-delivery`, `feat/blood-cel-compose`): zero code
+    hits, spec-only (`specs/admin-api.md:80`, `specs/auth.md:33`). Primitives
+    that do exist: app-scoped refresh tokens `auth.blood:155/:185`,
+    `new_refresh_token_for_user:466`, hashed magic codes `:283/:323`; the
+    `MagicCodeMail` service + Spool file sink on `3b1c327e`; org/member storage
+    in `orgs.blood` (in `527c8d98`).
+  - Composition conflict scope re-confirmed: only
+    `blood-server/PROGRESS.md` (content) in `527c8d98`×`3b1c327e`; all
+    `*.blood` auto-merge clean. Semantic note: merged `POST /admin/send_magic_code`
+    takes `3b1c327e`'s redacted `{"sent":true}` + Spool delivery (not the base's
+    plaintext `{:code ...}`); stock harness row 13 must be re-verified on the
+    compose-compat head (writer `7181bab1` briefed to do exactly this).
+- **Slice breakdown (order after compose-compat lands):**
+  - **D1 (FIRST, writer-owned):** dashboard session issue/verify +
+    `POST /dash/auth/send_magic_code`, `POST /dash/auth/verify_magic_code`,
+    `GET /dash`, `GET /dash/me`; files `auth.blood` (or new module),
+    `server.blood`, `auth_tests.blood`/`dash_tests.blood`, maybe
+    `storage_schema.blood`; acceptance per `DASHBOARD_CONTRACT.md:12-14,75-77`
+    and `specs/auth.md:66`; hermetic Memory-fake unit tests + one
+    `@tag("postgres")` send→spool→verify→me round trip; size M. **Real design
+    decision:** Blood refresh tokens are app-scoped app-user rows
+    (`auth.blood:155-185`) vs upstream instant-user-level dash Bearer — D1
+    must pick global session table vs documented mapping (affects `/dash/me`
+    and CLI check).
+  - **D2:** HTTP Bearer→`Caller` resolution + route authz glue over
+    `authz.blood` `decide_*`; depends on D1; size M.
+  - **D3:** CLI ticket store + `/dash/cli/auth/register|check|claim|void`;
+    depends on D1's session issuer only (parallel with D2); size S/M.
+  - **D4:** `/dash` apps + org CRUD routes on `orgs.blood`; depends on D2;
+    out of first ownership.
+- **Recommended ownership (concrete dependency/owner per 19:49 guidance):**
+  writer-owner for **D1**, base = compose-compat merge commit (the
+  `527c8d98`×`3b1c327e` merge produced by writer `7181bab1`, expected tree
+  `74474da7`; **not** raw `527c8d98` or it loses the delivery seam), suggested
+  branch `feat/blood-dash-auth-session` at
+  `~/.worktrees/ashutoshpw/instant-db/feat/blood-dash-auth-session`. Blocked-on:
+  D1 ← compose-compat independent exact-head gate; D2/D3 ← D1; D4 ← D2.
+  Nothing waits on `57fd838d`. **Not yet dispatched** — kept gated on
+  compose-compat independent acceptance (and a concrete owner task must be
+  dispatched after that verdict).
+- **Risks (file:line):** R1 WS `__admin-token` ignored (`protocol.blood:361,375`,
+  `admin?` always false, zero grep hits) — fail-closed but not parity; R2
+  `/admin/*` accepts only `app_admin_tokens` (`admin.blood`, `server.blood:1052-1058`)
+  vs authz.blood PAT/OAuth/session model (`specs/admin-api.md:11`) — D2 must
+  implement resolver or document divergence; R3 session-token identity (above);
+  R4 admin tx never pushes WS `refresh-ok` (`server.blood:450-462` vs `:812`);
+  R5 org last-owner/exclusivity not DB-enforced (`PROGRESS.md:478-482,668-675`)
+  — D4 must enforce in code.
+- **Compose-compat writer `7181bab1` progress (20:34 UTC, in flight):** branch
+  `feat/blood-compose-auth-delivery` already at `848a6c15` (`ac2a44a4` merge of
+  `3b1c327e` onto `527c8d98`; `848a6c15` PROGRESS record). Writer receipts so
+  far: gate exit 0, **174/174 passed** plus live integration + restart
+  integration ok on port 8960. Stock harness vs `66360a5f`, focused auth, native
+  postgres sweep, and delivery smoke still in flight; no report yet.
