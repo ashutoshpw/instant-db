@@ -643,3 +643,82 @@ migrations + seeded app/token, port 8940):
   unknown as-email/as-token 400; as-guest debugQuery 200; no-admin-token client
   error expected. Result `/tmp/opencode/stock-compare-pr13-57fd838d.json`;
   matches the composed `bd94a725` result on the shared rows.
+
+### Auth-inclusive composition `40a82439` (owner completed 14:53 UTC; ledger update 15:19 UTC)
+
+- `feat/blood-cel-compose` published head `40a82439` (clean == origin; commits
+  `899eb500` merge of #28 `311346a8` over `bd94a725`, `cf88e27f` composed
+  catalog fix, `40a82439` magic-code expiry type fix). Candidate contains
+  composed CEL + #13 `57fd838d` framing/cap + #14 `1fd7a330` storage + #28
+  `311346a8` auth. NOT a PR and NOT landed; CEL PR remains blocked on the user
+  merging #13/#14.
+- Verified scope on `40a82439` (fresh DBs, isolated ports):
+  - Composed catalog: 19 shared attrs (5 users + 3 refresh + 8 files + 3
+    magic), 6 hidden, init-ok visible 13; per-app shared 19. Bootstrap issues
+    fixed on the way: duplicate `CREATE TABLE app_admin_tokens` DDL and two
+    missing `),` parens at `$files` attr/ident rows.
+  - Expiry correction `40a82439`: `auth_triples_created_at_ms()` probes
+    `information_schema` for `triples.created_at` `data_type='bigint'`;
+    `consume_magic_code` uses bigint-ms floor when upstream-migrated schema,
+    timestamptz floor otherwise (`MAGIC_CODE_EXPIRY_MINUTES = 1440`).
+  - Full gate fresh `instant_blood_gate_celauth_test`/`_mig_test`, port 8950,
+    `./scripts/test.sh` exit 0, **145/145 passed, 0 failed, 0 refused**,
+    integration + restart integration green (`/tmp/opencode/celauth-40a82439-gate.log`).
+  - Release binary `/tmp/opencode/instant-blood-celauth-40a82439`. Raw-TCP cap
+    probe (`INSTANT_BLOOD_MAX_HTTP_BODY_BYTES=1024`, `/tmp/opencode/cap-raw-probe-celauth-40a82439.out`):
+    200 small / 413 oversized / 400 malformed / 411 missing / 400 duplicate-same
+    / 400 conflicting.
+  - Classified stock fixture `/tmp/opencode/stock-compare-celauth-cf88e27f.json`
+    (30 rows, `failed:false`, 0 unexpected): magic-code rows green
+    (`generateMagicCode` header app_id, `sendMagicCode`, `verifyMagicCode`
+    fresh code returns user + refreshToken, deprecated shim, wrong code 400,
+    missing bearer 401); guest query 403 fail-closed / as-guest debugQuery 200 /
+    unknown impersonation 400 as classified.
+  - Integrated isolation fixture `/tmp/opencode/isolation-fixture/2027-01-01T14-51-52-results.json`
+    on `40a82439` (DB `instant_blood_gate_iso_1798815112342`, port 8932):
+    **68 passed / 0 failed / 68** in 96.8s; zero cross-tenant violations under
+    load; magic-code tenant binding 10/10 and admin cap framing 4/4 green.
+    Kept separate from the prior `bd94a725` 54/54 baseline
+    (`14-46-42`) and earlier partial baselines.
+  - RSS absolute: boot idle 3.7 MiB -> after-connect 856.2 MiB (delta 852.6 MiB
+    / 48 sessions ~= **16.7 MiB/conn**, soft-flagged) -> load-start 856.2 MiB ->
+    peak 889.1 MiB (+32.9 MiB over 60s) -> cleanup-settle 23.3 MiB (97.4% of
+    peak returned) -> end 40.3 MiB. Message flow 60s/48 WS: tenant-A sent 1575 /
+    received 4351; tenant-B sent 1610 / received 4520; 540 admin tx OK;
+    established-after-cleanup 0; teardown killed pid, dropped DB, ports
+    8932-8934 free.
+- Open deviations carried (not silent passes):
+  - Normal guest query still 403 fail-closed (`admin_impersonation_unavailable_response`);
+    guest-CEL owner dispatched 15:19 UTC.
+  - Same-app admin impersonation on perm-checks fail-open: 200 `{result,check-results}`
+    vs spec/upstream 400 `Cannot test perms as admin`.
+  - Admin tx does NOT push `refresh-ok` to subscribed WS sessions (WS tx does).
+  - ~16.7 MiB per connected WS session setup RSS cost; connected-RSS diagnosis
+    fixture dispatched 15:19 UTC against the 8 MiB `WS_FRAME_MAX` + 64 KiB
+    head allowance hypothesis.
+  - Blood admin handlers require admin Bearer token on as-token/as-guest routes
+    while upstream `optional-admin-token-test` passes with null token.
+  - #28 PR head `311346a8` still lacks the `40a82439` expiry correction and
+    migrated-schema regression; expiry follow-up owner dispatched 15:19 UTC on
+    `feat/blood-auth-parity`.
+
+### 15:19 UTC supervisor checkpoint — three owners launched
+
+- `auth-expiry-fix-20270101-1519` (PR #28 follow-up, `feat/blood-auth-parity`,
+  port 8919, DBs `instant_blood_gate_authexpiry_{test,mig_test}`): port
+  `auth_triples_created_at_ms` + bigint-ms expiry, one focused migrated-schema
+  postgres test, full gate, push.
+- `guest-cel-parity-20270101-1519` (single writer, `feat/blood-cel-compose`,
+  port 8952, DBs `instant_blood_gate_guestcel_{test,mig_test}`): upstream
+  `get-perms!` `.Guest`/`.Entity` enforcement through task-E/F CEL paths on
+  `/admin/query` + `/admin/transact`, remove guest 403 placeholder, keep 400
+  `Cannot test perms as admin`, cross-app containment, one focused postgres
+  test update.
+- `rss-diagnosis-20270101-1519` (read-only, writes only
+  `/tmp/opencode/rss-fixture/`, port 8935, DB `instant_blood_gate_rss_test`):
+  staged `/proc` VmRSS at 0/1/8/24/48 connections (boot, idle-open,
+  idle-upgraded, first frame, traffic, large frame, cleanup-settle) to separate
+  connection setup from traffic and test the 8 MiB allowance hypothesis on
+  `/tmp/opencode/instant-blood-celauth-40a82439`.
+- Launch IDs are in the supervisor thread ACK (message after 15:19 checkpoint);
+  one writer per worktree preserved (no overlap with #13/#14/#15/#24-#28).

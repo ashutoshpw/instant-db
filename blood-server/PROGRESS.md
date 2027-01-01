@@ -493,3 +493,34 @@ limit, and upload staging under `TMPDIR`.
   long-duration memory, whole-stack isolation, dashboard routes, schema/indexing
   (single-owner conflict with uncommitted `model.blood`/`query.blood` work),
   auth mail delivery/throttling/lifecycle, #28 merge decision.
+
+### 15:19 UTC checkpoint — auth-inclusive `40a82439` verified, three owners launched
+
+- `feat/blood-cel-compose` published `40a82439` (merge of #28 `311346a8` over
+  `bd94a725` + composed catalog fix `cf88e27f` + expiry type fix `40a82439`):
+  fresh gate 145/145 exit 0 (port 8950, integration + restart), raw-TCP cap
+  probe green, classified stock magic-code fixture 30 rows / 0 unexpected,
+  integrated isolation fixture 68/68 (kept separate from prior 54/54 baseline)
+  with boot 3.7 MiB -> connected 856.2 MiB (~16.7 MiB/conn) -> peak 889.1 MiB ->
+  cleanup 40.3 MiB and zero cross-tenant violations. Details in
+  `COMBINED_GATE_RESULTS.md`.
+- Three independent owners launched (single writer per worktree; read-only RSS
+  fixture writes only `/tmp/opencode/rss-fixture/`):
+  - `auth-expiry-fix-20270101-1519` on `feat/blood-auth-parity` (port 8919):
+    port `40a82439` expiry correction + migrated-schema regression test to PR
+    #28; head remains standalone `311346a8` until it returns.
+  - `guest-cel-parity-20270101-1519` on `feat/blood-cel-compose` (port 8952):
+    replace guest 403 fail-closed with real upstream `get-perms!` `.Guest`/
+    `.Entity` CEL enforcement for `/admin/query` and `/admin/transact`.
+  - `rss-diagnosis-20270101-1519` on `/tmp/opencode/instant-blood-celauth-40a82439`
+    (port 8935): staged per-stage VmRSS to separate connection-setup cost from
+    traffic and test the 8 MiB `WS_FRAME_MAX` allowance hypothesis.
+- Open/dependencies unchanged: pending user merge of #13/#14 to unblock CEL PR;
+  #13 vs `feat/blood-file-storage` ~13 `server.blood` conflict hunks; #28
+  approval/landing; guest impersonation parity in progress; perm-check fail-open
+  observation (as-email + admin bearer -> 200 vs spec 400) still needs
+  contract-parity evidence; admin tx missing WS `refresh-ok` push unowned;
+  optional-admin-token divergence (Blood requires admin token on as-token/*
+  as-guest vs upstream null-token success); dashboard routes, schema/indexing,
+  rooms/presence fan-out remain unowned/open; auth mail delivery, throttling,
+  wrong/expired code status mapping open.
