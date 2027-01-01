@@ -10,13 +10,15 @@ pub enum StorageError {
 
 pub struct StorageConfig { pub url: str }
 pub struct AppSnapshot { pub app_id: str, pub attrs: Vec<Attr>, pub triples: Vec<Triple>, pub tx_id: i64 }
-pub struct Storage { pub conn: pg.Conn }
+// `url` is kept on the handle so a failed ping can reopen the same database:
+// the pg driver has no auto-reconnect (a closed Conn stays closed).
+pub struct Storage { pub conn: pg.Conn, pub url: str }
 
 pub fn Storage.open(config: StorageConfig) -> Storage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
     let parsed = pg.Config.from_url(config.url) catch { e => fail .Config { message: std.text.show(e) } }
     let conn = pg.connect(parsed) catch { e => fail .Database { message: std.text.show(e) } }
     let _ = conn.simple_query(BOOTSTRAP_SQL) catch { e => { pg.Conn.close(move conn); fail .Database { message: std.text.show(e) } } }
-    Storage { conn }
+    Storage { conn, url: config.url.clone() }
 }
 
 // Opens a connection that must not write: used by local read-clone pools.
@@ -48,22 +50,49 @@ pub fn Storage.open_read_only(config: StorageConfig) -> Storage needs { std.sys.
     }
     let conn = pg.connect(ro) catch { e => fail .Database { message: std.text.show(e) } }
     let _ = conn.query("SELECT 1 FROM apps LIMIT 1", [], 103, .Auto) catch { e => { pg.Conn.close(move conn); fail .Database { message: std.text.show(e) } } }
-    Storage { conn }
+    Storage { conn, url: config.url.clone() }
 }
 
 pub fn Storage.close(move storage: Storage) needs { std.sys.Net, std.sys.Poll } {
-    let Storage { conn } = move storage
+    let Storage { conn, url } = move storage
+    let _ = url
     pg.Conn.close(move conn)
 }
 
-// Readiness probe: prove the connection can execute a trivial query against
-// the bootstrapped schema without assuming any app rows exist.
-pub fn Storage.ping(mut storage: Storage) -> bool needs { std.sys.Net, std.sys.Poll } {
-    let ok = storage.conn.query("SELECT 1 FROM apps LIMIT 1", [], 109, .Auto) catch {
-        _ => return false
+// Close a connection that hit an unrecoverable failure and reopen the same
+// database. BOOTSTRAP_SQL is idempotent (to_regclass-guarded), so reopening
+// against an already-bootstrapped schema is safe.
+priv fn storage_reconnect(move storage: Storage) -> Option<Storage> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let Storage { conn, url } = move storage
+    pg.Conn.close(move conn)
+    let reopened = Storage.open(StorageConfig { url: url }) catch {
+        _ => return Option.None<Storage>
     }
-    let _ = ok
-    true
+    Option.Some(reopened)
+}
+
+// Readiness probe: prove the connection can execute a trivial query against
+// the bootstrapped schema without assuming any app rows exist. The pg driver
+// has no auto-reconnect (a closed Conn stays closed), so a failed ping never
+// hands back the dead connection: it closes it and reopens once from the
+// stored url. The caller takes back Some(live handle) when the query or the
+// reconnect works, or None when the database itself is unreachable.
+pub fn Storage.ping(move storage: Storage) -> (Option<Storage>, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let ok = try {
+        let rows = storage.conn.query("SELECT 1 FROM apps LIMIT 1", [], 109, .Auto)?
+        let _ = rows
+        true
+    } catch {
+        _ => false
+    }
+    if ok {
+        return (Option.Some(storage), true)
+    }
+    let reopened = storage_reconnect(move storage)
+    match move reopened {
+        .None => (Option.None<Storage>, false),
+        .Some(s) => (Option.Some(s), true),
+    }
 }
 
 priv fn row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {

@@ -128,7 +128,7 @@ priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns:
     }
 }
 
-priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>, mut limit_state: LimitState) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>, mut limit_state: LimitState) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let idx = find_conn(conns, ev.token.raw)
     if idx >= conns.len() { return }
     if ev.readable || ev.hangup || ev.error {
@@ -148,7 +148,7 @@ priv fn find_conn(conns: Vec<Conn>, token: u64) -> u64 {
     conns.len()
 }
 
-priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, mut limit_state: LimitState) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, mut limit_state: LimitState) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let fd = std.os.from_raw(conns[idx].raw)
     let n = try {
         std.sys.Net.recv(fd, mut conns[idx].inbuf)?
@@ -166,6 +166,15 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
         return
     }
     if !conns[idx].upgraded {
+        // Bound inbound accumulation before the request head has been parsed:
+        // a peer that never completes a head cannot buffer past the body limit
+        // plus head slack.
+        if conns[idx].inbuf.len() > http_head_budget(limit_state.limits) {
+            queue_http(mut conns, idx, 413, "payload too large")
+            conns[idx].closed = true
+            conns[idx].inbuf.clear()
+            return
+        }
         try_http(mut conns, idx, mut storage, mut limit_state)?
     }
     if conns[idx].upgraded {
@@ -173,9 +182,9 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
     }
 }
 
-priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, mut limit_state: LimitState) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, mut limit_state: LimitState) needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError } {
     let now_ms = now_millis()
-    let ip_decision = LimitState.allow(mut limit_state, "ip", conns[idx].peer_ip.clone(), 1, now_ms)
+    let ip_decision = peer_limit_allowed(mut limit_state, "ip", conns[idx].peer_ip.clone(), 1, now_ms)
     if !ip_decision.allowed {
         let body = rate_limit_json(ip_decision.retry_after_ms)
         queue_http_typed(mut conns, idx, 429, body, "application/json", "Retry-After: ${retry_after_seconds(ip_decision.retry_after_ms)}\r\n")
@@ -199,15 +208,20 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
     let method = parts[0].clone()
     let target = parts[1].clone()
     let path = path_only(target)
-    let content_length = match header_value(head, "content-length") {
-        .Some(raw) => std.text.parse_u64(raw) catch { _ => 0 }
-        .None => 0
-    }
-    if content_length > limit_state.limits.max_http_body_bytes {
-        queue_http(mut conns, idx, 413, "payload too large")
-        conns[idx].closed = true
-        conns[idx].inbuf.clear()
-        return
+    match check_content_length(header_value(head, "content-length"), limit_state.limits.max_http_body_bytes) {
+        .Invalid => {
+            queue_http_typed(mut conns, idx, 400, "{\"error\":\"invalid content-length\"}", "application/json", "")
+            conns[idx].closed = true
+            conns[idx].inbuf.clear()
+            return
+        }
+        .TooLarge => {
+            queue_http(mut conns, idx, 413, "payload too large")
+            conns[idx].closed = true
+            conns[idx].inbuf.clear()
+            return
+        }
+        .Ok(_) => {}
     }
     if method == "GET" && path == "/health" {
         queue_http(mut conns, idx, 200, "ok")
@@ -238,7 +252,7 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, m
             conns[idx].closed = true
             return
         }
-        let ws_decision = LimitState.allow(mut limit_state, "ws-conn", conns[idx].peer_ip.clone(), 1, now_ms)
+        let ws_decision = peer_limit_allowed(mut limit_state, "ws-conn", conns[idx].peer_ip.clone(), 1, now_ms)
         if !ws_decision.allowed {
             let body = rate_limit_json(ws_decision.retry_after_ms)
             queue_http_typed(mut conns, idx, 429, body, "application/json", "Retry-After: ${retry_after_seconds(ws_decision.retry_after_ms)}\r\n")
@@ -306,16 +320,17 @@ priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: ht
     if frame.opcode == http.WS_OPCODE_PONG { return }
     if frame.opcode != http.WS_OPCODE_TEXT { return }
     let now_ms = now_millis()
-    let msg_decision = LimitState.allow(mut limit_state, "ws-msg", conns[idx].peer_ip.clone(), 1, now_ms)
+    let msg_decision = peer_limit_allowed(mut limit_state, "ws-msg", conns[idx].peer_ip.clone(), 1, now_ms)
     if !msg_decision.allowed {
-        queue_text(mut conns, idx, rate_limit_json(msg_decision.retry_after_ms))
-        let encoded = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, WS_CLOSE_PAYLOAD, Option.None<[u8; 4]>)
-        conns[idx].outbuf.push_bytes(encoded.view_of())
-        conns[idx].closed = true
-        conns[idx].inbuf.clear()
+        deny_ws_rate_limited(mut conns, idx, msg_decision.retry_after_ms)
         return
     }
     let text = std.bytes.to_str(frame.payload.view_of()) ?? ""
+    let id_decision = identity_limits_allow(mut limit_state, mut conns[idx].session, text, now_ms)
+    if !id_decision.0 {
+        deny_ws_rate_limited(mut conns, idx, id_decision.1)
+        return
+    }
     let result = handle_message_with_storage(mut store, mut conns[idx].session, text, now_ms, mut storage)
     for reply in result.replies {
         queue_text(mut conns, idx, reply)
@@ -330,6 +345,57 @@ priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: ht
         .Some(app_id) => broadcast_refresh(store, mut conns, app_id, idx)
         .None => {}
     }
+}
+
+// Identity buckets at the WebSocket message seam, enforced before the protocol
+// handles the message: `init` (which carries the refresh-token auth flow) is
+// charged to the app named in the message; other ops are charged to the
+// session's app and user once known. Absent identities are skipped rather than
+// folded into a shared key; malformed JSON is left for the protocol to reject.
+priv fn identity_limits_allow(mut limit_state: LimitState, mut session: Session, text: str, now_ms: i64) -> (bool, u64) {
+    let parsed = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None<std.json.Value>
+    }
+    match parsed {
+        .None => (true, 0),
+        .Some(msg) => {
+            let op = json_str_field(msg.clone(), "op") ?? ""
+            if op == "init" {
+                let auth_app = json_str_field(msg.clone(), "app-id") ?? ""
+                if auth_app.len() == 0 {
+                    return (true, 0)
+                }
+                let auth_decision = LimitState.allow(mut limit_state, "auth", auth_app, 1, now_ms)
+                return (auth_decision.allowed, auth_decision.retry_after_ms)
+            }
+            if session.app_id.len() > 0 {
+                let app_decision = LimitState.allow(mut limit_state, "app", session.app_id.clone(), 1, now_ms)
+                if !app_decision.allowed {
+                    return (false, app_decision.retry_after_ms)
+                }
+            }
+            match session.user.clone() {
+                .Some(user) => {
+                    if user.id.len() == 0 {
+                        return (true, 0)
+                    }
+                    let user_decision = LimitState.allow(mut limit_state, "user", user.id.clone(), 1, now_ms)
+                    return (user_decision.allowed, user_decision.retry_after_ms)
+                }
+                .None => (true, 0),
+            }
+        }
+    }
+}
+
+priv fn deny_ws_rate_limited(mut conns: Vec<Conn>, idx: u64, retry_after_ms: u64) {
+    queue_text(mut conns, idx, rate_limit_json(retry_after_ms))
+    let encoded = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, WS_CLOSE_PAYLOAD, Option.None<[u8; 4]>)
+    conns[idx].outbuf.push_bytes(encoded.view_of())
+    conns[idx].closed = true
+    conns[idx].inbuf.clear()
 }
 
 priv fn deliver_peer_message(mut conns: Vec<Conn>, sender_idx: u64, msg: PeerMessage) {
@@ -473,13 +539,13 @@ priv fn queue_http_typed(mut conns: Vec<Conn>, idx: u64, status: u64, body: str,
 }
 
 // Readiness evaluation for a storage slot without losing ownership.
-priv fn check_ready(move storage: Option<Storage>) -> (Option<Storage>, u64, str) needs { std.sys.Net, std.sys.Poll } {
+priv fn check_ready(move storage: Option<Storage>) -> (Option<Storage>, u64, str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     match move storage {
         .None => (Option.None<Storage>, 200, ready_json(true, "")),
         .Some(s) => {
-            let ok = Storage.ping(mut s)
+            let (back, ok) = Storage.ping(move s)
             let (status, body) = ready_from_ping(ok)
-            (Option.Some(s), status, body)
+            (back, status, body)
         }
     }
 }
@@ -494,13 +560,13 @@ pub fn ready_from_ping(ping_ok: bool) -> (u64, str) {
 
 // Testable /ready response: no storage (in-memory mode) is ready; with storage
 // readiness reflects the live database ping.
-pub fn ready_response(move storage: Option<Storage>) -> (u64, str) needs { std.sys.Net, std.sys.Poll } {
+pub fn ready_response(move storage: Option<Storage>) -> (u64, str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     match move storage {
         .None => (200, ready_json(true, "")),
         .Some(s) => {
-            let ok = Storage.ping(mut s)
+            let (back, ok) = Storage.ping(move s)
             let res = ready_from_ping(ok)
-            Storage.close(move s)
+            drop_storage_option(move back)
             res
         }
     }

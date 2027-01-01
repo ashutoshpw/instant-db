@@ -296,24 +296,33 @@ test "in-memory server protocol still transacts without storage" {
 }
 
 @tag("postgres")
-test "ready reports 200 with live database and 503 when database is unreachable" {
+test "ready reports 200 without storage and after backend termination; ping reconnects with a new backend" {
     provide { std.sys.Host } {
         let mem: Option<Storage> = Option.None<Storage>
         let (mem_status, mem_body) = ready_response(move mem)
         assert mem_status == 200
         assert mem_body == "{\"ready\":true}"
 
-        let live = srv_open_storage()?
-        let (live_status, live_body) = ready_response(Option.Some(move live))
-        assert live_status == 200
-        assert live_body == "{\"ready\":true}"
+        // A failed ping still maps to the 503 readiness contract.
+        let (bad_status, bad_body) = ready_from_ping(false)
+        assert bad_status == 503
+        assert bad_body == "{\"ready\":false,\"reason\":\"database unavailable\"}"
 
-        let dead = srv_open_storage()?
-        let _ = dead.conn.simple_query("SELECT pg_terminate_backend(pg_backend_pid())") catch {
+        // A terminated backend must not leave the same/stale connection in the
+        // storage slot: ping reconnects and hands back a live handle.
+        let storage = srv_open_storage()?
+        let pid_before = storage.conn.backend_pid()
+        let _ = storage.conn.simple_query("SELECT pg_terminate_backend(pg_backend_pid())") catch {
             _ => []
         }
-        let (dead_status, dead_body) = ready_response(Option.Some(move dead))
-        assert dead_status == 503
-        assert dead_body == "{\"ready\":false,\"reason\":\"database unavailable\"}"
+        let (back, ok) = Storage.ping(move storage)
+        assert ok
+        let storage2 = match move back {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "ping returned no storage" },
+        }
+        let pid_after = storage2.conn.backend_pid()
+        assert pid_after != pid_before
+        Storage.close(move storage2)
     }
 }

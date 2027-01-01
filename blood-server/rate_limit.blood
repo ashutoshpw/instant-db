@@ -338,6 +338,17 @@ pub fn LimitState.allow(mut state: LimitState, scope: str, key: str, cost: u64, 
     RateLimiter.allow(mut state.limiter, state.limits, scope, key, cost, now_ms)
 }
 
+// Peer-address scopes ("ip", "ws-conn", "ws-msg") skip peers whose address
+// could not be determined ("unknown"): one shared bucket would let any such
+// peer deny service to the rest. Real peer addresses are always limited, and
+// identity scopes (app/user/auth) still apply to unknown peers.
+pub fn peer_limit_allowed(mut state: LimitState, scope: str, peer_ip: str, cost: u64, now_ms: i64) -> RateDecision {
+    if peer_ip == "unknown" {
+        return RateDecision { allowed: true, retry_after_ms: 0, remaining: 0, limit: 0 }
+    }
+    LimitState.allow(mut state, scope, peer_ip, cost, now_ms)
+}
+
 // Stable 429 body shared by HTTP responses and WebSocket rate-limit errors.
 pub fn rate_limit_json(retry_after_ms: u64) -> str {
     let out = std.bytes.Bytes.new()
@@ -362,3 +373,40 @@ pub fn ready_json(ready: bool, reason: str) -> str {
 
 // Big-endian encoding of WS_CLOSE_RATE_LIMITED (4429 == 0x114D).
 pub const WS_CLOSE_PAYLOAD: [u8; 2] = [17, 77]
+
+// Head slack on top of max_http_body_bytes: request headers are not counted
+// against the body limit, so a request head is buffered only up to the body
+// budget plus this slack before the peer is cut off.
+pub const HTTP_HEAD_SLACK_BYTES: u64 = 65536
+
+// Largest number of bytes buffered from a peer before its request head has
+// arrived. A head that exceeds this can never yield a valid request, so
+// callers stop buffering instead of accumulating unbounded inbound bytes.
+pub fn http_head_budget(limits: ServerLimits) -> u64 {
+    limits.max_http_body_bytes + HTTP_HEAD_SLACK_BYTES
+}
+
+pub enum ContentLengthCheck {
+    Ok(u64),
+    Invalid,
+    TooLarge,
+}
+
+// Content-Length gate for HTTP requests: an absent header means no body, a
+// malformed or negative value is rejected (HTTP 400 by the caller) instead of
+// being silently treated as zero, and a valid value above the body limit is
+// rejected with 413.
+pub fn check_content_length(raw: Option<str>, max_body_bytes: u64) -> ContentLengthCheck {
+    match raw {
+        .None => ContentLengthCheck.Ok(0),
+        .Some(text) => {
+            let parsed = std.text.parse_u64(std.text.trim(text)) catch {
+                _ => return ContentLengthCheck.Invalid
+            }
+            if parsed > max_body_bytes {
+                return ContentLengthCheck.TooLarge
+            }
+            ContentLengthCheck.Ok(parsed)
+        }
+    }
+}
