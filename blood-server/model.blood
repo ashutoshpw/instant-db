@@ -66,12 +66,113 @@ pub struct SyncSub {
     pub watermark: i64,
     pub session_id: str,
     pub tx_log: Vec<SyncTxUpdate>,
+    // Oldest tx id still present in `tx_log` (0 until anything has been
+    // trimmed). resync-table answers resync-required for client watermarks
+    // older than this.
+    pub earliest_retained_tx: i64,
+}
+
+// Conservative caps keeping sync subscriptions and their replay logs bounded:
+// start-sync is rejected deterministically when a cap would be exceeded, and
+// each subscription retains only the newest `max_tx_log_entries` committed
+// transactions (trimmed history answers resync-required on resync-table).
+pub struct SyncLimits {
+    pub max_sync_subs: u64,
+    pub max_sync_subs_per_app: u64,
+    pub max_sync_subs_per_session: u64,
+    pub max_tx_log_entries: u64,
+}
+
+pub fn SyncLimits.default() -> SyncLimits {
+    SyncLimits {
+        max_sync_subs: 4096,
+        max_sync_subs_per_app: 64,
+        max_sync_subs_per_session: 16,
+        max_tx_log_entries: 256,
+    }
+}
+
+// Parse one bounded u64 from the environment; unset keeps the default.
+pub enum SyncLimitsError {
+    InvalidConfig { message: str },
+}
+
+// Parse one bounded u64 from the environment. Returns (value, present) so an
+// unset variable can keep the configured default.
+fn sync_env_u64(name: str, min_v: u64, max_v: u64) -> (u64, bool) needs { std.sys.Env } fails { SyncLimitsError } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let parsed = std.num.parse_u64(std.text.trim(raw)) catch {
+                _ => fail .InvalidConfig { message: "invalid ${name}: expected an integer" }
+            }
+            if parsed < min_v || parsed > max_v {
+                fail .InvalidConfig { message: "invalid ${name}: out of range" }
+            }
+            (parsed, true)
+        }
+        .None => (0, false),
+    }
+}
+
+pub fn SyncLimits.from_env() -> SyncLimits needs { std.sys.Env } fails { SyncLimitsError } {
+    let d = SyncLimits.default()
+    let global = sync_env_u64("INSTANT_BLOOD_MAX_SYNC_SUBS", 1, 1000000)?
+    let per_app = sync_env_u64("INSTANT_BLOOD_MAX_SYNC_SUBS_PER_APP", 1, 1000000)?
+    let per_session = sync_env_u64("INSTANT_BLOOD_MAX_SYNC_SUBS_PER_SESSION", 1, 1000000)?
+    let tx_log = sync_env_u64("INSTANT_BLOOD_MAX_TX_LOG_ENTRIES", 1, 1000000)?
+    SyncLimits {
+        max_sync_subs: if global.1 { global.0 } else { d.max_sync_subs },
+        max_sync_subs_per_app: if per_app.1 { per_app.0 } else { d.max_sync_subs_per_app },
+        max_sync_subs_per_session: if per_session.1 { per_session.0 } else { d.max_sync_subs_per_session },
+        max_tx_log_entries: if tx_log.1 { tx_log.0 } else { d.max_tx_log_entries },
+    }
+}
+
+pub fn SyncLimits.summary(limits: SyncLimits) -> str {
+    "sync limits: max_sync_subs=${limits.max_sync_subs} max_sync_subs_per_app=${limits.max_sync_subs_per_app} max_sync_subs_per_session=${limits.max_sync_subs_per_session} max_tx_log_entries=${limits.max_tx_log_entries}"
+}
+
+// Append one committed tx to the replay log, keeping only the newest `cap`
+// entries (cap 0 means unbounded, though env validation enforces >= 1).
+// Tx ids are strictly increasing in commit order, so trimming drops the
+// oldest entries; the earliest retained tx id is tracked for the
+// resync-required decision in resync-table.
+pub fn SyncSub.append_tx(sub: SyncSub, update: SyncTxUpdate, cap: u64) -> SyncSub {
+    let log = sub.tx_log.clone()
+    log.push(update.clone())
+    let earliest = sub.earliest_retained_tx
+    if cap >= 1 && log.len() > cap {
+        let keep_from = log.len() - cap
+        let trimmed: Vec<SyncTxUpdate> = []
+        let ti = keep_from
+        while ti < log.len() {
+            trimmed.push(log[ti].clone())
+            ti += 1
+        }
+        earliest = trimmed[0].tx_id
+        log = trimmed
+    }
+    SyncSub {
+        app_id: sub.app_id.clone(),
+        table: sub.table.clone(),
+        query: sub.query.clone(),
+        token: sub.token.clone(),
+        watermark: sub.watermark,
+        session_id: sub.session_id.clone(),
+        tx_log: log,
+        earliest_retained_tx: earliest,
+    }
 }
 
 pub struct Store {
     pub apps: Map<str, AppDb>,
     pub rooms: RoomRegistry,
     pub sync_subs: Map<str, SyncSub>,
+    pub sync_limits: SyncLimits,
+}
+
+pub fn Store.with_sync_limits(limits: SyncLimits) -> Store {
+    Store { apps: Map.new(), rooms: RoomRegistry.new(), sync_subs: Map.new(), sync_limits: limits.clone() }
 }
 
 pub enum ModelError {
@@ -85,7 +186,7 @@ pub enum ModelError {
 }
 
 pub fn Store.new() -> Store {
-    Store { apps: Map.new(), rooms: RoomRegistry.new(), sync_subs: Map.new() }
+    Store { apps: Map.new(), rooms: RoomRegistry.new(), sync_subs: Map.new(), sync_limits: SyncLimits.default() }
 }
 
 pub fn AppDb.new(id: str) -> AppDb {

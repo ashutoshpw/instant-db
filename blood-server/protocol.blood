@@ -361,17 +361,8 @@ priv fn handle_transact_with_storage(mut store: Store, session: Session, msg: st
                             let changes = sync_table_changes(attrs_after.clone(), sub.table.clone(), plan.clone())
                             if changes.len() > 0 {
                                 let update = SyncTxUpdate { tx_id, changes }
-                                let log = sub.tx_log
-                                log.push(update.clone())
-                                store.sync_subs.insert(sid.clone(), SyncSub {
-                                    app_id: sub.app_id,
-                                    table: sub.table,
-                                    query: sub.query,
-                                    token: sub.token,
-                                    watermark: sub.watermark,
-                                    session_id: sub.session_id.clone(),
-                                    tx_log: log,
-                                })
+                                let trimmed_sub = SyncSub.append_tx(sub.clone(), update.clone(), store.sync_limits.max_tx_log_entries)
+                                store.sync_subs.insert(sid.clone(), trimmed_sub)
                                 sync_pushes.push(PeerMessage {
                                     app_id: session.app_id.clone(),
                                     session_id: sub.session_id.clone(),
@@ -927,6 +918,46 @@ pub fn handle_start_sync(mut store: Store, session: Session, msg: std.json.Value
             peer_messages: [],
         }
     }
+    // Deterministic subscription caps keep sync state bounded (see SyncLimits).
+    let limits = store.sync_limits
+    let total_subs: u64 = 0
+    let app_subs: u64 = 0
+    let session_subs: u64 = 0
+    for sid in store.sync_subs.keys() {
+        match store.sync_subs.lookup(sid) {
+            .Some(sub) => {
+                total_subs += 1
+                if sub.app_id == session.app_id {
+                    app_subs += 1
+                }
+                if sub.session_id == session.id {
+                    session_subs += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    if total_subs >= limits.max_sync_subs {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "subscription limit reached: no more sync subscriptions are allowed on this server.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    if app_subs >= limits.max_sync_subs_per_app {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "subscription limit reached: no more sync subscriptions are allowed for this app.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
+    if session_subs >= limits.max_sync_subs_per_session {
+        return HandleResult {
+            replies: [error_json(event_id, "start-sync", "subscription limit reached: no more sync subscriptions are allowed for this session.")],
+            refresh_app: Option.None<str>,
+            peer_messages: [],
+        }
+    }
     let q = json_get(msg, "q") ?? std.json.Value.Null
     if q.is_null() || !q.is_object() {
         return HandleResult {
@@ -1084,6 +1115,7 @@ pub fn handle_start_sync(mut store: Store, session: Session, msg: std.json.Value
         watermark: db.tx_id,
         session_id: session.id.clone(),
         tx_log: [],
+        earliest_retained_tx: 0,
     })
     HandleResult {
         replies,
@@ -1186,6 +1218,15 @@ pub fn handle_resync_table(mut store: Store, session: Session, msg: std.json.Val
                     peer_messages: [],
                 }
             }
+            // A client watermark older than the oldest retained log entry can
+            // no longer be replayed faithfully: the client must start-sync.
+            if client_tx >= 0 && client_tx < sub.earliest_retained_tx {
+                return HandleResult {
+                    replies: [error_json(event_id, "resync-table", "resync required: the requested tx is no longer in the subscription log; run start-sync again.")],
+                    refresh_app: Option.None<str>,
+                    peer_messages: [],
+                }
+            }
             let replay: Vec<SyncTxUpdate> = []
             for tx in sub.tx_log {
                 if tx.tx_id > client_tx {
@@ -1205,6 +1246,7 @@ pub fn handle_resync_table(mut store: Store, session: Session, msg: std.json.Val
                 watermark: new_watermark,
                 session_id: sub.session_id,
                 tx_log: sub.tx_log,
+                earliest_retained_tx: sub.earliest_retained_tx,
             })
             HandleResult {
                 replies: [sync_updates_json(sub_id.clone(), replay)],

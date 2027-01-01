@@ -785,3 +785,174 @@ test "postgres remove-sync lifecycle, distinct error matrix, and empty-table syn
         assert !resurrected
     }
 }
+
+// Task D (bounds): per-session subscription caps reject deterministically,
+// tx logs stay bounded with earliest-retained tracking, resync-table answers
+// resync-required for trimmed watermarks, and same-app pushes stay isolated
+// to each subscribing session.
+test "postgres sync limits: per-session sub cap, bounded tx log, resync-required, cross-session push isolation" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(sync_test_open_storage()?)
+        defer sync_test_close_opt(move opt)
+        let aid = sync_test_new_uuid()?
+        defer sync_test_cleanup_app(mut opt, aid)?
+
+        // Seed one goals.title attr and a single goal.
+        let attr_title = sync_test_new_uuid()?
+        let ident_title = sync_test_new_uuid()?
+        let g1 = sync_test_new_uuid()?
+        let title_attr = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goals".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+        }
+        let seed_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [title_attr.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: g1.clone(), a: attr_title.clone(), v: std.json.Value.parse("\"seed\"") ?? std.json.Value.Null, t: 1 },
+            ],
+            triples_delete: [],
+        }
+        let seed = sync_test_commit(mut opt, aid.clone(), seed_plan)?
+
+        let store = Store.new()
+        store.sync_limits = SyncLimits {
+            max_sync_subs: 4096,
+            max_sync_subs_per_app: 64,
+            max_sync_subs_per_session: 1,
+            max_tx_log_entries: 2,
+        }
+
+        let c_admin = Session.new("c-admin")
+        c_admin.app_id = aid.clone()
+        c_admin.inited = true
+        c_admin.admin = true
+
+        // (1) the first subscription for the session fits the per-session
+        // cap of 1.
+        let r_start_a = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"sl-1\",\"q\":{\"goals\":{}}}", 1, mut opt)
+        assert r_start_a.replies.len() == 3
+        assert r_start_a.replies[0].contains("\"op\":\"start-sync-ok\"")
+        let ok_a = std.json.Value.parse(r_start_a.replies[0]) ?? std.json.Value.Null
+        let sub_a = json_str_field(ok_a.clone(), "subscription-id") ?? ""
+        let token_a = json_str_field(ok_a.clone(), "token") ?? ""
+        assert sub_a.len() == 36
+        assert token_a.len() == 36
+
+        // (2) a second subscription on the same session is rejected
+        // deterministically by the per-session cap.
+        let r_cap = handle_message_with_storage(mut store, mut c_admin, "{\"op\":\"start-sync\",\"client-event-id\":\"sl-2\",\"q\":{\"goals\":{}}}", 2, mut opt)
+        assert r_cap.replies.len() == 1
+        assert r_cap.replies[0].contains("\"op\":\"error\"")
+        assert r_cap.replies[0].contains("subscription limit")
+        let p_cap = std.json.Value.parse(r_cap.replies[0]) ?? std.json.Value.Null
+        assert (json_str_field(p_cap.clone(), "message") ?? "").contains("for this session.")
+
+        // (3) a different session on the same app still gets its own
+        // subscription: per-session caps are independent.
+        let c_admin2 = Session.new("c-admin2")
+        c_admin2.app_id = aid.clone()
+        c_admin2.inited = true
+        c_admin2.admin = true
+        let r_start_b = handle_message_with_storage(mut store, mut c_admin2, "{\"op\":\"start-sync\",\"client-event-id\":\"sl-3\",\"q\":{\"goals\":{}}}", 3, mut opt)
+        assert r_start_b.replies.len() == 3
+        assert r_start_b.replies[0].contains("\"op\":\"start-sync-ok\"")
+        let ok_b = std.json.Value.parse(r_start_b.replies[0]) ?? std.json.Value.Null
+        let sub_b = json_str_field(ok_b.clone(), "subscription-id") ?? ""
+        assert sub_b.len() == 36
+
+        // (4) three committed txes against the bounded log (cap 2); each tx
+        // pushes to both same-app subscribers, each addressed to its own
+        // subscribing session.
+        let g2 = sync_test_new_uuid()?
+        let g3 = sync_test_new_uuid()?
+        let g4 = sync_test_new_uuid()?
+        let tx_a_msg = "{\"op\":\"transact\",\"client-event-id\":\"sl-tx-1\",\"tx-steps\":[[\"add-triple\",\"${g2}\",\"${attr_title}\",\"two\"]]}"
+        let r_tx_a = handle_message_with_storage(mut store, mut c_admin, tx_a_msg, 4, mut opt)
+        assert r_tx_a.replies.len() == 1
+        assert r_tx_a.replies[0].contains("\"op\":\"transact-ok\"")
+        let tx_a_ok = std.json.Value.parse(r_tx_a.replies[0]) ?? std.json.Value.Null
+        let tx1 = match json_get(tx_a_ok.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert tx1 > seed.tx_id
+        assert r_tx_a.peer_messages.len() == 2
+        let seen_a = false
+        let seen_b = false
+        let pi: u64 = 0
+        while pi < r_tx_a.peer_messages.len() {
+            let pm = r_tx_a.peer_messages[pi]
+            if pm.session_id == "c-admin" {
+                assert pm.text.contains("\"subscription-id\":\"${sub_a}\"")
+                seen_a = true
+            }
+            if pm.session_id == "c-admin2" {
+                assert pm.text.contains("\"subscription-id\":\"${sub_b}\"")
+                seen_b = true
+            }
+            pi += 1
+        }
+        assert seen_a
+        assert seen_b
+
+        let tx_b_msg = "{\"op\":\"transact\",\"client-event-id\":\"sl-tx-2\",\"tx-steps\":[[\"add-triple\",\"${g3}\",\"${attr_title}\",\"three\"]]}"
+        let r_tx_b = handle_message_with_storage(mut store, mut c_admin, tx_b_msg, 5, mut opt)
+        assert r_tx_b.replies[0].contains("\"op\":\"transact-ok\"")
+        let tx_b_ok = std.json.Value.parse(r_tx_b.replies[0]) ?? std.json.Value.Null
+        let tx2 = match json_get(tx_b_ok.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert tx2 > tx1
+        assert r_tx_b.peer_messages.len() == 2
+
+        let tx_c_msg = "{\"op\":\"transact\",\"client-event-id\":\"sl-tx-3\",\"tx-steps\":[[\"add-triple\",\"${g4}\",\"${attr_title}\",\"four\"]]}"
+        let r_tx_c = handle_message_with_storage(mut store, mut c_admin, tx_c_msg, 6, mut opt)
+        assert r_tx_c.replies[0].contains("\"op\":\"transact-ok\"")
+        let tx_c_ok = std.json.Value.parse(r_tx_c.replies[0]) ?? std.json.Value.Null
+        let tx3 = match json_get(tx_c_ok.clone(), "tx-id") {
+            .Some(v) => v.as_i64() ?? -1,
+            .None => -1,
+        }
+        assert tx3 > tx2
+        assert r_tx_c.peer_messages.len() == 2
+
+        // (5) the log kept only the newest two entries and tracks the
+        // earliest retained tx id.
+        match store.sync_subs.lookup(sub_a.clone()) {
+            .Some(sub) => {
+                assert sub.tx_log.len() == 2
+                assert sub.tx_log[0].tx_id == tx2
+                assert sub.tx_log[1].tx_id == tx3
+                assert sub.earliest_retained_tx == tx2
+            }
+            .None => fail StorageError.Codec { message: "bounded log test lost the subscription" },
+        }
+
+        // (6) resync at the trimmed watermark can no longer replay: the
+        // client must start-sync again.
+        let stale_resync = "{\"op\":\"resync-table\",\"client-event-id\":\"sl-resync-stale\",\"subscription-id\":\"${sub_a}\",\"token\":\"${token_a}\",\"tx-id\":${i64_text(tx1)}}"
+        let r_stale = handle_message_with_storage(mut store, mut c_admin, stale_resync, 7, mut opt)
+        assert r_stale.replies.len() == 1
+        assert r_stale.replies[0].contains("\"op\":\"error\"")
+        assert r_stale.replies[0].contains("resync required")
+
+        // (7) resync at the retained watermark replays exactly tx3.
+        let ok_resync = "{\"op\":\"resync-table\",\"client-event-id\":\"sl-resync-ok\",\"subscription-id\":\"${sub_a}\",\"token\":\"${token_a}\",\"tx-id\":${i64_text(tx2)}}"
+        let r_resync = handle_message_with_storage(mut store, mut c_admin, ok_resync, 8, mut opt)
+        assert r_resync.replies.len() == 1
+        let rr = std.json.Value.parse(r_resync.replies[0]) ?? std.json.Value.Null
+        let rr_txes = json_get(rr.clone(), "txes") ?? std.json.Value.Null
+        assert rr_txes.is_array()
+        assert rr_txes.len() == 1
+    }
+}
