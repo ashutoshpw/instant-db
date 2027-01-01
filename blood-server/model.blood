@@ -26,6 +26,13 @@ pub struct Attr {
     pub index: bool,
     pub required: bool,
     pub inferred_types: Vec<str>,
+    // Delete-attr is a soft delete: the attr row is kept with
+    // deletion_marked_at set and its idents renamed into a tombstone
+    // namespace ("<attr-id>_deleted$...") so the label can be re-used by a
+    // future add-attr. Soft-deleted attrs are invisible to reads.
+    pub on_delete: Option<str>,
+    pub on_delete_reverse: Option<str>,
+    pub deletion_marked_at: Option<i64>,
 }
 
 @derive(Eq, Show)
@@ -101,15 +108,42 @@ priv fn ident_part(v: std.json.Value, i: u64) -> str fails { ModelError } {
     }
 }
 
+// Strict enum field: returns None only when the key is absent or JSON null.
+// Any other value that is not one of the allowed strings is BadAttr — invalid
+// value-type/cardinality names are never silently defaulted (phase3
+// schema-ops spec, section 1).
+pub fn strict_enum_field(v: std.json.Value, key: str, allowed: Vec<str>, what: str) -> Option<str> fails { ModelError } {
+    match json_get(v, key) {
+        .None => Option.None<str>
+        .Some(inner) => {
+            if inner.is_null() {
+                return Option.None<str>
+            }
+            let s = match inner.as_str() {
+                .Some(s) => s.clone()
+                .None => fail .BadAttr { message: "${what} must be a string" }
+            }
+            for a in allowed {
+                if a == s { return Option.Some(s) }
+            }
+            fail .BadAttr { message: "invalid ${what}: ${s}" }
+        }
+    }
+}
+
 pub fn parse_attr(v: std.json.Value) -> Attr fails { ModelError } {
     if !v.is_object() {
         fail .BadAttr { message: "attr must be an object" }
     }
     let id = json_str_field(v.clone(), "id") ?? fail .BadAttr { message: "attr.id is required" }
-    let vt_s = json_str_field(v.clone(), "value-type") ?? "blob"
-    let value_type = if vt_s == "ref" { ValueType.Ref } else { ValueType.Blob }
-    let card_s = json_str_field(v.clone(), "cardinality") ?? "one"
-    let cardinality = if card_s == "many" { Cardinality.Many } else { Cardinality.One }
+    let value_type = match strict_enum_field(v.clone(), "value-type", ["blob", "ref"], "value-type")? {
+        .Some(s) => if s == "ref" { ValueType.Ref } else { ValueType.Blob }
+        .None => ValueType.Blob
+    }
+    let cardinality = match strict_enum_field(v.clone(), "cardinality", ["one", "many"], "cardinality")? {
+        .Some(s) => if s == "many" { Cardinality.Many } else { Cardinality.One }
+        .None => Cardinality.One
+    }
     let fwd_v = json_get(v.clone(), "forward-identity") ?? fail .BadAttr { message: "forward-identity is required" }
     let forward = parse_ident(fwd_v)?
     let reverse = match json_get(v.clone(), "reverse-identity") {
@@ -119,8 +153,10 @@ pub fn parse_attr(v: std.json.Value) -> Attr fails { ModelError } {
     let unique = json_bool_field(v.clone(), "unique?", false)
     let index = json_bool_field(v.clone(), "index?", false)
     let required = json_bool_field(v.clone(), "required?", false)
+    let on_delete = strict_enum_field(v.clone(), "on-delete", ["cascade"], "on-delete")?
+    let on_delete_reverse = strict_enum_field(v.clone(), "on-delete-reverse", ["cascade"], "on-delete-reverse")?
     let inferred_types = parse_inferred(v)
-    Attr { id, value_type, cardinality, forward, reverse, unique, index, required, inferred_types }
+    Attr { id, value_type, cardinality, forward, reverse, unique, index, required, inferred_types, on_delete, on_delete_reverse, deletion_marked_at: Option.None<i64> }
 }
 
 priv fn parse_inferred(v: std.json.Value) -> Vec<str> {
@@ -247,7 +283,7 @@ pub fn attrs_json(db: AppDb) -> str {
     while i < ids.len() {
         match db.attrs.lookup(ids[i].clone()) {
             .Some(a) => {
-                if !is_hidden_auth_attr_id(a.id.clone()) {
+                if attr_is_live(a.clone()) && !is_hidden_auth_attr_id(a.id.clone()) {
                     if !first { out.push_byte(0x2c) }
                     first = false
                     out.push_str(attr_to_json(a))
@@ -272,8 +308,165 @@ pub fn AppDb.put_attr(mut db: AppDb, move attr: Attr) {
     db.attrs.insert(attr.id.clone(), move attr)
 }
 
+// A soft-deleted attr resolves as UnknownAttr everywhere the app resolves
+// attrs (phase3 schema-ops spec, section 2).
+pub fn attr_is_live(a: Attr) -> bool {
+    match a.deletion_marked_at {
+        .None => true
+        .Some(_) => false
+    }
+}
+
 pub fn AppDb.attr(db: AppDb, id: str) -> Attr fails { ModelError } {
-    db.attrs.lookup(id.clone()) ?? fail .UnknownAttr { id: id.clone() }
+    let a = db.attrs.lookup(id.clone()) ?? fail .UnknownAttr { id: id.clone() }
+    if attr_is_live(a.clone()) { a } else { fail .UnknownAttr { id: id.clone() } }
+}
+
+// Tombstone namespace for soft-deleted attr identities (upstream format:
+// "<attr-id>_deleted$<etype|label>"). The rename frees the original ident
+// name for a future add-attr while keeping the pre-delete values recoverable
+// by stripping the prefix.
+pub fn tombstone_ident_name(attr_id: str, name: str) -> str {
+    "${attr_id}_deleted$$${name}"
+}
+
+// Reverses tombstone_ident_name: "<attr-id>_deleted$<name>" restores to
+// "<name>" so a soft-deleted attr's original identities come back with it.
+// Names outside the attr's tombstone namespace pass through unchanged.
+pub fn untombstone_ident_name(attr_id: str, name: str) -> str {
+    let prefix = "${attr_id}_deleted$$"
+    if !std.text.starts_with(name.clone(), prefix.clone()) {
+        return name.clone()
+    }
+    std.text.strip_prefix(name.clone(), prefix) catch { _ => "" }
+}
+
+// The restored snapshot of a tombstoned attr: original identities recovered
+// from their tombstone names, the deletion mark cleared, and the
+// spec-mandated start state is_indexed=false / is_required=false /
+// is_unique=false even when the pre-delete snapshot had them set (phase3
+// schema-ops spec, section 3).
+pub fn restored_attr_snapshot(existing: Attr) -> Attr {
+    let next = existing.clone()
+    next.deletion_marked_at = Option.None<i64>
+    next.unique = false
+    next.index = false
+    next.required = false
+    next.forward = Ident {
+        id: existing.forward.id.clone(),
+        etype: untombstone_ident_name(existing.id.clone(), existing.forward.etype.clone()),
+        label: untombstone_ident_name(existing.id.clone(), existing.forward.label.clone()),
+    }
+    match existing.reverse {
+        .Some(r) => {
+            next.reverse = Option.Some(Ident {
+                id: r.id.clone(),
+                etype: untombstone_ident_name(existing.id.clone(), r.etype.clone()),
+                label: untombstone_ident_name(existing.id.clone(), r.label.clone()),
+            })
+        }
+        .None => {}
+    }
+    next
+}
+
+// Restores a soft-deleted attr in one atomic step: only a deletion-marked
+// attr of this app resolves (live or unknown ids fail UnknownAttr), the
+// original identities come back, and any identity name occupied by another
+// attr — live or tombstoned — fails BadAttr leaving the db unchanged.
+pub fn AppDb.restore_attr(mut db: AppDb, aid: str) fails { ModelError } {
+    let existing = match db.attrs.lookup(aid.clone()) {
+        .Some(a) => a
+        .None => fail .UnknownAttr { id: aid.clone() }
+    }
+    if attr_is_live(existing.clone()) {
+        fail .UnknownAttr { id: aid.clone() }
+    }
+    let next = restored_attr_snapshot(existing)
+    check_attr_ident_names_available(db, next.clone())?
+    db.put_attr(move next)
+}
+
+// Marks a live attr deletion-marked: keeps the attr row and its triples,
+// clears unique/index/required, and renames its idents into the tombstone
+// namespace. Unknown or already soft-deleted ids fail UnknownAttr.
+pub fn AppDb.soft_delete_attr(mut db: AppDb, aid: str, now_ms: i64) fails { ModelError } {
+    let existing = db.attr(aid.clone())?
+    let next = existing.clone()
+    next.deletion_marked_at = Option.Some(now_ms)
+    next.unique = false
+    next.index = false
+    next.required = false
+    next.forward = Ident {
+        id: existing.forward.id.clone(),
+        etype: tombstone_ident_name(aid.clone(), existing.forward.etype.clone()),
+        label: tombstone_ident_name(aid.clone(), existing.forward.label.clone()),
+    }
+    match existing.reverse {
+        .Some(r) => {
+            next.reverse = Option.Some(Ident {
+                id: r.id.clone(),
+                etype: tombstone_ident_name(aid.clone(), r.etype.clone()),
+                label: tombstone_ident_name(aid.clone(), r.label.clone()),
+            })
+        }
+        .None => {}
+    }
+    db.put_attr(move next)
+}
+
+// True when (etype, label) is occupied by any attr's forward or reverse
+// ident in this app — live or soft-deleted — other than `except_id`.
+// Soft-deleted idents occupy their renamed tombstone names only.
+pub fn AppDb.ident_name_taken(db: AppDb, etype: str, label: str, except_id: str) -> bool {
+    let ids = db.attrs.keys()
+    for id in ids {
+        if id == except_id { continue }
+        match db.attrs.lookup(id) {
+            .Some(a) => {
+                if a.forward.etype == etype && a.forward.label == label {
+                    return true
+                }
+                match a.reverse {
+                    .Some(r) => {
+                        if r.etype == etype && r.label == label {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+// Rejects add-attr/update-attr/restore-attr idents whose names collide with
+// another attr's identities in this app (live or tombstoned), and an
+// identity pair equal to the attr's own reverse pair (occupying the same
+// ident name twice), so both surface as BadAttr instead of storage-level
+// uniqueness failures.
+pub fn check_attr_ident_names_available(db: AppDb, a: Attr) fails { ModelError } {
+    match a.reverse {
+        .Some(r) => {
+            if r.etype == a.forward.etype && r.label == a.forward.label {
+                fail .BadAttr { message: "reverse identity ${r.etype}.${r.label} is already used by another attribute" }
+            }
+        }
+        .None => {}
+    }
+    if db.ident_name_taken(a.forward.etype.clone(), a.forward.label.clone(), a.id.clone()) {
+        fail .BadAttr { message: "identity ${a.forward.etype}.${a.forward.label} is already used by another attribute" }
+    }
+    match a.reverse {
+        .Some(r) => {
+            if db.ident_name_taken(r.etype.clone(), r.label.clone(), a.id.clone()) {
+                fail .BadAttr { message: "reverse identity ${r.etype}.${r.label} is already used by another attribute" }
+            }
+        }
+        .None => {}
+    }
 }
 
 pub fn AppDb.find_fwd(db: AppDb, etype: str, label: str) -> Option<Attr> {
@@ -281,7 +474,7 @@ pub fn AppDb.find_fwd(db: AppDb, etype: str, label: str) -> Option<Attr> {
     for id in ids {
         match db.attrs.lookup(id) {
             .Some(a) => {
-                if a.forward.etype == etype && a.forward.label == label {
+                if attr_is_live(a.clone()) && a.forward.etype == etype && a.forward.label == label {
                     return .Some(a)
                 }
             }
@@ -297,7 +490,7 @@ pub fn AppDb.find_rev(db: AppDb, etype: str, label: str) -> Option<Attr> {
         match db.attrs.lookup(id) {
             .Some(a) => match a.reverse {
                 .Some(r) => {
-                    if r.etype == etype && r.label == label {
+                    if attr_is_live(a.clone()) && r.etype == etype && r.label == label {
                         return .Some(a)
                     }
                 }
@@ -331,8 +524,19 @@ pub fn AppDb.entity_exists(db: AppDb, eid: str) -> bool {
     false
 }
 
+// Triple reads exclude soft-deleted attrs' preserved triples (phase3
+// schema-ops spec, section 2): they stay in storage but are invisible to
+// queries, counts, and lookups.
 pub fn AppDb.values_for(db: AppDb, e: str, a: str) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
+    match db.attrs.lookup(a.clone()) {
+        .Some(attr) => {
+            if !attr_is_live(attr) {
+                return out
+            }
+        }
+        .None => {}
+    }
     for t in db.triples {
         if t.e == e && t.a == a {
             out.push(t.v.clone())
@@ -343,6 +547,14 @@ pub fn AppDb.values_for(db: AppDb, e: str, a: str) -> Vec<std.json.Value> {
 
 pub fn AppDb.entities_with_value(db: AppDb, a: str, v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
+    match db.attrs.lookup(a.clone()) {
+        .Some(attr) => {
+            if !attr_is_live(attr) {
+                return out
+            }
+        }
+        .None => {}
+    }
     for t in db.triples {
         if t.a == a && values_equal(t.v, v) {
             if !out.contains(t.e.clone()) {
@@ -384,7 +596,18 @@ pub fn AppDb.triples_for_entity(db: AppDb, eid: str) -> Vec<Triple> {
     let out: Vec<Triple> = []
     for t in db.triples {
         if t.e == eid {
-            out.push(t.clone())
+            let hidden = false
+            match db.attrs.lookup(t.a.clone()) {
+                .Some(attr) => {
+                    if !attr_is_live(attr) {
+                        hidden = true
+                    }
+                }
+                .None => {}
+            }
+            if !hidden {
+                out.push(t.clone())
+            }
         }
     }
     out
@@ -486,6 +709,9 @@ pub fn validate_lookup_value(attr: Attr, lookup: std.json.Value) fails { ModelEr
 pub fn AppDb.lookup_attr(db: AppDb, aid: str) -> Attr fails { ModelError } {
     match db.attrs.lookup(aid.clone()) {
         .Some(attr) => {
+            if !attr_is_live(attr.clone()) {
+                fail .BadLookup { message: "${aid} is not a valid lookup attribute." }
+            }
             validate_lookup_attr(attr.clone())?
             attr
         }

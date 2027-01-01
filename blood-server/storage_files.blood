@@ -793,6 +793,7 @@ priv fn file_delete_core(mut storage: Storage, head: str, body: [u8]) -> Option<
         app_id: app_id.clone(),
         attrs_upsert: [],
         attrs_delete: [],
+        attrs_soft_delete: [],
         triples_upsert: [],
         triples_delete: keys,
     }

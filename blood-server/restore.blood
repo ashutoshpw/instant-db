@@ -117,6 +117,9 @@ priv fn rst_ensure_id_attr(mut attrs: Vec<Attr>, mut id_attrs: Map<str, str>, et
                 index: true,
                 required: !std.text.starts_with(etype.clone(), "$"),
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
+                deletion_marked_at: Option.None<i64>,
             })
         }
     }
@@ -165,6 +168,9 @@ pub fn parse_restore_schema(config_json: str) -> RestoreSchema needs { std.sys.R
                 index,
                 required,
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
+                deletion_marked_at: Option.None<i64>,
             })
         }
     }
@@ -201,6 +207,9 @@ pub fn parse_restore_schema(config_json: str) -> RestoreSchema needs { std.sys.R
             index: false,
             required: json_bool_field(fwd_v, "required", false),
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         })
     }
 

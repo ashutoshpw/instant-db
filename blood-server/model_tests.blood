@@ -11,6 +11,9 @@ fn sample_id_attr() -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     }
 }
 
@@ -25,6 +28,9 @@ fn sample_title_attr() -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     }
 }
 
@@ -39,6 +45,9 @@ fn sample_email_attr() -> Attr {
         index: true,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     }
 }
 
@@ -53,6 +62,9 @@ fn sample_tags_attr() -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     }
 }
 
@@ -131,6 +143,9 @@ test "delete entity removes outbound triples and inbound refs" {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     })
     db.add_triple("g1", "attr-id", json_str_val("g1"), 1)?
     db.add_triple("g1", "attr-owner", json_str_val("u1"), 2)?
@@ -170,6 +185,9 @@ fn catalog_test_attr(id: str, etype: str, label: str, ident_id: str) -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     }
 }
 

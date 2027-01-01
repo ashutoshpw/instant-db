@@ -243,6 +243,11 @@ pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, 
 // System attrs outside $users (the $user_refresh_tokens catalog) never
 // appear in the schema document; $users system attrs do.
 priv fn admin_schema_attr_visible(a: Attr) -> bool {
+    // Soft-deleted attrs load into snapshots as tombstones (for ident
+    // validation and restore-attr) but never appear in the schema document.
+    if !attr_is_live(a.clone()) {
+        return false
+    }
     if is_user_refresh_token_attr_id(a.id.clone()) {
         return false
     }
@@ -897,7 +902,7 @@ priv fn admin_tx_check_plan(rules: Option<RulesRow>, session: Session, plan: Tra
     // Task-F exact semantics: any attr-schema step denies the tx no
     // matter what the rules say (the schema check precedes the rules
     // lookup there).
-    let overall = plan.attrs_upsert.len() == 0 && plan.attrs_delete.len() == 0
+    let overall = plan.attrs_upsert.len() == 0 && plan.attrs_delete.len() == 0 && plan.attrs_soft_delete.len() == 0
     let step_ok: Vec<bool> = []
     let row = match rules {
         .Some(r) => r,
@@ -1037,6 +1042,19 @@ priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Va
         out.push_byte(0x5d)
         wrote += 1
         i += 1
+    }
+    let d: u64 = 0
+    while d < plan.attrs_soft_delete.len() {
+        if wrote > 0 { out.push_byte(0x2c) }
+        out.push_byte(0x5b)
+        out.push_str(json_str("delete-attr"))
+        out.push_byte(0x2c)
+        out.push_str(json_str(plan.attrs_soft_delete[d].id.clone()))
+        out.push_byte(0x2c)
+        out.push_str("false")
+        out.push_byte(0x5d)
+        wrote += 1
+        d += 1
     }
     let j: u64 = 0
     while j < plan.triples_upsert.len() {

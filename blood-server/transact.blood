@@ -106,44 +106,147 @@ priv fn lookup_target_exists(db: AppDb, steps: std.json.Value, lookup: std.json.
     fail .BadLookup { message: "lookup must be an entity id or [attr-id, value]" }
 }
 
+priv fn step_op_name(step: std.json.Value) -> str {
+    if !step.is_array() || step.len() == 0 {
+        return ""
+    }
+    let op_v = step.at(0) catch {
+        NotFound {} => return ""
+    }
+    match op_v.as_str() {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+}
+
 priv fn validation_attr_for_id(db: AppDb, steps: std.json.Value, aid: str) -> Option<Attr> fails { ModelError } {
     // Resolve attributes optimistically from the same transaction, mirroring
-    // upstream optimistic-attrs for add-attr/delete-attr steps.
-    let i: u64 = steps.len()
-    while i > 0 {
-        i -= 1
+    // upstream optimistic-attrs: the net attr state after every add-attr /
+    // update-attr / delete-attr / restore-attr step for this id. A
+    // delete-attr is terminal when it comes after every other attr op;
+    // update-attr patches apply on top of the latest add-attr (or the
+    // stored attr) in step order; restore-attr revives the stored
+    // tombstoned attr with its original identities.
+    let add_idx = Option.None<u64>
+    let update_idxs: Vec<u64> = []
+    let has_delete = false
+    let delete_idx: u64 = 0
+    let has_restore = false
+    let restore_idx: u64 = 0
+    let last_write_idx: u64 = 0
+    let has_write = false
+    let i: u64 = 0
+    while i < steps.len() {
         let step = steps.at(i) catch {
             NotFound {} => std.json.Value.Null
         }
-        if step.is_array() && step.len() >= 2 {
-            let op_v = step.at(0) catch {
+        let op = step_op_name(step.clone())
+        if op == "add-attr" && step.len() >= 2 {
+            let attr_v = step.at(1) catch {
                 NotFound {} => std.json.Value.Null
             }
-            let op = match op_v.as_str() {
-                .Some(s) => s.clone()
-                .None => ""
+            let attr_id = json_str_field(attr_v.clone(), "id") ?? ""
+            if attr_id == aid {
+                add_idx = Option.Some(i)
+                last_write_idx = i
+                has_write = true
             }
-            if op == "add-attr" {
-                let attr_v = step.at(1) catch {
-                    NotFound {} => std.json.Value.Null
-                }
-                let attr_id = json_str_field(attr_v.clone(), "id") ?? ""
-                if attr_id == aid {
-                    return Option.Some(parse_attr(attr_v)?)
-                }
+        } else if op == "update-attr" && step.len() >= 2 {
+            let patch_v = step.at(1) catch {
+                NotFound {} => std.json.Value.Null
             }
-            if op == "delete-attr" {
-                let aid_v = step.at(1) catch {
-                    NotFound {} => std.json.Value.Null
-                }
-                let deleted_id = aid_v.as_str() ?? ""
-                if deleted_id == aid {
-                    return Option.None<Attr>
+            let target = json_str_field(patch_v.clone(), "id") ?? ""
+            if target == aid {
+                update_idxs.push(i)
+                last_write_idx = i
+                has_write = true
+            }
+        } else if op == "delete-attr" && step.len() >= 2 {
+            let aid_v = step.at(1) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            let deleted_id = aid_v.as_str() ?? ""
+            if deleted_id == aid {
+                has_delete = true
+                delete_idx = i
+            }
+        } else if op == "restore-attr" && step.len() >= 2 {
+            let aid_v = step.at(1) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            let restored_id = aid_v.as_str() ?? ""
+            if restored_id == aid {
+                has_restore = true
+                restore_idx = i
+                last_write_idx = i
+                has_write = true
+            }
+        }
+        i += 1
+    }
+    if has_delete && (!has_write || delete_idx > last_write_idx) {
+        // Net-deleted: soft-deleted attrs resolve as unknown for validation.
+        return Option.None<Attr>
+    }
+    let base: Option<Attr> = match db.attrs.lookup(aid.clone()) {
+        .Some(a) => {
+            if attr_is_live(a.clone()) {
+                Option.Some(a)
+            } else {
+                Option.None<Attr>
+            }
+        }
+        .None => Option.None<Attr>,
+    }
+    match add_idx {
+        .Some(ai) => {
+            let step = steps.at(ai) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            let attr_v = step.at(1) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            base = Option.Some(parse_attr(attr_v)?)
+        }
+        .None => {
+            // Net-live through a restore step (a delete-attr after it would
+            // have been net-deleted above): the tombstoned attr resolves
+            // with its original identities.
+            if has_restore {
+                match db.attrs.lookup(aid.clone()) {
+                    .Some(tombstoned) => {
+                        if !attr_is_live(tombstoned.clone()) {
+                            base = Option.Some(restored_attr_snapshot(tombstoned))
+                        }
+                    }
+                    .None => {}
                 }
             }
         }
     }
-    db.attrs.lookup(aid.clone())
+    for ui in update_idxs {
+        match add_idx {
+            .Some(ai) => {
+                if ui <= ai {
+                    continue
+                }
+            }
+            .None => {}
+        }
+        let step = steps.at(ui) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        let patch_v = step.at(1) catch {
+            NotFound {} => std.json.Value.Null
+        }
+        match base {
+            .Some(b) => {
+                base = Option.Some(apply_attr_patch(b, patch_v)?)
+            }
+            .None => {}
+        }
+    }
+    base
 }
 
 priv fn entity_exists_for_attr(db: AppDb, steps: std.json.Value, eid: str, aid: str) -> bool fails { ModelError } {
@@ -153,10 +256,11 @@ priv fn entity_exists_for_attr(db: AppDb, steps: std.json.Value, eid: str, aid: 
             for t in db.triples {
                 if t.e == eid {
                     // Existing triples belong to pre-transaction attributes, not
-                    // optimistic same-transaction add/delete-attr changes.
+                    // optimistic same-transaction add/delete-attr changes, and
+                    // soft-deleted attrs' preserved triples do not count.
                     match db.attrs.lookup(t.a.clone()) {
                         .Some(t_attr) => {
-                            if t_attr.forward.etype == etype {
+                            if attr_is_live(t_attr.clone()) && t_attr.forward.etype == etype {
                                 return true
                             }
                         }
@@ -340,7 +444,15 @@ pub fn apply_tx_step(mut db: AppDb, step: std.json.Value, now_ms: i64) fails { M
             NotFound {} => fail .BadStep { message: "add-attr requires an attr" }
         }
         let attr = parse_attr(attr_v)?
+        check_attr_ident_names_available(db, attr.clone())?
         db.put_attr(move attr)
+        return
+    }
+    if op == "update-attr" {
+        let attr_v = step.at(1) catch {
+            NotFound {} => fail .BadStep { message: "update-attr requires an attr patch" }
+        }
+        apply_update_attr(mut db, attr_v)?
         return
     }
     if op == "add-triple" || op == "deep-merge-triple" {
@@ -364,15 +476,173 @@ pub fn apply_tx_step(mut db: AppDb, step: std.json.Value, now_ms: i64) fails { M
             NotFound {} => fail .BadStep { message: "delete-attr requires an attr id" }
         }
         let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
-        db.attrs.remove(aid.clone())
-        let kept: Vec<Triple> = []
-        for t in db.triples {
-            if t.a != aid { kept.push(t.clone()) }
+        // Soft delete: keep the attr row (deletion-marked, idents renamed to
+        // the tombstone namespace) and keep its triples in storage. The
+        // attr's triples become invisible through the live-attr gates.
+        db.soft_delete_attr(aid.clone(), now_ms)?
+        return
+    }
+    if op == "restore-attr" {
+        let aid_v = step.at(1) catch {
+            NotFound {} => fail .BadStep { message: "restore-attr requires an attr id" }
         }
-        db.triples = kept
+        let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
+        // Restores a soft-deleted attr with its original identities,
+        // starting not-indexed / not-required / not-unique. Live or unknown
+        // ids fail UnknownAttr; an identity name now occupied by another
+        // attr fails BadAttr and leaves the tx unchanged (phase3 schema-ops
+        // spec, section 3).
+        db.restore_attr(aid.clone())?
         return
     }
     fail .BadStep { message: "unsupported tx op" }
+}
+
+// ---- update-attr (phase3 schema-ops spec, section 1) ----
+
+// Resolves the patch target: `id` is required and selects the attr.
+priv fn update_attr_target_id(patch: std.json.Value) -> str fails { ModelError } {
+    if !patch.is_object() {
+        fail .BadAttr { message: "update-attr patch must be an object" }
+    }
+    let id = json_str_field(patch.clone(), "id") ?? fail .BadAttr { message: "update-attr requires an attr id" }
+    if id == "" {
+        fail .BadAttr { message: "update-attr requires an attr id" }
+    }
+    id
+}
+
+// Partial patch: only keys present in the map change; absent keys keep the
+// existing value. An explicit JSON null clears the optional fields (unique?,
+// index?, required?, on-delete, on-delete-reverse, reverse-identity).
+// Unknown keys are BadAttr; `id` only selects the target and cannot change.
+// value-type and cardinality use strict coercion — anything other than
+// "blob"/"ref" and "one"/"many" is BadAttr, never silently defaulted.
+priv fn apply_attr_patch(existing: Attr, patch: std.json.Value) -> Attr fails { ModelError } {
+    if !patch.is_object() {
+        fail .BadAttr { message: "update-attr patch must be an object" }
+    }
+    let next = existing.clone()
+    match patch {
+        .Object { keys, values } => {
+            let k: u64 = 0
+            while k < keys.len() {
+                let key = keys[k].clone()
+                let v = values[k].clone()
+                if key == "id" {
+                    k += 1
+                    continue
+                } else if key == "value-type" {
+                    if v.is_null() {
+                        fail .BadAttr { message: "value-type cannot be null" }
+                    }
+                    let s = v.as_str() ?? fail .BadAttr { message: "value-type must be a string" }
+                    if s == "blob" {
+                        next.value_type = ValueType.Blob
+                    } else if s == "ref" {
+                        next.value_type = ValueType.Ref
+                    } else {
+                        fail .BadAttr { message: "invalid value-type: ${s}" }
+                    }
+                } else if key == "cardinality" {
+                    if v.is_null() {
+                        fail .BadAttr { message: "cardinality cannot be null" }
+                    }
+                    let s = v.as_str() ?? fail .BadAttr { message: "cardinality must be a string" }
+                    if s == "one" {
+                        next.cardinality = Cardinality.One
+                    } else if s == "many" {
+                        next.cardinality = Cardinality.Many
+                    } else {
+                        fail .BadAttr { message: "invalid cardinality: ${s}" }
+                    }
+                } else if key == "unique?" || key == "index?" || key == "required?" {
+                    let flag = if v.is_null() {
+                        false
+                    } else {
+                        v.as_bool() ?? fail .BadAttr { message: "${key} must be a boolean or null" }
+                    }
+                    if key == "unique?" {
+                        next.unique = flag
+                    } else if key == "index?" {
+                        next.index = flag
+                    } else {
+                        next.required = flag
+                    }
+                } else if key == "on-delete" || key == "on-delete-reverse" {
+                    let val: Option<str> = if v.is_null() {
+                        Option.None<str>
+                    } else {
+                        let s = v.as_str() ?? fail .BadAttr { message: "${key} must be a string or null" }
+                        if s == "cascade" {
+                            Option.Some(s.clone())
+                        } else {
+                            fail .BadAttr { message: "invalid ${key}: ${s}" }
+                        }
+                    }
+                    if key == "on-delete" {
+                        next.on_delete = val
+                    } else {
+                        next.on_delete_reverse = val
+                    }
+                } else if key == "forward-identity" {
+                    if v.is_null() {
+                        fail .BadAttr { message: "forward-identity cannot be null" }
+                    }
+                    next.forward = parse_ident(v)?
+                } else if key == "reverse-identity" {
+                    if v.is_null() {
+                        next.reverse = Option.None<Ident>
+                    } else {
+                        next.reverse = Option.Some(parse_ident(v)?)
+                    }
+                } else {
+                    fail .BadAttr { message: "unknown update-attr field: ${key}" }
+                }
+                k += 1
+            }
+        }
+        _ => {
+            fail .BadAttr { message: "update-attr patch must be an object" }
+        }
+    }
+    next
+}
+
+// Applies an ["update-attr", patch] step against the live attr: partial
+// patch, strict value-type/cardinality coercion, many->one cardinality
+// rejection over current values, and ident-name uniqueness within the app
+// (live and tombstoned idents both occupy their names).
+priv fn apply_update_attr(mut db: AppDb, patch: std.json.Value) fails { ModelError } {
+    let aid = update_attr_target_id(patch.clone())?
+    let existing = db.attr(aid.clone())?
+    let next = apply_attr_patch(existing.clone(), patch.clone())?
+    if next.cardinality is .One && existing.cardinality is .Many {
+        let owners: Vec<str> = []
+        for t in db.triples {
+            if t.a != aid { continue }
+            let seen = false
+            for o in owners {
+                if o == t.e { seen = true }
+            }
+            if seen { continue }
+            owners.push(t.e.clone())
+            let count: u64 = 0
+            for t2 in db.triples {
+                if t2.a == aid && t2.e == t.e { count += 1 }
+            }
+            if count > 1 {
+                fail .Cardinality { attr_id: aid.clone() }
+            }
+        }
+    }
+    // Identity availability is checked through the shared tombstone-aware
+    // validator: unchanged identities re-check as free because the attr's
+    // own rows are excluded, live and tombstoned idents both occupy their
+    // names, and a forward pair equal to the attr's own reverse pair is
+    // rejected (BadAttr) before it could reach storage-level uniqueness.
+    check_attr_ident_names_available(db, next.clone())?
+    db.put_attr(move next)
 }
 
 // ---- @instantdb/admin stock tx-step compatibility ----

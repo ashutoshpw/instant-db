@@ -335,6 +335,9 @@ test "postgres admin query returns a plain object tree for valid tokens" {
                     index: true,
                     required: false,
                     inferred_types: [],
+                    on_delete: Option.None<str>,
+                    on_delete_reverse: Option.None<str>,
+                    deletion_marked_at: Option.None<i64>,
                 },
                 Attr {
                     id: attr_goal_tasks.clone(),
@@ -346,6 +349,9 @@ test "postgres admin query returns a plain object tree for valid tokens" {
                     index: false,
                     required: false,
                     inferred_types: [],
+                    on_delete: Option.None<str>,
+                    on_delete_reverse: Option.None<str>,
+                    deletion_marked_at: Option.None<i64>,
                 },
                 Attr {
                     id: attr_task_title.clone(),
@@ -357,9 +363,13 @@ test "postgres admin query returns a plain object tree for valid tokens" {
                     index: false,
                     required: false,
                     inferred_types: [],
+                    on_delete: Option.None<str>,
+                    on_delete_reverse: Option.None<str>,
+                    deletion_marked_at: Option.None<i64>,
                 },
             ],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [
                 Triple { e: g1.clone(), a: attr_goal_title.clone(), v: std.json.Value.parse("\"First\"") ?? std.json.Value.Null, t: 1 },
                 Triple { e: g2.clone(), a: attr_goal_title.clone(), v: std.json.Value.parse("\"Second\"") ?? std.json.Value.Null, t: 2 },

@@ -112,12 +112,16 @@ test "postgres server init loads persisted attrs and triples into fresh store" {
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let value = std.json.Value.parse("\"Persisted title\"") ?? std.json.Value.Null
         let plan = TransactionPlan {
             app_id: aid.clone(),
             attrs_upsert: [title_attr.clone()],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [Triple { e: entity.clone(), a: attr_title.clone(), v: value.clone(), t: 9 }],
             triples_delete: [],
         }
@@ -245,10 +249,10 @@ test "postgres server storage failure leaves store cache and database untouched"
         let attr_bad_1 = srv_new_uuid()?
         let ident_bad_1 = srv_new_uuid()?
         let attr_bad_2 = srv_new_uuid()?
-        let ident_bad_2 = srv_new_uuid()?
-        // Two attrs share one (etype,label) identity pair: the model accepts it,
-        // but Postgres rejects the second ident row with app_ident_uq.
-        let bad_tx = "{\"op\":\"transact\",\"client-event-id\":\"e3\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${attr_bad_1}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_bad_1}\",\"goals\",\"dup\"],\"unique?\":false,\"index?\":false}],[\"add-attr\",{\"id\":\"${attr_bad_2}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_bad_2}\",\"goals\",\"dup\"],\"unique?\":false,\"index?\":false}]]}"
+        // Two attrs share one forward ident uuid: the model accepts it (labels
+        // differ, so the ident-name check passes), but Postgres rejects the
+        // second idents row on the idents primary key.
+        let bad_tx = "{\"op\":\"transact\",\"client-event-id\":\"e3\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${attr_bad_1}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_bad_1}\",\"goals\",\"dup\"],\"unique?\":false,\"index?\":false}],[\"add-attr\",{\"id\":\"${attr_bad_2}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${ident_bad_1}\",\"goals\",\"dup2\"],\"unique?\":false,\"index?\":false}]]}"
         let bad_res = handle_message_with_storage(mut store, mut session, bad_tx, 3, mut opt)
         assert bad_res.replies.len() == 1
         assert bad_res.replies[0].contains("storage error")

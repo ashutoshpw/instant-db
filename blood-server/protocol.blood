@@ -1098,7 +1098,7 @@ priv fn enforce_tx_permissions(rules: Option<RulesRow>, session: Session, plan: 
     // how unmodified clients bootstrap schema on fresh apps. The spec chooses
     // the stricter admin-only rule, so fresh-app schema must instead arrive
     // through the admin API (integration fixtures use POST /admin/transact).
-    if plan.attrs_upsert.len() > 0 || plan.attrs_delete.len() > 0 {
+    if plan.attrs_upsert.len() > 0 || plan.attrs_delete.len() > 0 || plan.attrs_soft_delete.len() > 0 {
         fail TxPermError.Denied
     }
     let row = match rules {
