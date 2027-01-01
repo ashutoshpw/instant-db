@@ -761,3 +761,28 @@ limit, and upload staging under `TMPDIR`.
   wrong/expired code mapping; dashboard session tokens + CLI ticket store +
   route slices; #13/#14 landing + CEL PR await user merge approval; full-stack
   composition and sustained-load/per-milestone evidence.
+
+### 18:56 UTC — rooms slice 2 review APPROVE (`27b613fe`)
+
+- Supervisor checkpoint 18:52 UTC (run ordinal 56) already ACKed at 18:50;
+  supervisor confirmed all four assignments in registry and ledger
+  `82f23df5`; cadence 15 min, healthy streak 0; no landing approval; no PR
+  merged/deployed; Blood 0.0.26 preserved.
+- Rooms slice 2 independent review `83d03fa7` COMPLETE: **APPROVE with
+  non-blocking findings** at `27b613fe` (`review/rooms-27b613fe` clean
+  detached). Report `/tmp/opencode/rooms-review-20270101/review.md`:
+  126/126 uncached gate on own DB pair + port 8950; integrations live/tls/
+  scaling phases 1/2/2.5/3/3b + restart ok (phase 2 RSS 14 MB peak, fds
+  24→12); standalone scaling rerun ok; native postgres 37/37; scoped
+  `scaling_tests` 7/7 with 5 substantive new tests; reviewer rebuild sha
+  `4e5ee5d3…` vs writer `4d654f5e…` non-blocking F3 (no path embedding, tree
+  gate green); limitations retained (channel/reconnect, missed-leave stale
+  shadow, no TTL/persistence, oversize reduction); teardown clean.
+  Findings: F1 low non-blocking no-op leave-room redundant refresh frame;
+  F2/F4 informational. Rooms slice 2 merge awaits user approval.
+- In flight (no poll): org-schema review `ff356c6e`; schemaops slice 3 + F1
+  `ed330cca`; auth-lifecycle slice 1 `81285d20`.
+- Open: org review verdict; schemaops slices 4–8; auth slice 1 result then
+  wrong/expired code mapping; throttling blocked on #24; dashboard session
+  tokens + CLI ticket store + route slices; #13/#14 landing + CEL PR await
+  user merge approval.

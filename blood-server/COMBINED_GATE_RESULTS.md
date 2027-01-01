@@ -1436,3 +1436,41 @@ migrations + seeded app/token, port 8940):
   `66360a5f` clean; parent worktrees rooms `27b613fe`, org `25270187`,
   schemaops `6dcc26fa`, compose `66360a5f` clean. No listeners in
   `8940–8959` at 18:42/18:51 UTC; no `instant-blood` owner PIDs.
+
+### Rooms slice 2 independent review — APPROVE (`27b613fe`, 2027-01-01 ~18:56 UTC)
+
+- Review task `83d03fa7-4930-4c8a-ae6c-6d77336fe33f` COMPLETE at
+  `27b613fe7d7792e16855ef8a759a81e976814419` (detached worktree
+  `review/rooms-27b613fe`, clean before/after); report
+  `/tmp/opencode/rooms-review-20270101/review.md`. Verdict: **APPROVE with
+  non-blocking findings** (F1 no-op leave-room still emits an envelope → one
+  redundant unchanged refresh frame, no divergence and heals stale shadows;
+  F2 documented at-most-once emit drop consistent with slice 1; F3 reviewer
+  rebuild bytes differ from writer — no path embedding, tree gate green;
+  F4 2s negative-control window informational). No blocking findings.
+- Independent evidence: diff base `bdf382d8`→head 9 files +1904/−25, no merge
+  commits, no PR (`gh pr list` empty). Full gate on fresh own DB pair
+  `instant_blood_gate_roomsreview_{test,mig_test}` + port 8950, cache
+  disabled: exit 0 `picked=126 executed=126 passed=126 failed=0 skipped=0
+  refused=0`; integrations live, tls (8951), scaling phases 1/2/2.5/3/3b ok
+  (phase 2 RSS peak 14 MB, growth 0, fds 24→12), restart ok; standalone
+  `integration/scaling.mjs` rerun exit 0 with same phase 2.5/3b metrics.
+- Native `@tag("postgres")` repo-wide: `picked=37 executed=37 passed=37
+  failed=0 refused=0`; scoped `scaling_tests.blood` 7/7 with all 5 new tests
+  present and substantive (canonical wire order, idempotent shadow, app
+  isolation, oversize marker token, malformed drop, disconnect enumeration,
+  mixed-kind channel dispatch).
+- Binary: reviewer rebuild from exact head (2,406,464 B) sha256
+  `4e5ee5d327ce3f8b72e0f08a913bdda8edff2c70d096c1753202784d1fe00ead`
+  differs from writer `/tmp/opencode/instant-blood-roomsfan-27b613fe`
+  (2,487,616 B) sha256 `4d654f5eb0a87dc1145135cc419b8ba2061f0d8ae7a87822220db351f6359eb66`;
+  non-blocking (F3), server sources identical (test/docs-only delta), tree
+  gate green on rebuild.
+- Limitations retained and verified: channel/reconnect semantics; missed
+  `leave-room`/`disconnect` leaves stale shadow member until matching
+  envelope or restart (no persistence/TTL sweep); oversize presence reduction
+  documented; slice-1 reconnect test still passing. Slice-2 merge awaits
+  user approval (no merge performed).
+- Teardown clean: own PIDs gone, ports 8950/8951 free, own DBs dropped
+  `WITH (FORCE)`, no DBs outside `roomsreview` touched; diff patches + logs
+  in `/tmp/opencode/rooms-review-20270101/`.
