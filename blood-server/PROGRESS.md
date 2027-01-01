@@ -556,3 +556,17 @@ limit, and upload staging under `TMPDIR`.
   pending); admin perm-check fail-open observation, admin-tx missing WS
   `refresh-ok`, optional-admin-token divergence; auth mail delivery, route
   throttling, wrong/expired code mapping.
+
+### Composed 8c09e53b — test-only #28 composition gated 146/146 + isolation 68/68
+
+- `feat/blood-cel-compose` now at `8c09e53b` = `318cde48` + merged #28
+  `5107f952`; delta vs `318cde48` is only the 51-line bigint expiry regression
+  test in `migrations_compat_tests.blood` (no production change).
+- Owner gate fresh port 8955: 146/146 exit 0, integration + restart ok
+  (`/tmp/opencode/compose28-gate.log`), binary
+  `/tmp/opencode/instant-blood-compose28-8c09e53b`.
+- Isolation repeat 68/68 on `8c09e53b` (port 8932, DB dropped, pid killed);
+  zero cross-tenant violations; RSS peak 884.0 MiB / end 41.5 MiB; soft
+  ~16.8 MiB/conn setup cost still open under `feat/blood-session-rss` owner.
+- In flight: independent exact-head review + stock/live fixtures of `8c09e53b`;
+  bounded session-RSS remediation on `feat/blood-session-rss`.

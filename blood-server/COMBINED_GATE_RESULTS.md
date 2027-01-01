@@ -871,3 +871,35 @@ migrations + seeded app/token, port 8940):
   `transact.blood` and the #13 admin stream); dashboard routes (unowned; #27
   `43c9379c` approved, #13 contract alignment pending). No landing approval
   requested.
+
+### Composed candidate `8c09e53b` (318cde48 + #28 5107f952) — test-only composition gate 146/146 + isolation 68/68
+
+- Owner `compose28-5107f952-20270101-1634` merged `origin/feat/blood-auth-parity`
+  (`5107f952`) into `feat/blood-cel-compose` and pushed
+  `8c09e53b891d68c25a745f130142e7d349347e64` (HEAD == origin, worktree clean).
+  `git diff --stat 318cde48 8c09e53b` is exactly
+  `blood-server/migrations_compat_tests.blood | 51 +` — the verified
+  migrated-schema bigint-ms magic-code expiry regression test — with zero
+  production-code delta; `auth.blood` already byte-identical to `5107f952`.
+- Owner fresh gate `instant_blood_gate_compose28_{test,mig_test}` port 8955
+  (`/tmp/opencode/compose28-gate.log`): exit 0,
+  `listed=0 picked=146 executed=146 passed=146 failed=0 skipped=0 refused=0`,
+  integration + restart ok. Release binary
+  `/tmp/opencode/instant-blood-compose28-8c09e53b`. Both gate DBs dropped, port
+  8955 free.
+- Isolation fixture repeat (`iso-compose28-8c09e53b-20270101-1640`,
+  binary `/tmp/opencode/instant-blood-compose28-8c09e53b`, port 8932, DB
+  `instant_blood_gate_iso_comp28_1798821672946`): **68 passed / 0 failed / 68**
+  — results `/tmp/opencode/isolation-fixture/2027-01-01T16-41-12-results.json`,
+  log `compose28-8c09e53b-run.log`. Zero cross-tenant violations under load;
+  magic-code tenant suite 10/10; admin cap-framing probes 4/4; message flow
+  all PASS. RSS: boot 2.7 MiB → loadStart 863.9 MiB → peak 884.0 MiB →
+  cleanup 23.4 MiB (0.974 of peak returned) → end 41.5 MiB; hard bound PASS,
+  soft flag ~16.8 MiB/connection setup cost persists (covered by the bounded
+  `feat/blood-session-rss` slice). OBSERVE lines carried forward (upstream
+  admin perm-check fail-open baseline; admin tx no WS `refresh-ok`).
+  Teardown: server pid 733192 terminated, DB dropped, port 8932 free.
+- Pending at docs time: independent exact-head review + stock/live fixture
+  verification of `8c09e53b` (`review-compose28-8c09e53b-20270101-1640`,
+  running) and bounded session-RSS remediation
+  (`session-rss-20270101-1634`, running on `feat/blood-session-rss`).
