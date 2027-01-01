@@ -237,9 +237,9 @@ corrected #13/#14/#15 heads are launched from new worktrees against exact heads)
 | Parity docs | delegate `b409f1f6-...` (done) | `docs/blood-parity-inventory` `7e83dd8e` | open PR #19 | parity/gaps/coordination |
 | Dashboard contract | delegate `01db54f9-...` (done) | `docs/blood-dashboard-contract` `73f146a9` | open PR #21 | docs only; routes inventory |
 | CEL | orchestration | `feat/blood-cel-permissions` `4d8879d4` | branch, no PR | after #13/#14; deviations documented (no `ref`, rateLimit, matches, pushdown, rule_versions, `/dash`) |
-| Scaling | delegate `575c560b-...` | `feat/blood-scaling` `d37a2d85` | spec on TLS, slices pending | rebase on TLS/main; slice 2 rooms later |
-| Auth parity | delegate `7bd263ef-...` | `feat/blood-auth-parity` (empty) | pending | independent; OAuth/admin token/revocation residuals |
-| Streams | delegate `c1b33c8f-...` | `feat/blood-streams` (empty) | pending | independent |
+| Scaling | delegate `575c560b-...` (cancelled, spec-only `d37a2d85`) → fresh owner `18ac6cf4-...` | `feat/blood-scaling` `d37a2d85` | implementation slice 1 (NOTIFY refresh) in progress | rebase on TLS/main; slice 2 rooms later |
+| Auth parity | delegate `7bd263ef-...` (cancelled, empty) → fresh owner `75aee323-...` | `feat/blood-auth-parity` (empty) | magic-code slice in progress | independent; OAuth/admin token/revocation residuals |
+| Streams | delegate `c1b33c8f-...` (cancelled, empty) → fresh owner `9a3e0ece-...` | `feat/blood-streams` (empty) | `StreamStore` slice in progress | independent |
 | Rate limit | delegate `4211809e-...` (wiring; replaces failed `1b2e08fa-...`), first pass `958f4de5-...` | `feat/blood-rate-limit` (`09da085c` limiter, wiring in progress) | in progress | independent; gate needs `/ready` |
 | Cascades | delegate `748e8c59-...` (done); review `e8844bfc-...` tied to `6efd94aa` | `feat/blood-cascades` `6efd94aa` | open PR #20, approved with nits; review comment posted | independent; restore snapshot check |
 | Cascade recovery | delegate `57c2caa1-...` (backup/restore on-delete round-trip) | `feat/blood-cascade-recovery` (from `6efd94aa`) | in progress | **review `e8844bfc` stays tied to `6efd94aa`**; new head needs independent new-head review before merge |
