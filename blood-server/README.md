@@ -10,7 +10,7 @@ The unmodified `@instantdb/core` client can connect, write, query, and receive l
 - Refresh-token auth on `init`: app-scoped `$users` / `$userRefreshTokens` system-catalog triples, SHA-256 token hashes, and `init-ok.auth` payloads
 - Ephemeral rooms and presence: `join-room` / `join-room-ok`, `leave-room` / `leave-room-ok`, `set-presence` / `set-presence-ok`, `refresh-presence`, `patch-presence`, `client-broadcast` / `client-broadcast-ok`, and `server-broadcast`
 - Instant data model: triples, attributes, cardinality one/many, uniqueness
-- InstaQL: namespace queries, `where` equality, `$in` / `in`, `$not` / `$ne`, `$isNull`, comparisons, `$like` / `$ilike`, `and` / `or`, `order` (multi-key, `asc` / `desc`), `limit` / `first` / `last`, `offset`, `fields` projection, nested links
+- InstaQL: namespace queries, `where` equality, `$in` / `in`, `$not` / `$ne`, `$isNull`, comparisons, `$like` / `$ilike`, `and` / `or`, `order` (multi-key, `asc` / `desc`), `limit` / `first` / `last`, `offset`, `before` / `after` cursors, `fields` projection, nested links
 - Writes: `add-attr`, `add-triple`, `retract-triple`, `delete-entity`, `deep-merge-triple`, lookup refs
 - Live updates pushed to every subscribed session of the same app
 
@@ -130,11 +130,18 @@ The Postgres-backed sustained-load harness (8 warmup + 32 measured rounds, 12 go
 - Dashboard and admin HTTP API
 - Streams and sync tables (client-broadcast topics are supported within ephemeral rooms)
 - Schema migrations and indexing jobs
-- Cursors (`after` / `before`), aggregates
+- Aggregates (only `aggregate: "count"`, admin-only, in open PR #12; not merged)
 - Cascade `on-delete` beyond removing inbound ref triples
 - TLS (plain `ws://` only)
 - Multi-app isolation beyond the `app-id` on `init`
 - Clustering
+
+## Parity status
+
+What is done on `main`, what is only in an open PR or branch, and what is still
+missing is tracked per milestone in [`PARITY.md`](PARITY.md), with coordination
+tables and a gap matrix in [`PROGRESS.md`](PROGRESS.md). The "Not yet supported"
+list above describes `main` at `788e7963` unless it names an open PR.
 
 ## Attribution
 
