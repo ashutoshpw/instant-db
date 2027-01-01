@@ -57,6 +57,12 @@ Open PRs against `main` (not merged; never count as available):
 | #15 | `feat/blood-sync-tables@c7f57285` | Sync tables ops, admin sessions via `__admin-token` | `specs/phase3-sync-tables.md` |
 | #16 | `feat/blood-tls@7eebfa1b` | TLS listener on `SSL_PORT`, `integration/tls.mjs` | `specs/phase3-tls.md` |
 | #17 | `docs/blood-load-evidence@e65451a2` | Docs only: independent sustained-load evidence | `LOAD_EVIDENCE.md` |
+| #18 | `docs/blood-pr-review@606ebd41` | Docs only: phase 3 PR review and blockers | `reviews/phase3-pr-review.md` |
+| #19 | `docs/blood-parity-inventory@7e83dd8e` | Docs only: parity inventory, progress ledger | `PARITY.md` |
+| #20 | `feat/blood-cascades@6efd94aa` | `on-delete` cascades, ref-aware attr schema | `specs/instaql-tx.md` |
+| #21 | `docs/blood-dashboard-contract@73f146a9` | Docs only: dashboard route/client contract | `DASHBOARD_CONTRACT.md` |
+| #22 | `docs/blood-combined-gate@05d6216b` | Docs only: combined-head integrated gate plan | `GATE_PLAN.md` |
+| #23 | `docs/blood-schema-ops-spec@ce8050c4` | Docs only: schema ops + indexing contract | `specs/phase3-schema-ops.md` |
 
 Branches without a PR: `feat/blood-cel-permissions@4d8879d4` (pushed, no PR,
 tasks A–G plus local merges of #13/#14, queued on both merging);
@@ -78,9 +84,11 @@ tasks A–G plus local merges of #13/#14, queued on both merging);
 | Scaling (NOTIFY refresh) | `feat/blood-scaling` stacked on `feat/blood-tls` | `575c560b` | Active; rooms/presence cross-process fan-out is next task after slice 1 |
 | Auth parity (magic codes) | `feat/blood-auth-parity` from `main` | `7bd263ef` | Active; OAuth, admin tokens, revocation are queued after this slice |
 | Streams (`StreamStore`) | `feat/blood-streams` from `main` | `c1b33c8f` | Active |
-| Ops hardening (rate limits + `/ready`) | `feat/blood-rate-limit` from `main` | `958f4de5` | Active; owns `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` global default coordinated with #13/#14 fixes |
-| M2 cascades + ref-aware attrs | `feat/blood-cascades` (PR #20) | `748e8c59` (completed `6efd94aa`); independent gate 123/123 passed | Open PR #20; schema change and indexing jobs are queued after |
-| Combined-head gate plan | `docs/blood-combined-gate` from `main` | `661cad0c` | Active, docs only (`GATE_PLAN.md`) |
+| Ops hardening (rate limits + `/ready`) | `feat/blood-rate-limit` from `main` | `958f4de5` (limiter), `4211809e` (wiring; replaced failed `1b2e08fa`) | Active; owns `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` global default coordinated with #13/#14 fixes; limiter committed `09da085c` |
+| M2 cascades + ref-aware attrs | `feat/blood-cascades` (PR #20) | `748e8c59` (completed `6efd94aa`); independent gate 123/123 passed; review `e8844bfc` (`b657bea6`, approve with nits, tied to `6efd94aa`) | Open PR #20, approved with nits; independent review posted on PR |
+| Cascade backup/restore recovery | `feat/blood-cascade-recovery` from `6efd94aa` | `57c2caa1` | Active; backup/restore currently drops `onDelete`/`onDeleteReverse` (review nit); postgres round-trip regression required; any new head needs independent new-head re-review before merge |
+| Schema/indexing contract | `docs/blood-schema-ops-spec` (PR #23) from `main` | `62194093` (completed `ce8050c4`) | Open docs PR #23; implementation depends on contract + merged #13/#14 |
+| Combined-head gate plan | `docs/blood-combined-gate` (PR #22) from `main` | `661cad0c` (completed `2f4d9e2c`); orchestration reconcile `5526725a` | Open docs PR #22 (`GATE_PLAN.md`); §8 current state, §10 CEL tracking + owners |
 | CEL permissions | `feat/blood-cel-permissions@4d8879d4` | completed, no PR | Blocked on user merging PRs #13/#14 |
 | Dashboard contract inventory | `docs/blood-dashboard-contract` (PR #21) | `01db54f9` (completed `73f146a9`) | Open docs PR #21, read-only route/client contract doc while #13 is fixed |
 | Dashboard implementation | none | unowned | Wire parity only for now; `/dash/*` routes not started |
@@ -91,7 +99,7 @@ tasks A–G plus local merges of #13/#14, queued on both merging);
 | Milestone | On main | In open PR / branch | Still missing | Suggested next slice |
 |---|---|---|---|---|
 | M1 storage/backup/restore | complete as scoped (PR #2) | — | full migration chain, WAL, production triggers, backup workers, RDS clone, live upstream differential | hardening items belong with M7 |
-| M2 InstaQL/tx | options/`last`, cursors, tx modes, lookup refs, deep merge | count aggregate (#12, admin-only) | cascade `on-delete`, schema migrations, indexing jobs | cascade `on-delete`; then schema ops; then indexing jobs |
+| M2 InstaQL/tx | options/`last`, cursors, tx modes, lookup refs, deep merge | count aggregate (#12, admin-only); cascade `on-delete` + ref-aware attrs (#20, approved with nits) | cascade backup/restore recovery (in progress); schema ops (`update-attr`, soft-delete/restore-attr, required validation); indexing jobs (`IndexState`); contract PR #23 | finish cascade backup/restore round-trip; then schema ops; then indexing jobs |
 | M3 auth | refresh-token `init` (#5) | admin token verify (#13 HTTP, #15 `init`) | magic codes, signup, guests, OAuth, token management | auth parity slice on `feat/blood-auth-parity` (magic codes + guests + signup) |
 | M4 CEL rules | none (session `AuthContext` placeholder only) | `feat/blood-cel-permissions` branch, no PR (queued on #13/#14) | merged rules enforcement; `ref`, `rateLimit`, `matches`, rule-wheres pushdown, `rule_versions`, `/dash` rules, tx rule params | merge #13/#14, rebase CEL onto `main`, open PR |
 | M5 admin API/dashboard | none (`/health`, WS only) | `/admin/*` (#13, perm checks default-allow) | `/dash/*` routes, backup/restore HTTP surface, merged admin API | land #13 then add `/dash/*` backed by existing modules |
