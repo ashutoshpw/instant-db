@@ -240,8 +240,10 @@ corrected #13/#14/#15 heads are launched from new worktrees against exact heads)
 | Scaling | delegate `575c560b-...` | `feat/blood-scaling` `d37a2d85` | spec on TLS, slices pending | rebase on TLS/main; slice 2 rooms later |
 | Auth parity | delegate `7bd263ef-...` | `feat/blood-auth-parity` (empty) | pending | independent; OAuth/admin token/revocation residuals |
 | Streams | delegate `c1b33c8f-...` | `feat/blood-streams` (empty) | pending | independent |
-| Rate limit | delegate `1b2e08fa-...` (wiring), first pass `958f4de5-...` | `feat/blood-rate-limit` (uncommitted) | in progress | independent; gate needs `/ready` |
-| Cascades | delegate `748e8c59-...` (done); review `e8844bfc-...` | `feat/blood-cascades` `6efd94aa` | open PR #20, approved with nits | independent; restore snapshot check |
+| Rate limit | delegate `4211809e-...` (wiring; replaces failed `1b2e08fa-...`), first pass `958f4de5-...` | `feat/blood-rate-limit` (uncommitted) | in progress | independent; gate needs `/ready` |
+| Cascades | delegate `748e8c59-...` (done); review `e8844bfc-...` tied to `6efd94aa` | `feat/blood-cascades` `6efd94aa` | open PR #20, approved with nits | independent; restore snapshot check |
+| Cascade recovery | delegate `57c2caa1-...` (backup/restore on-delete round-trip) | `feat/blood-cascade-recovery` (from `6efd94aa`) | in progress | **review `e8844bfc` stays tied to `6efd94aa`**; new head needs independent new-head review before merge |
+| Schema/indexing contract | delegate `62194093-...` (docs-only contract slice) | `docs/blood-schema-ops-spec` (from `788e7963`) | in progress | non-overlapping docs slice; implementation depends on contract + merged #13/#14 (attr lifecycle/soft-delete) |
 | Gate plan | delegate `661cad0c-...` (done) | `docs/blood-combined-gate` | this doc | none |
 | Integrated testing | orchestrator | integration from main | not started | after all above + #13/#14/#15 fixes |
 | Dashboard/isolation | orchestrator | — | gap/to verify | wire parity only; `/dash/*` out of gate; verify multi-app isolation all surfaces |
