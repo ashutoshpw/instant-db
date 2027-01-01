@@ -956,7 +956,10 @@ priv fn admin_run_perms_transact(mut s: Storage, app_id: str, steps: std.json.Va
         .None => AppDb.new(app_id.clone()),
     }
     let next = before.clone()
-    let _local_id = apply_tx_steps(mut next, steps, admin_now_millis()) catch {
+    let internal_steps = stock_tx_steps_to_internal(next.clone(), steps) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let _local_id = apply_tx_steps(mut next, internal_steps, admin_now_millis()) catch {
         e => return .Bad { message: model_error_message(e) }
     }
     let plan = TransactionPlan.between(before.clone(), next.clone())
@@ -1062,7 +1065,10 @@ priv fn admin_run_transact(mut s: Storage, app_id: str, steps: std.json.Value) -
         .None => return .Invalid,
     }
     let next = before.clone()
-    let _local_id = apply_tx_steps(mut next, steps, admin_now_millis()) catch {
+    let internal_steps = stock_tx_steps_to_internal(next.clone(), steps) catch {
+        e => return .Bad { message: model_error_message(e) }
+    }
+    let _local_id = apply_tx_steps(mut next, internal_steps, admin_now_millis()) catch {
         e => return .Bad { message: model_error_message(e) }
     }
     let plan = TransactionPlan.between(before, next.clone())
