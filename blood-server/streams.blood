@@ -66,7 +66,7 @@ pub struct StreamReader {
     pub cursor: i64,
     pub event_id: str,
     pub max_inflight: i64,
-    pub pending: i64,
+    pub finished: bool,
 }
 
 pub struct StreamStore {
@@ -92,6 +92,12 @@ pub struct StreamReadBatch {
     pub done: bool,
     pub abort_reason: str,
     pub has_abort_reason: bool,
+}
+
+pub struct StreamDelivery {
+    pub session_id: str,
+    pub event_id: str,
+    pub batch: StreamReadBatch,
 }
 
 pub fn StreamStore.new(backend: str, path: str) -> StreamStore {
@@ -246,6 +252,24 @@ fn parse_meta(v: std.json.Value) -> StreamMeta {
     }
 }
 
+fn reader_json(r: StreamReader) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"reader-id\":")
+    out.push_str(json_str(r.reader_id.clone()))
+    out.push_str(",\"stream-id\":")
+    out.push_str(json_str(r.stream_id.clone()))
+    out.push_str(",\"session-id\":")
+    out.push_str(json_str(r.session_id.clone()))
+    out.push_str(",\"event-id\":")
+    out.push_str(json_str(r.event_id.clone()))
+    out.push_str(",\"cursor\":")
+    out.push_str(std.text.show(r.cursor))
+    out.push_str(",\"finished\":")
+    out.push_str(if r.finished { "true" } else { "false" })
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
 pub fn StreamStore.save(s: StreamStore) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let dir = streams_dir(s.path.clone())
     if s.backend != "file" {
@@ -253,34 +277,59 @@ pub fn StreamStore.save(s: StreamStore) needs { std.sys.Env, std.sys.Fs } fails 
     }
     std.sys.Fs.make_dir_all(dir.clone())?
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"streams\":[")
-    let keys = s.streams.keys()
-    let first = true
-    for key in keys {
-        let m = match s.streams.lookup(key) {
+    out.push_str("{\"next\":")
+    out.push_str(std.text.show(s.next_reader))
+    out.push_str(",\"readers\":[")
+    let rkeys = s.readers.keys()
+    let k: u64 = 0
+    let remitted: u64 = 0
+    while k < rkeys.len() {
+        let r = match s.readers.lookup(rkeys[k].clone()) {
             .Some(found) => found
-            .None => continue
+            .None => { k += 1; continue }
         }
-        if !first {
+        if remitted > 0 {
             out.push_byte(0x2c)
         }
-        first = false
+        remitted += 1
+        out.push_str(reader_json(r.clone()))
+        k += 1
+    }
+    out.push_str("],\"streams\":[")
+    let keys = s.streams.keys()
+    let i: u64 = 0
+    let emitted: u64 = 0
+    while i < keys.len() {
+        let m = match s.streams.lookup(keys[i].clone()) {
+            .Some(found) => found
+            .None => { i += 1; continue }
+        }
+        if emitted > 0 {
+            out.push_byte(0x2c)
+        }
+        emitted += 1
         out.push_str(StreamStore.meta_json(m.clone()))
         let cdir = std.path.join(dir.clone(), safe_component(m.stream_id.clone()))
         std.sys.Fs.make_dir_all(cdir)?
-        let i: u64 = 0
-        while i < m.chunks.len() {
-            let c = m.chunks[i].clone()
+        let j: u64 = 0
+        while j < m.chunks.len() {
+            let c = m.chunks[j].clone()
             let p = chunk_file(dir.clone(), m.stream_id.clone(), c.offset)
             std.sys.Fs.write_atomic(p, std.bytes.of_str(c.data.clone()))?
-            i += 1
+            j += 1
         }
+        i += 1
     }
     out.push_str("]}")
     std.sys.Fs.write_atomic(store_file(dir.clone()), std.bytes.of_str(out.to_str() ?? "{}"))?
 }
 
 pub fn StreamStore.load(backend: str, path: str) -> StreamStore needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    // Memory-backed stores are ephemeral and ignore persistence in both
+    // directions, matching save.
+    if backend == "memory" {
+        return StreamStore.new(backend.clone(), path)
+    }
     let s = StreamStore.new(backend.clone(), path)
     let dir = streams_dir(s.path.clone())
     let file = store_file(dir.clone())
@@ -327,15 +376,47 @@ pub fn StreamStore.load(backend: str, path: str) -> StreamStore needs { std.sys.
                 abort_reason: meta.abort_reason.clone(),
                 has_abort_reason: meta.has_abort_reason,
             }
-            s.by_client.insert(loaded.client_id.clone(), loaded.stream_id.clone())
+            s.by_client.insert(stream_scoped_key(loaded.app_id.clone(), loaded.client_id.clone()), loaded.stream_id.clone())
             s.streams.insert(loaded.stream_id.clone(), loaded)
         } else {
-            s.by_client.insert(meta.client_id.clone(), meta.stream_id.clone())
+            s.by_client.insert(stream_scoped_key(meta.app_id.clone(), meta.client_id.clone()), meta.stream_id.clone())
             s.streams.insert(meta.stream_id.clone(), meta)
         }
         i += 1
     }
-    s
+    // Restore the id counter so new streams and readers cannot collide with
+    // ids that were persisted before the reload.
+    let next_v = json_get(parsed, "next") ?? std.json.Value.Null
+    let reader_list = json_get(parsed, "readers") ?? std.json.Value.Null
+    if reader_list.is_array() {
+        let k: u64 = 0
+        while k < reader_list.len() {
+            let item = reader_list.at(k) catch { _ => std.json.Value.Null }
+            let rid = json_str_field(item.clone(), "reader-id") ?? ""
+            let sid = json_str_field(item.clone(), "stream-id") ?? ""
+            if rid.len() > 0 && sid.len() > 0 {
+                let reader = StreamReader {
+                    reader_id: rid.clone(),
+                    stream_id: sid.clone(),
+                    session_id: json_str_field(item.clone(), "session-id") ?? "",
+                    cursor: (json_get(item.clone(), "cursor") ?? std.json.Value.Null).as_i64() ?? 0,
+                    event_id: json_str_field(item.clone(), "event-id") ?? "",
+                    max_inflight: STREAM_READ_MAX_CHUNKS,
+                    finished: json_bool_field(item.clone(), "finished", false),
+                }
+                s.readers.insert(rid, reader)
+            }
+            k += 1
+        }
+    }
+    StreamStore {
+        backend: s.backend.clone(),
+        path: s.path.clone(),
+        streams: s.streams,
+        by_client: s.by_client,
+        readers: s.readers,
+        next_reader: next_v.as_i64() ?? 0,
+    }
 }
 
 priv fn stream_scoped_key(app_id: str, id: str) -> str {
@@ -425,32 +506,23 @@ pub fn StreamStore.append(mut s: StreamStore, app_id: str, stream_id: str, sessi
     if meta.writer_session.len() > 0 && meta.writer_session != session_id {
         fail .WriterConflict
     }
-    if offset < 0 || offset > meta.total_offset {
-        if offset == 0 || offset < meta.total_offset {
-            fail .DuplicateAppend
-        }
+    // Offsets count flushed characters. Behind the flushed cursor is a
+    // duplicate delivery, ahead of it is an out-of-order gap, negative is
+    // simply invalid.
+    if offset < 0 {
         fail .InvalidOffset
     }
-    if offset < meta.total_offset || offset == meta.total_offset && chunks.len() == 0 && !done {
-        if offset < meta.total_offset {
-            fail .OutOfOrderAppend
-        }
+    if offset < meta.total_offset {
+        fail .DuplicateAppend
     }
-    if meta.total_offset > 0 {
-        let last = meta.chunks[meta.chunks.len() - 1].clone()
-        if offset < 0 {
-            fail .InvalidOffset
-        }
-        if offset < last.offset + 1 {
-            fail .OutOfOrderAppend
-        }
+    if offset > meta.total_offset {
+        fail .OutOfOrderAppend
     }
-    let added = chunks.len().to_i64()
-    if meta.chunks.len().to_i64() + added > STREAM_MAX_CHUNKS {
+    if meta.chunks.len().to_i64() + chunks.len().to_i64() > STREAM_MAX_CHUNKS {
         fail .TooManyChunks
     }
     let new_chunks = meta.chunks.clone()
-    let cursor = if offset > 0 { offset } else { meta.total_offset }
+    let run = offset
     let i: u64 = 0
     while i < chunks.len() {
         let c = chunks[i].clone()
@@ -458,38 +530,14 @@ pub fn StreamStore.append(mut s: StreamStore, app_id: str, stream_id: str, sessi
             fail .ChunkTooLarge
         }
         new_chunks.push(StreamChunk {
-            offset: cursor + i.to_i64(),
+            offset: run,
             data: c.data.clone(),
             done: false,
             abort_reason: "",
             has_abort_reason: false,
         })
+        run += c.data.len().to_i64()
         i += 1
-    }
-    let end_offset = cursor + added
-    let flagged = new_chunks.len() > 0
-    let final_chunks = if flagged {
-        let updated: Vec<StreamChunk> = []
-        let j: u64 = 0
-        while j < new_chunks.len() {
-            let c = new_chunks[j].clone()
-            let is_last = j == new_chunks.len() - 1
-            if is_last {
-                updated.push(StreamChunk {
-                    offset: c.offset,
-                    data: c.data.clone(),
-                    done: done,
-                    abort_reason: abort_reason.clone() ?? "",
-                    has_abort_reason: abort_reason.is_some(),
-                })
-            } else {
-                updated.push(c)
-            }
-            j += 1
-        }
-        updated
-    } else {
-        new_chunks
     }
     let updated = StreamMeta {
         stream_id: meta.stream_id.clone(),
@@ -498,8 +546,8 @@ pub fn StreamStore.append(mut s: StreamStore, app_id: str, stream_id: str, sessi
         reconnect_token: meta.reconnect_token.clone(),
         rule_params: meta.rule_params.clone(),
         writer_session: session_id.clone(),
-        chunks: final_chunks,
-        total_offset: if done { end_offset } else { meta.total_offset + added },
+        chunks: new_chunks,
+        total_offset: run,
         done: done,
         abort_reason: abort_reason.clone() ?? "",
         has_abort_reason: abort_reason.is_some() || meta.has_abort_reason,
@@ -595,7 +643,7 @@ pub fn StreamStore.subscribe(mut s: StreamStore, app_id: str, session_id: str, s
         cursor: clamped,
         event_id: event_id.clone(),
         max_inflight: STREAM_READ_MAX_CHUNKS,
-        pending: 0,
+        finished: false,
     }
     s.readers.insert(rid, reader.clone())
     reader
@@ -608,29 +656,160 @@ pub fn StreamStore.unsubscribe(mut s: StreamStore, reader_id: str) -> bool {
     }
 }
 
+// Removes a reader owned by the session, matched by the subscribe event id
+// the client sends back on unsubscribe-stream.
+pub fn StreamStore.unsubscribe_by_event(mut s: StreamStore, session_id: str, event_id: str) -> bool {
+    let keys = s.readers.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let remove = match s.readers.lookup(key.clone()) {
+            .Some(found) => found.session_id == session_id && found.event_id == event_id
+            .None => false,
+        }
+        if remove {
+            s.readers.remove(key)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 pub fn StreamStore.reader_batch(r: StreamReader, meta: StreamMeta) -> StreamReadBatch {
     let cursor = r.cursor
     let out: Vec<StreamChunk> = []
     let i: u64 = 0
     while i < meta.chunks.len() {
         let c = meta.chunks[i].clone()
-        if c.offset >= cursor {
-            if out.len().to_i64() >= STREAM_READ_MAX_CHUNKS {
+        let end = c.offset + c.data.len().to_i64()
+        // Deliver every chunk that still holds unread characters. A reader
+        // resuming mid-chunk receives that whole chunk from its start; the
+        // client discards the overlap against its own seen offset.
+        if end > cursor {
+            if out.len().to_i64() >= r.max_inflight {
                 break
             }
             out.push(c)
         }
         i += 1
     }
+    let start = if out.len() > 0 { out[0].offset } else { meta.total_offset }
     StreamReadBatch {
         stream_id: meta.stream_id.clone(),
         client_id: meta.client_id.clone(),
         chunks: out,
-        offset: cursor,
+        offset: start,
         done: meta.done,
         abort_reason: meta.abort_reason.clone(),
         has_abort_reason: meta.has_abort_reason,
     }
+}
+
+// Builds the next batch for a stored reader and advances its cursor over the
+// delivered chunks, so repeated polls make progress instead of resending the
+// same window.
+pub fn StreamStore.poll_reader(mut s: StreamStore, reader_id: str) -> StreamReadBatch fails { StreamError } {
+    let r = match s.readers.lookup(reader_id.clone()) {
+        .Some(found) => found
+        .None => fail .MissingStream
+    }
+    let meta = match s.streams.lookup(r.stream_id.clone()) {
+        .Some(found) => found
+        .None => fail .MissingStream
+    }
+    let batch = StreamStore.reader_batch(r.clone(), meta.clone())
+    if batch.chunks.len() > 0 {
+        let last = batch.chunks[batch.chunks.len() - 1].clone()
+        let updated = StreamReader {
+            reader_id: r.reader_id.clone(),
+            stream_id: r.stream_id.clone(),
+            session_id: r.session_id.clone(),
+            cursor: last.offset + last.data.len().to_i64(),
+            event_id: r.event_id.clone(),
+            max_inflight: r.max_inflight,
+            finished: r.finished,
+        }
+        s.readers.insert(reader_id.clone(), updated)
+    }
+    batch
+}
+
+// Polls every reader subscribed to a stream, advancing cursors. Readers whose
+// window is empty and whose stream is not done are omitted so the protocol
+// layer stays quiet; undelivered chunks stay behind the cursor and are
+// re-batched on the next poll. A terminal batch (done or abort with no new
+// data) is delivered exactly once, then the reader is flagged finished.
+pub fn StreamStore.poll_stream(mut s: StreamStore, stream_id: str) -> Vec<StreamDelivery> {
+    let out: Vec<StreamDelivery> = []
+    let keys = s.readers.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let matches = match s.readers.lookup(key.clone()) {
+            .Some(found) => found.stream_id == stream_id
+            .None => false,
+        }
+        if matches {
+            let r = match s.readers.lookup(key.clone()) {
+                .Some(found) => found
+                .None => { i += 1; continue }
+            }
+            // Terminal batches are delivered exactly once; the reader is
+            // flagged so later polls stay quiet.
+            if r.finished {
+                i += 1
+                continue
+            }
+            let batch = match s.streams.lookup(r.stream_id.clone()) {
+                .Some(found) => StreamStore.reader_batch(r.clone(), found.clone())
+                .None => StreamReadBatch {
+                    stream_id: r.stream_id.clone(),
+                    client_id: "".clone(),
+                    chunks: [],
+                    offset: r.cursor,
+                    done: false,
+                    abort_reason: "".clone(),
+                    has_abort_reason: false,
+                }
+            }
+            if batch.chunks.len() > 0 {
+                let last = batch.chunks[batch.chunks.len() - 1].clone()
+                let updated = StreamReader {
+                    reader_id: r.reader_id.clone(),
+                    stream_id: r.stream_id.clone(),
+                    session_id: r.session_id.clone(),
+                    cursor: last.offset + last.data.len().to_i64(),
+                    event_id: r.event_id.clone(),
+                    max_inflight: r.max_inflight,
+                    finished: r.finished,
+                }
+                s.readers.insert(key.clone(), updated)
+            }
+            let terminal = batch.chunks.len() == 0 && (batch.done || batch.has_abort_reason)
+            if batch.chunks.len() > 0 || terminal {
+                if terminal {
+                    let updated = StreamReader {
+                        reader_id: r.reader_id.clone(),
+                        stream_id: r.stream_id.clone(),
+                        session_id: r.session_id.clone(),
+                        cursor: r.cursor,
+                        event_id: r.event_id.clone(),
+                        max_inflight: r.max_inflight,
+                        finished: true,
+                    }
+                    s.readers.insert(key.clone(), updated)
+                }
+                out.push(StreamDelivery {
+                    session_id: r.session_id.clone(),
+                    event_id: r.event_id.clone(),
+                    batch: batch,
+                })
+            }
+        }
+        i += 1
+    }
+    out
 }
 
 pub fn StreamStore.disconnect(mut s: StreamStore, session_id: str) {
