@@ -662,6 +662,21 @@ exactly the expected `a53bf5e457806b65c5a0d16abf7fd89b821145f9`.
     8940/8946 free, no `/tmp/orgfix_bootstrap_*` or orgfix temp SQL files,
     other lanes' DBs and ports untouched.
 
+## Auth slice 1 — magic-code email seam, redaction, consume parity (done, `feat/blood-auth-lifecycle`)
+
+- `auth.blood` adds the injectable `MagicCodeMail` email-delivery service (specs/auth.md §2): production default `MagicCodeMail.LogOnly` (no network I/O, redacted notice, failed send), deterministic in-memory `MagicCodeMail.Memory` fake with `MagicCodeMail.MemoryControl` for tests. `send_magic_code` renders the upstream default email (explicit default sender constants, app title, friendly expiry from `MAGIC_CODE_EXPIRY_MINUTES`) and delivers through the service.
+- `/admin/send_magic_code` now creates + delivers and returns the upstream runtime send shape `{"sent":true}` — deliberately deviating from upstream admin `{:code code}` so codes never leave the server over HTTP; failures keep the stored code and return a static 500. `/admin/magic_code` keeps upstream admin parity (`{"code": ...}`).
+- `consume_magic_code` fixed to upstream delete-on-attempt order (previously the expiry filter sat inside the match, so expired codes were never deleted); expired codes are rejected and consumed in one statement, wrong codes/emails burn nothing.
+- Tests (`auth_tests.blood`): send→fake→verify round trip with response/Log redaction assertions, wrong-email and cross-app attempts burning nothing, expired-code rejection/consumption, hash-only at rest, and pure layer determinism/redaction tests.
+- Not implemented (blocked): per-`(app-id,email)` send/verify throttling needs the rate-limit integration prerequisite (`1a93fcb4`, #24); runtime `/runtime/auth/*` route parity, guest signup, and OAuth remain pending.
+
+## Auth slice 1 follow-up — real local delivery via `MagicCodeMail.Spool` (done, `feat/blood-auth-lifecycle-delivery`, 2027-01-01)
+
+- Supersedes slice 1's `MagicCodeMail.LogOnly` default: the production default is now `MagicCodeMail.Spool`, a real local delivery path. Delivery means the fully rendered email is written atomically (`std.sys.Fs.write_atomic`: temp file + one rename, no partial reads) as an RFC-822-style message file (`From`/`To`/`Subject`/`X-Instant-App-Id`/`X-Instant-Delivered-At-Ns`/`Content-Type` headers + HTML body) into `BLOOD_MAGIC_MAIL_DIR` when set, otherwise `$TMPDIR/instant-magic-mail-outbox` (same TMPDIR fallback as `restore_upload_dir`). `send_magic_code` returns 200 `{"sent":true}` only when the message file is in place; a failed write keeps the stored code and returns the static 500. No external network or mail server is involved. File names carry `<unix-nanos>-<uuid>-<12-hex of sha256(recipient)>.eml`: neither the recipient address nor the code ever reaches a log line, filename, or HTTP response (success/failure stderr notices are redacted).
+- `MagicCodeMail.LogOnly` stays as the explicit no-delivery opt-out; `MagicCodeMail.Memory` is unchanged for tests. This restores stock `@instantdb/admin` client parity for `db.auth.sendMagicCode` (previously a documented 500-vs-`{hasCode}` delta against the 66360a5f baseline).
+- Tests (`auth_tests.blood`): hermetic Spool unit test (in-memory FS + test env/clock/random/captured stderr: message contents, redacted filenames and notices, second-delivery uniqueness, blocked-outbox failure path) and a postgres end-to-end test (send route under the production default layer delivers exactly one message whose rendered code round-trips through `verify_magic_code`, while neither HTTP response carries the code).
+- Not changed: stock harness/reference expectations (`compare-magic.mjs` row 13 must pass unmodified), throttling blockers, runtime route parity.
+
 ## Queued follow-up pieces
 
 - **Org dashboard routes** (unblocked by the org schema slice): build the

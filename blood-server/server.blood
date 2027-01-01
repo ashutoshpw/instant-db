@@ -158,7 +158,7 @@ priv fn admin_body_ready(mut conns: Vec<Conn>, idx: u64, head: str, text: str, s
     Option.Some(content_len)
 }
 
-pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, MagicCodeMail } fails { std.sys.IoError, std.os.Errno } {
     // Postgres is the default runtime. Tests and deliberate local demos can opt
     // out explicitly; an accidentally missing URL is a startup error rather
     // than silently losing data in an in-memory process.
@@ -256,7 +256,7 @@ priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns:
     }
 }
 
-priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random, MagicCodeMail } fails { std.sys.IoError, std.os.Errno } {
     let idx = find_conn(conns, ev.token.raw)
     if idx >= conns.len() { return }
     if ev.readable || ev.hangup || ev.error {
@@ -276,7 +276,7 @@ priv fn find_conn(conns: Vec<Conn>, token: u64) -> u64 {
     conns.len()
 }
 
-priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random, MagicCodeMail } fails { std.sys.IoError, std.os.Errno } {
     // Bounded inbound accumulation (specs/ops-hardening.md): a pre-upgrade
     // connection whose head never completes within max_body + HTTP_HEAD_MAX
     // is rejected with 413 without reading further, and every recv pulls at
@@ -341,7 +341,7 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
     }
 }
 
-priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, MagicCodeMail } fails { std.sys.IoError } {
     // Binary-safe head split: upload bodies are arbitrary bytes, so the
     // buffered request is never decoded as UTF-8 wholesale. Only the head
     // (always ASCII for our routes) is converted to text.
@@ -1027,6 +1027,12 @@ priv fn admin_code_json(code: str) -> HttpResponse {
     HttpResponse { status: 200, body: out.to_str() ?? "{}" }
 }
 
+// Code-free send response, matching upstream runtime send-magic-code-post
+// (response/ok {:sent true}).
+priv fn admin_sent_json() -> HttpResponse {
+    HttpResponse { status: 200, body: "{\"sent\":true}".clone() }
+}
+
 priv fn discard_storage_opt(move storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
     match move storage {
         .Some(s) => Storage.close(move s),
@@ -1066,7 +1072,7 @@ priv fn admin_token_authorized(mut storage: Storage, app_id: str, token: str) ->
 // HTTP dispatch for Blood admin routes. Mirrors upstream admin/routes.clj
 // magic-code endpoints: app-id header (or app_id query param), bearer admin
 // token, JSON bodies, and JSON responses with application/json content type.
-pub fn handle_http_route(mut storage: Option<Storage>, method: str, path: str, authorization: Option<str>, app_id_header: Option<str>, app_id_query: Option<str>, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn handle_http_route(mut storage: Option<Storage>, method: str, path: str, authorization: Option<str>, app_id_header: Option<str>, app_id_query: Option<str>, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random, MagicCodeMail } {
     let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
         .None => return admin_error(500, "admin routes require postgres storage"),
         .Some(s) => s,
@@ -1077,7 +1083,7 @@ pub fn handle_http_route(mut storage: Option<Storage>, method: str, path: str, a
     resp
 }
 
-pub fn handle_http_route_with_storage(mut s: Storage, method: str, path: str, authorization: Option<str>, app_id_header: Option<str>, app_id_query: Option<str>, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn handle_http_route_with_storage(mut s: Storage, method: str, path: str, authorization: Option<str>, app_id_header: Option<str>, app_id_query: Option<str>, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random, MagicCodeMail } {
     if method != "POST" { return admin_error(404, "not found") }
     if !(path == "/admin/magic_code" || path == "/admin/send_magic_code" || path == "/admin/verify_magic_code") {
         return admin_error(404, "not found")
@@ -1113,12 +1119,29 @@ pub fn handle_http_route_with_storage(mut s: Storage, method: str, path: str, au
     }
     let email = std.text.trim(email_raw)
     if !valid_email(email.clone()) { return admin_error(400, "invalid email") }
-    if path == "/admin/magic_code" || path == "/admin/send_magic_code" {
+    if path == "/admin/magic_code" {
+        // Upstream admin magic-code-post: create without delivering, and
+        // return the plaintext code to the admin console once.
         let code = match create_magic_code(mut s, app_id.clone(), email.clone()) {
             .Some(c) => c,
             .None => return admin_error(500, "failed to create magic code"),
         }
         return admin_code_json(code)
+    }
+    if path == "/admin/send_magic_code" {
+        // Upstream magic-code-auth/send!: create the one-time code and hand
+        // the rendered email to the injectable MagicCodeMail service. Blood
+        // deliberately deviates from upstream's admin {:code code} response
+        // and returns the upstream runtime send shape {"sent":true}: the
+        // plaintext code must never leave the server over HTTP (specs/auth.md
+        // redaction requirement). A failed delivery keeps the stored code but
+        // reports a static 500 message (upstream throws on send failure);
+        // neither the message nor any other response carries the code or the
+        // recipient address.
+        if !send_magic_code(mut s, app_id.clone(), email.clone()) {
+            return admin_error(500, "failed to send magic code")
+        }
+        return admin_sent_json()
     }
     // verify_magic_code
     let code_raw = match json_str_field(parsed, "code") {
