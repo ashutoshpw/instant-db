@@ -469,8 +469,68 @@ limit, and upload staging under `TMPDIR`.
   upstream-migrated test databases using environment overrides. Main's baseline
   is 54/54 tests plus live and restart integration against a fresh database.
 
+## Org schema slice (done in 60f77513, 2027-01-01)
+
+- `storage_schema.blood` mirrors upstream `79_add_orgs` / `80_org-invites` in
+  both bootstrap paths: fresh DDL creates `orgs`, `org_members`,
+  `org_member_invites` (after `instant_users`, before `apps`), makes
+  `apps.creator_id` nullable, adds `apps.org_id uuid REFERENCES orgs(id)` with
+  `apps_org_id_idx`, and creates `update_updated_at_trigger` on
+  `orgs`/`org_members`; the fill branch adds the same relations idempotently to
+  pre-org Blood databases. A new `orgs_ready` readiness flag (separate from
+  `base_ready`, so pre-org databases upgrade in place instead of being
+  refused) checks table shapes: orgs tolerates the extra upstream 82 billing
+  columns (required-column presence, not exact count); org_members and
+  org_member_invites use exact column counts, plus pk/unique/FK-cascade/
+  trigger/index checks and nullable `apps.creator_id`. Incompatible existing
+  org relations refuse the bootstrap like other relations.
+- Deferred on purpose (documented in `storage_schema.blood`): 82
+  subscriptions/billing (Blood has no `instant_subscriptions` and none is
+  invented), 86 last-owner triggers, 89 `requires_creator_or_org` check
+  (exclusivity enforced in restore/org-app helpers), 123 `app_restore_jobs`
+  org FK, and 17 `app_members`/`app_member_invites` (teams; the org/authz
+  slice resolves app roles via `apps.creator_id` + `org_members` only).
+- `orgs.blood` adds the storage layer: create/get/rename/delete orgs, member
+  CRUD with role validation (`owner`/`admin`/`member`/`collaborator`,
+  duplicate membership → Constraint), invite upsert by
+  `(org_id, invitee_email)` keeping the invite id and resetting
+  `status='pending'`/`sent_at`/role (mirrors upstream `member_invites.clj`),
+  `create_org_app` (NULL creator, org pre-checked, NotFound when missing),
+  `get_app_owner`, and `get_memberships_for_user` feeding
+  `authz.Membership`. `delete_org` relies on member/invite cascades; the
+  database refuses deleting an org that still has apps (upstream 79: "No
+  cascade on apps when the org is deleted").
+- `restore.blood` drops the obsolete `UnsupportedOrg` guard: exactly one of
+  `creator_id`/`org_id` with upstream messages ("Provide either a creator-id
+  or an org-id, not both."), org restores require an existing org, insert the
+  app with NULL creator + `org_id`, and `app_restore_jobs` rows carry the
+  given `org_id` with NULL creator (upstream dash parity).
+- Tests: `orgs_tests.blood` (fresh-bootstrap schema shape incl. FK cascades,
+  uniques, triggers, `apps_org_id_idx`, nullable `apps.creator_id`; storage
+  round-trip incl. title bounds, rename `updated_at` bump, duplicate member,
+  invite upsert, org-with-app delete refusal); `authz_tests.blood` grounds
+  `resolve_app_role` on real `org_members` rows (owner/admin rank 2 allows
+  org-app delete, member rank 0 denied, collaborator rank 1);
+  `migrations_compat_tests.blood` verifies the same storage works on the
+  fully upstream-migrated schema (89 check satisfied with NULL creator, 86
+  triggers tolerated); `restore_tests.blood` covers org-owned restore and
+  job persistence.
+- Verification: full gate `picked=154 executed=154 passed=154 failed=0
+  skipped=0 refused=0` plus release build, live integration and
+  restart-persistence integration (port 8950, gate DBs
+  `instant_blood_gate_orgschema_*`); the five new `@tag("postgres")` tests
+  also pass `--engine native`. Gate DBs are torn down after the run.
+
 ## Queued follow-up pieces
 
+- **Org dashboard routes** (unblocked by the org schema slice): build the
+  dashboard org routes on `orgs.blood` — org CRUD behind `decide_*` authz,
+  member listing/add/remove, invite create/accept, and org-scoped app
+  create/list/delete using `create_org_app`/`get_app_owner` +
+  `get_memberships_for_user`. Open items inherited from the deferrals: no
+  last-owner protection in Blood-bootstrapped databases (86 triggers only
+  exist on upstream-migrated ones), no `requires_creator_or_org` DB check
+  (helpers must keep creator/org exclusivity), and no subscriptions/billing.
 - [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch
   `blood-server/transact.blood`. On `main`, a client lookup-ref create fails with
   `storage error: StorageError.Codec { message: invalid uuid length }`, and a
