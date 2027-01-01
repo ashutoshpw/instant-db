@@ -2613,12 +2613,51 @@ migrations + seeded app/token, port 8940):
      `instant_blood_gate_slice5a_*`) after `711c1dff` completes or independently
      on 8966 — no port collision. 8962–8965 remain verifier-owned until its
      teardown.
-- **Status:** slice 5a writer **not yet dispatched** (only after compose-compat
-  independent acceptance `711c1dff` verdict, per gating order); owner
-  recommendation: new implementation delegate on branch
+- **Status:** slice 5a writer dispatched 20:52 UTC per 20:49 supervisor
+  guidance (see 20:53 section below); owner `79a4a0a2` on branch
   `feat/blood-schema-ops-slice5a-index-jobs` based at `7d339e08`, worktree
   `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-schema-ops-slice5a-index-jobs`.
 - **Compose-compat verifier `711c1dff` progress (20:47 UTC):** read-only audits
   written (`ancestry-audit.txt`, `merge-delta-audit.txt`, `progress-audit.txt`,
   `scope-audit.txt`), release binary rebuilt (2,944,256 B, `binary-sha.txt`);
   suites 1–5 in flight; no summary yet.
+
+### 20:53 UTC — supervisor checkpoint 20:49 ACK; slice 5a writer `79a4a0a2` dispatched in parallel (port 8966); compose-compat isolation reruns + socket-ownership observer
+
+- ACKed 20:49 UTC supervisor checkpoint (prior ledger `b9516a3c`, pushed to
+  origin, clean). No user decision needed; healthy streak 0.
+- **Slice 5a writer dispatched `79a4a0a2-fe3f-4585-81d6-2f0910b3532f`**
+  (implementation, async, target `opencode/aistack/coding-go`) under 20:49
+  guidance: **no technical or capacity dependency on compose-compat acceptance**
+  — base `7d339e08` (slice chain, linear, independent of `848a6c15`) and port
+  8966 + DBs `instant_blood_gate_slice5a_{test,mig_test}` are disjoint from
+  verifier `711c1dff`'s 8962–8965 / `instant_blood_gate_compatverify_*`.
+  Worktree `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-schema-ops-slice5a-index-jobs`
+  created at `7d339e08` (clean); evidence dir
+  `/tmp/opencode/schemaops-slice5a-20270101/`. Brief: scoping §1.1 5a-only
+  additive job machinery (model/tx/storage schema/plan/backfill/null-triple
+  filtering/readiness gate), 4 in-memory + 1 PG acceptance tests, focused
+  in-memory + focused PG + repo-wide native sweep (expect 66/66) + full gate
+  (expect 170/170 + live + restart), binary size+sha256, push branch (no PR),
+  explicit `query_tests.blood`/`live.mjs` untouched statement, exact-PID-only
+  cleanup, own DBs only. Slices 5b–8 remain unowned (linear `5a→5b→6→7→8`).
+- **Compose-compat verifier `711c1dff` in flight; `848a6c15` NOT accepted.**
+  Isolation anomaly under unchanged investigation (no thresholds changed):
+  run 1 `2027-01-01T20-47-53` 67/68 `load.conn.cleanup` `established=2`;
+  unchanged rerun 2 `2027-01-01T20-50-14` also 67/68 `established=2`
+  (`txCount 759`, `crossTenantViolations 0`, RSS boot 2.9 → peak/end 5.3 MiB,
+  all other 67 checks pass). Anchor `2027-01-01T19-37-11` had
+  `established=0`. Note: fixture `establishedConnsOnPort`
+  (`isolation-fixture/run.mjs:155-170`) counts BOTH `/proc/net/tcp` lines per
+  loopback connection (client-side `rem=:port` + server-side `local=:port`),
+  so `established=2` corresponds to one loopback connection present after the
+  4 s `cleanupWaitMs`; the check description says "excl. our own probes" but
+  the counter does not exclude them. Verifier run 3 in flight with passive
+  read-only `/proc` socket-inode→PID observer (`conn-observer.mjs`/`.log`,
+  maps both endpoints to `instant-blood-848a6c15` pid vs fixture node pid) to
+  attribute ownership before concluding. Stock 30 rows expected single delta
+  index 13, restart pass, binary rebuild match; sustained-load verdict and
+  summary pending.
+- Unchanged: `daec073c` excluded/untouched; slice 4 APPROVED at `7d339e08`
+  (inclusion pending compose-compat acceptance); dashboard D1 gated on
+  compose-compat acceptance; no PR merged, no landing/deploy/schedule.
