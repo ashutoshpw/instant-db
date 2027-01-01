@@ -25,16 +25,103 @@ Verification: `BLOOD_CC=clang-18 ./scripts/test.sh` passes on the fresh migrated
 
 | # | Milestone | Spec | Owner | Status |
 |---|-----------|------|-------|--------|
-| 1 | Durable Postgres storage, backups and restore | `specs/storage.md` | storage subagent | complete; acceptance review and PR pending |
-| 2 | Remaining InstaQL and transactions (`$fields`, cursors, aggregates, ordering, cascade deletes, schema changes, indexing) | `specs/instaql-tx.md` | TBD | spec done, blocked on M1 |
-| 3 | Auth (magic codes, guests, OAuth, refresh tokens) | `specs/auth.md` | TBD | spec done, blocked on M1 |
-| 4 | CEL permission rules on every query/write | `specs/permissions.md` | TBD | spec done, blocked on M3 |
-| 5 | Admin HTTP API and dashboard routes | `specs/admin-api.md` | TBD | spec done, blocked on M1+M3 |
-| 6 | File storage, presence, rooms, streams, sync tables | `specs/realtime-files.md` | TBD | spec done, blocked on M1 |
-| 7 | TLS, multi-app isolation, rate limits, multi-core handling | `specs/ops-hardening.md` | TBD | spec done, blocked on M1–M6 |
+| 1 | Durable Postgres storage, backups and restore | `specs/storage.md` | storage subagent | complete; merged in PR #2 (`57a490e4`) |
+| 2 | Remaining InstaQL and transactions (`$fields`, cursors, aggregates, ordering, cascade deletes, schema changes, indexing) | `specs/instaql-tx.md` | TBD | partial on main (query options PR #3, tx modes #6, lookup refs #8, deep merge #9, cursors #10); aggregate `count` in open PR #12; cascade deletes, schema changes, indexing missing |
+| 3 | Auth (magic codes, guests, OAuth, refresh tokens) | `specs/auth.md` | TBD | partial on main (refresh-token `init` PR #5); admin tokens in open PRs #13/#15; magic codes, guests, OAuth, revocation missing |
+| 4 | CEL permission rules on every query/write | `specs/permissions.md` | TBD | implementation only on pushed branch `feat/blood-cel-permissions` (`4d8879d4`), no PR, queued on #13/#14; main has no rule enforcement |
+| 5 | Admin HTTP API and dashboard routes | `specs/admin-api.md` | TBD | `/admin/*` in open PR #13 (perm checks default-allow until CEL); `/dash/*` and backup/restore routes missing |
+| 6 | File storage, presence, rooms, streams, sync tables | `specs/realtime-files.md` | TBD | rooms/presence merged PR #4; file storage open PR #14; sync tables open PR #15; streams missing; no S3/sweeper/`$files.url` |
+| 7 | TLS, multi-app isolation, rate limits, multi-core handling | `specs/ops-hardening.md` | TBD | TLS open PR #16; scaling slice 1 spec-only on local unpushed `feat/blood-scaling` (`d37a2d85`); rate limits, `/ready`, multi-core missing |
 
 All seven area specs are in `blood-server/specs/`. Implementation order: M1 first;
 then M2/M3/M6 in parallel; M4 after M3; M5 after M1+M3; M7 last.
+
+## Parity coordination snapshot (2027-01-01)
+
+Detailed done / in-open-PR / missing inventory and test counts live in
+[`PARITY.md`](PARITY.md). Baseline `origin/main` `788e7963`; Blood pinned `0.0.26`.
+
+Merged into `main` (PRs #1–#10): core rewrite `e510b3e0`; M1 storage/backup/restore
+`57a490e4`; query options `fa6b88f4`; rooms/presence `f6cf2374`; refresh-token
+`init` `788e7963`; tx modes `85af2ec2`; lookup-ref tx `2fa81c23`; deep merge
+`a9f0299f`; query cursors `346125c6`.
+
+Open PRs against `main` (not merged; never count as available):
+
+| PR | Branch `@` head | Scope | Spec |
+|---|---|---|---|
+| #11 | `docs/blood-phase3-progress@be95b280` | Docs only: merged-PR ledger, checkoffs | — |
+| #12 | `feat/blood-server-rewrite@7f90f41e` | InstaQL `aggregate: "count"`, admin-only | `specs/phase3-aggregates-count.md` |
+| #13 | `feat/blood-admin-api@938320c2` | `/admin/*` routes, `app_admin_tokens` | `specs/phase3-admin-api.md` |
+| #14 | `feat/blood-file-storage@0a92ce05` | `$files` catalog, `/storage/*`, Postgres blobs | `specs/phase3-file-storage.md` |
+| #15 | `feat/blood-sync-tables@c7f57285` | Sync tables ops, admin sessions via `__admin-token` | `specs/phase3-sync-tables.md` |
+| #16 | `feat/blood-tls@7eebfa1b` | TLS listener on `SSL_PORT`, `integration/tls.mjs` | `specs/phase3-tls.md` |
+| #17 | `docs/blood-load-evidence@e65451a2` | Docs only: independent sustained-load evidence | `LOAD_EVIDENCE.md` |
+| #18 | `docs/blood-pr-review@606ebd41` | Docs only: phase 3 PR review and blockers | `reviews/phase3-pr-review.md` |
+| #19 | `docs/blood-parity-inventory@7e83dd8e` | Docs only: parity inventory, progress ledger | `PARITY.md` |
+| #20 | `feat/blood-cascades@13268221` | `on-delete` cascades, ref-aware attr schema, backup/restore cascade policy preservation | `specs/instaql-tx.md` |
+| #21 | `docs/blood-dashboard-contract@73f146a9` | Docs only: dashboard route/client contract | `DASHBOARD_CONTRACT.md` |
+| #22 | `docs/blood-combined-gate@05d6216b` | Docs only: combined-head integrated gate plan | `GATE_PLAN.md` |
+| #23 | `docs/blood-schema-ops-spec@ce8050c4` | Docs only: schema ops + indexing contract | `specs/phase3-schema-ops.md` |
+
+Branches without a PR: `feat/blood-cel-permissions@4d8879d4` (pushed, no PR,
+tasks A–G plus local merges of #13/#14, queued on both merging);
+`feat/blood-scaling@d37a2d85` (local only, stacked on TLS, unpushed, adds only
+`specs/phase3-scaling.md`); empty local branches at `main`: `feat/blood-auth-parity`,
+`feat/blood-rate-limit`, `feat/blood-query-parity`, `feat/blood-streams`,
+`feat/blood-aggregates-count`, `docs/blood-pr-review`.
+
+### Active parallel streams and dependency gates
+
+| Stream | Branch / base | Task / delegate | Status and dependency |
+|---|---|---|---|
+| Parity inventory | `docs/blood-parity-inventory` (PR #19) | `b409f1f6` (completed `64f47362`) | Open PR #19, docs only |
+| Load evidence | `docs/blood-load-evidence` (PR #17) | completed `e65451a2` | Open PR #17, docs only |
+| PR review | `docs/blood-pr-review` (PR #18) | `a222a4fb` (completed `606ebd41`) | Open PR #18; blockers assigned to fix delegates below; independent re-review required on corrected heads |
+| PR #13 fix (admin auth, impersonation, body cap) | `feat/blood-admin-api` (PR #13) | `8ccbef21` | Active; **first merge gate** passed on exact head `0032b9e8` (gate 123/123, integration + restart ok, port 8922, DBs `instant_blood_admin_verify_test`/`_mig_test`); token required on all `/admin/*` routes, impersonation fail-closed until CEL. Remaining scope: bounded admin JSON body cap (`INSTANT_BLOOD_MAX_HTTP_BODY_BYTES`), non-empty POST `/admin/schema`, stock admin tx step translation (`update`/`create`/`delete`/`link`); focused tests + full gate on new head, then independent re-review |
+| PR #14 fix (storage body cap, delete tx history) | `feat/blood-file-storage` (PR #14) | `21356d6a` (fresh owner; replaces cancelled `37269c80`) | Active; shares `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` semantics with #13 and ops `958f4de5`; body cap before buffering (final cap = min env cap, `FILE_STORAGE_MAX_BODY` 16 MiB), Content-Length/duplicate/invalid pre-checks, inbound cap, `$files` delete via tx/plan path with tx history/refresh/response tx id, `sf_has_column` comment check, TWO focused postgres tests; port 8923 DBs `instant_blood_storage_fix_*`; then re-review |
+| PR #15 fix (bounded sync lifecycle/history) | `feat/blood-sync-tables` (PR #15) | `a3b458e5` (fresh owner; replaces cancelled `4c419010`) | Active; bounded `sync_subs` per app/session/global + deterministic rejection, bounded per-app `tx_log` via `INSTANT_BLOOD_MAX_TX_LOG_ENTRIES` with oldest-trim + earliest-retained + resync-required, remove session subs on disconnect, fix push scope comment + same-app cross-session test, ONE focused postgres test; port 8924 DBs `instant_blood_sync_fix_*`; then re-review |
+| Scaling (NOTIFY refresh) | `feat/blood-scaling` stacked on `feat/blood-tls` | `575c560b` (cancelled, spec only `d37a2d85`) → `18ac6cf4` (fresh owner) | Active; implementation slice 1 only; rooms/presence cross-process fan-out is next task after slice 1 |
+| Auth parity (magic codes) | `feat/blood-auth-parity` from `main` | `7bd263ef` (cancelled, no diff) → `75aee323` (fresh owner) | Active; magic-code send/verify slice first; OAuth, admin tokens, revocation queued after |
+| Streams (`StreamStore`) | `feat/blood-streams` from `main` | `c1b33c8f` (cancelled, no diff) → `9a3e0ece` (fresh owner) | Active; bounded `StreamStore` + lifecycle first |
+| Ops hardening (rate limits + `/ready`) | `feat/blood-rate-limit` from `main` | `958f4de5` (limiter), `4211809e` (wiring; replaced failed `1b2e08fa`) | Active; owns `INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` global default coordinated with #13/#14 fixes; limiter committed `09da085c` |
+| M2 cascades + ref-aware attrs | `feat/blood-cascades` (PR #20) | `748e8c59` (completed `6efd94aa`); independent gate 123/123 passed; review `e8844bfc` (`b657bea6`, approve with nits, tied to `6efd94aa`) | Open PR #20; head `13268221` is reviewed and tested on its published head (review `2567a270` approve, gate 124/124 port 8927) and remains **open** for user merge; original approval stays tied to `6efd94aa`; migration-enum restore round-trip coverage is an explicit follow-up |
+| Cascade backup/restore recovery | `feat/blood-cascades` (PR #20 head `13268221`, from `6efd94aa`) | `57c2caa1` (completed `13268221`); new-head review `2567a270` (completed `5de0c2ae`, approve) | PR #20 head `13268221` (`fix(blood): preserve cascade policies in backup restore`, +196-line postgres round-trip regression); independent gate on exact head 124/124 (port 8927); review file `reviews/pr20-cascades-recovery-review.md` on `docs/review-pr20-cascades-recovery`; review comment posted |
+| Schema/indexing contract | `docs/blood-schema-ops-spec` (PR #23) from `main` | `62194093` (completed `ce8050c4`) | Open docs PR #23; implementation depends on contract + merged #13/#14 |
+| Combined-head gate plan | `docs/blood-combined-gate` (PR #22) from `main` | `661cad0c` (completed `2f4d9e2c`); orchestration reconcile `5526725a` | Open docs PR #22 (`GATE_PLAN.md`); §8 current state, §10 CEL tracking + owners |
+| CEL permissions | `feat/blood-cel-permissions@4d8879d4` | completed, no PR | Blocked on user merging PRs #13/#14 |
+| Dashboard contract inventory | `docs/blood-dashboard-contract` (PR #21) | `01db54f9` (completed `73f146a9`) | Open docs PR #21, read-only route/client contract doc while #13 is fixed |
+| Dashboard implementation | none | unowned | Wire parity only for now; `/dash/*` routes not started |
+| App isolation / integrated testing | combined-head gate | orchestration stream | Covered by `GATE_PLAN.md` gate matrix; runs after stream PRs land |
+
+### Parity gap matrix (M1–M7)
+
+| Milestone | On main | In open PR / branch | Still missing | Suggested next slice |
+|---|---|---|---|---|
+| M1 storage/backup/restore | complete as scoped (PR #2) | — | full migration chain, WAL, production triggers, backup workers, RDS clone, live upstream differential | hardening items belong with M7 |
+| M2 InstaQL/tx | options/`last`, cursors, tx modes, lookup refs, deep merge | count aggregate (#12, admin-only); cascade `on-delete` + ref-aware attrs (#20, approved with nits) | cascade backup/restore recovery (in progress); schema ops (`update-attr`, soft-delete/restore-attr, required validation); indexing jobs (`IndexState`); contract PR #23 | finish cascade backup/restore round-trip; then schema ops; then indexing jobs |
+| M3 auth | refresh-token `init` (#5) | admin token verify (#13 HTTP, #15 `init`) | magic codes, signup, guests, OAuth, token management | auth parity slice on `feat/blood-auth-parity` (magic codes + guests + signup) |
+| M4 CEL rules | none (session `AuthContext` placeholder only) | `feat/blood-cel-permissions` branch, no PR (queued on #13/#14) | merged rules enforcement; `ref`, `rateLimit`, `matches`, rule-wheres pushdown, `rule_versions`, `/dash` rules, tx rule params | merge #13/#14, rebase CEL onto `main`, open PR |
+| M5 admin API/dashboard | none (`/health`, WS only) | `/admin/*` (#13, perm checks default-allow) | `/dash/*` routes, backup/restore HTTP surface, merged admin API | land #13 then add `/dash/*` backed by existing modules |
+| M6 files/rooms/streams/sync | rooms/presence (#4) | file storage (#14), sync tables (#15) | streams, `$files.url` query injection, S3 backend, sweeper, merges | land #14/#15; then `StreamStore`; then presign + sweeper |
+| M7 TLS/isolation/limits/scaling | single-threaded app-scoped storage; `/health` | TLS (#16); scaling slice 1 spec only (local `feat/blood-scaling`) | rate limits, `/ready`, multi-core workers, cross-process refresh impl, clustering | land #16; push scaling and implement slice 1; rate limits; `/ready` |
+
+### Test inventory and verification gaps
+
+- `main`: 116 unit tests (33 Postgres-tagged) across 12 `*_tests.blood` files;
+  `scripts/test.sh` runs all 124 upstream migrations on the migration DB, `blood
+  test`, release build, in-memory `integration/live.mjs`, then Postgres
+  `integration/restart.mjs`.
+- Per-branch totals (relative to `main`, unmerged): #12 119; #13 122; #14 120;
+  #15 120; #16 119 (plus `integration/tls.mjs`); CEL branch 139; scaling branch
+  none (spec only). Full table in `PARITY.md`.
+- `integration/memory.mjs` is not run by `scripts/test.sh`; README reports 0.0
+  KB/round slope with mimalloc preload (8+32 rounds), and PR #17's
+  `LOAD_EVIDENCE.md` reports 3.28 KB/round without mimalloc (8+48 rounds), max 1
+  Postgres connection in both.
+- Gaps: no live upstream Clojure/Aurora differential harness; no load evidence for
+  TLS, admin/storage routes, sync tables, CEL, multi-core, or scaling/NOTIFY; no
+  integration coverage on main for streams, sync, files, rate limits, or scaling.
 
 ## Working agreements
 
@@ -386,8 +473,10 @@ limit, and upload staging under `TMPDIR`.
   coverage in `blood-server/query_tests.blood` and `blood-server/protocol_tests.blood`
   plus unmodified `@instantdb/core` offset/pagination coverage in
   `blood-server/integration/live.mjs`; spec `blood-server/specs/phase2-query-options.md`.
-  Cursors (`after`/`before`) and aggregates remain unsupported; unknown-option and
-  nested-offset validation match upstream messages.
+  Merged in PR #3 (`fa6b88f4`). Cursors (`after`/`before`/`afterInclusive`/
+  `beforeInclusive`) merged in PR #10 (`346125c6`); aggregates remain unsupported
+  on `main` (only `aggregate: "count"` in open PR #12 `7f90f41e`, admin-only).
+  Unknown-option and nested-offset validation match upstream messages.
 - [x] **P2 refresh-token auth on init** — add app-scoped hashed refresh-token lookup
   (`blood-server/auth.blood`), auth schema readiness (`storage_schema.blood`), and
   verified `init` auth payloads (`protocol.blood`, `auth_tests.blood`);
@@ -471,9 +560,29 @@ limit, and upload staging under `TMPDIR`.
 
 ## Queued follow-up pieces
 
+- [x] **Transaction create/update modes** (done: PR #6 merged at `85af2ec2`; spec
+  `blood-server/specs/transaction-modes.md`) — validate create/update modes before
+  writes in `transact.blood`.
 - [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch
   `blood-server/transact.blood`. On `main`, a client lookup-ref create fails with
   `storage error: StorageError.Codec { message: invalid uuid length }`, and a
   lookup-ref update reports success but rewrites the entity's id value to the
   lookup array. Fix lookup-ref create/update resolution and persistence, and add
   unmodified `@instantdb/core` regression coverage.
+- [x] **Recursive deep merge** (done: PR #9 merged at `a9f0299f`; spec
+  `blood-server/specs/deep-merge.md`) — recursive object merge in
+  `deep-merge-triple`.
+- [x] **InstaQL query cursors** (done: PR #10 merged at `346125c6`; spec
+  `blood-server/specs/phase2-query-cursors.md`) — `before`/`after` cursors and
+  cursor-aware `pageInfo`.
+- [ ] **Open PRs #12–#17** — aggregate `count` (`7f90f41e`), admin API
+  (`938320c2`), file storage (`0a92ce05`), sync tables (`c7f57285`), TLS
+  (`7eebfa1b`), load evidence (`e65451a2`). Not merged; see `PARITY.md`.
+- [ ] **CEL permissions** — pushed branch `feat/blood-cel-permissions@4d8879d4`,
+  no PR, queued on #13/#14 merging. Not merged.
+- [ ] **Scaling slice 1** — spec only on local unpushed `feat/blood-scaling@d37a2d85`
+  (stacked on TLS). No code or tests.
+- [x] cascade `on-delete` + ref-aware attrs + backup/restore policy round-trip (PR #20 head `13268221`, independently reviewed `2567a270` approve); [ ] schema migrations, indexing jobs (contract PR #23, implementation unowned)
+  (`feat/blood-auth-parity`, `feat/blood-streams`, `feat/blood-rate-limit`,
+  `feat/blood-query-parity` are empty local branches); `/dash/*` routes; streams;
+  frame remaining missing gaps from the M1–M7 matrix above.
