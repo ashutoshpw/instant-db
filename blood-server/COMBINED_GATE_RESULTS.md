@@ -3042,3 +3042,79 @@ migrations + seeded app/token, port 8940):
   merge commit recorded, build artifact `instant-blood-composeauthslice4` in
   its evidence dir); slice-5a `79a4a0a2` 8966 (gate log `acc4_gate.log` at
   21:55).
+
+### 22:16 UTC — Coordinator status: 22:04 checkpoint ACK; slice-4 composition COMPLETE (verifier 429); D1 canonical live.mjs recheck PASS; slice-5a failed-delegate cleanup
+
+- **ACK 22:04 UTC supervisor checkpoint** (position 1567, 22:04:50): received and
+  acted on. Baseline `66360a5f` and stock-client criterion retained; `daec073c`
+  remains excluded from merge-introduced content (base-side inheritance via
+  `3b1c327e` documented); 29/30 evidence and raw original 67/68 isolation
+  receipts preserved; slices 5b–8 stay serial behind slice 5a; no remote D1
+  head; D2–D4 dependent. No merge, PR, deploy, compiler, landing, or schedule
+  action.
+
+- **Slice-4 composition `3080fd54` COMPLETE at writer (pushed), independent
+  verifier registration FAILED 429.** Writer `0fef158d` completed and pushed
+  `feat/blood-compose-auth-slice4` at `3080fd548aee6babd151fd7bb44e81fbbcc571ea`
+  (merge parents `848a6c15` + `7d339e08`, tree
+  `575162721354066da4d1c43effd6cce7be2ed8f1`, exact 4-file +398/−0 delta,
+  `PROGRESS.md` untouched). Coordinator re-verified merge metadata and receipts;
+  writer evidence `/tmp/opencode/compose-auth-slice4-20270101/report.md`:
+  release binary 2,949,760 B sha256
+  `140ed52de3afe80543edcbab1c4a21471a6cc22aaeccb71fe13e266a5ac7d66a`;
+  gate 180/180 exit 0 (ports 8973/8974) with live + restart integration PASS;
+  native sweep 77/77; slice-4 PG proofs 1/1 + 5/5; restart sha
+  `646c3635…`; stock compare-magic 30 rows 29/30 identical, sole idx 13
+  `hasCode` true→false; own outbox single `.eml` cleaned; teardown complete.
+  **Independent verifier dispatch** (role review, exact head in detached
+  worktree `/home/ashutosh/.worktrees/ashutoshpw/instant-db/review/composeauth-slice4-3080fd54`,
+  evidence `/tmp/opencode/verify-compose-auth-slice4-3080fd54/`, ports
+  8976–8980, DB prefix `instant_blood_gate_composeauthverify_*`) **failed
+  immediately with provider [429] limit exhausted** and made no progress:
+  evidence dir absent, review worktree clean at `3080fd54`, no listeners
+  8976–8980, verifier DB count 0. No model fallback and no replacement
+  verifier registered. `3080fd54` therefore has writer receipts + coordinator
+  merge check only, **not full independent exact-head verification**.
+
+- **Dashboard D1 `0cbafb27` ended FAILED 429 after completing work locally at
+  `5615d2bf` (not pushed).** Clean worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-dash-auth-session`
+  (`f50be453` schema, `bd1fad5f` routes, `5615d2bf` docs; delta vs `848a6c15`
+  7 files +1378/−10); report/evidence
+  `/tmp/opencode/dash-d1-20270101/report.md` (binary 3,065,088 B sha
+  `1fe6db4f…b0806`; dev 179/179; gate tests 179/179; restart 8971; native
+  sweep 80/80; stock 29/30 sole idx 13; live Spool smoke
+  send→verify→`/dash/me`→`/dash`→replay 400 with zero email/code in server
+  log; teardown own PIDs/DBs/ports). The report's live.mjs A/B claim was
+  flawed: its `gate-run.log` showed symlink-loader rejection and
+  `gate-live.log` a `MODULE_NOT_FOUND` (wrong cwd), while `base-live.log` was
+  a DB-backed server run. Coordinator canonical recheck
+  (`/tmp/opencode/dash-d1-20270101/livecanon-addendum.md`): unmodified
+  `integration/live.mjs` from `blood-server/integration` against
+  `INSTANT_BLOOD_IN_MEMORY=1` on port 8972 with real copied node_modules:
+  D1 binary `1fe6db4f…` pid 930169 **exit 0**; base `848a6c15` binary
+  `abf657d8…` pid 931000 **exit 0** (`integration ok: connect, write, query,
+  live update, offset pagination, cursor pagination, lookups, deep merge`).
+  PIDs stopped by recorded PID only; copied node_modules removed; worktree
+  clean; port 8972 free. D1 remains local-only and not pushed; D2–D4 still
+  unowned/dependent.
+
+- **Schema-ops slice 5a writer `79a4a0a2` ended FAILED 429** (worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-schema-ops-slice5a-index-jobs`
+  preserved at base `7d339e08` with 16 modified files +1815/−24 uncommitted;
+  evidence `/tmp/opencode/schemaops-slice5a-20270101/` preserved with gate
+  170/170 `acc4_gate.log`, repro scripts/logs, binary sha `b9aafc10…`; no fix
+  commit, report, replay live/restart, restore verification, or push).
+  Orphaned owner server pid 621273 (recorded in `repro_pid.txt`, cwd/exe in
+  that worktree) was confirmed as the recorded PID and stopped by that PID
+  only; its two owned DBs `instant_blood_gate_slice5a_test` and
+  `instant_blood_gate_slice5a_mig_test` were dropped `WITH (FORCE)`;
+  `%slice5a%` DB count 0; port 8966 free. Known bugs remain to be fixed by a
+  future continuation owner: `plan_attr_job_transitions` `prev=None` branch
+  demoting a live unique attr on re-sent `add-attr`, and post-commit pump hook
+  computed before `apply_tx_steps` (always empty). Slices 5b–8 serial behind
+  5a; no replacement writer registered while provider usage limits stand.
+
+- Lane fences unchanged and currently all free: slice-5a 8966; fixture
+  8967–8969; D1 8970–8972; compose-auth-slice4 8973–8975; verifier lane
+  8976–8980. No active delegated children at 22:16 UTC.
