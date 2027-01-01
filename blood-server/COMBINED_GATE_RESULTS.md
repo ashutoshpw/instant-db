@@ -11,6 +11,8 @@ in `LOAD_EVIDENCE.md`; this file holds combined-head and cross-client evidence.
 | #20 | `13268221` | `feat/blood-cascades` | `scripts/test.sh` full (×2) | pass 124/124 each | `instant_blood_cascade_*`, 8926/8927 |
 | #15 | `7860e8e5` | `feat/blood-sync-tables` | `scripts/test.sh` full | pass 121/121, integration + restart ok | `instant_blood_gate15`/`_mig` (fresh), 8924 |
 | #15 | `8bf29a33` | `feat/blood-sync-tables` | `scripts/test.sh` full | pass 121/121, integration + restart ok (owner + independent) | `instant_blood_gate15`/`_mig` (dropped + recreated), 8924 |
+| #14 | `542a8086` | `feat/blood-file-storage` | focused file + live 413 check | pass 5/5 focused; live `PUT` over-cap CL → 413 | `instant_blood_storage_gate`/`_mig`, 8923 |
+| #14 | `1fd7a330` | `feat/blood-file-storage` | `scripts/test.sh` full | pass 122/122, integration + restart ok (owner + independent) | `instant_blood_gate14`/`_mig` (dropped + recreated), 8923 |
 
 #13 `0032b9e8` is not the final fix head: remaining bounded admin body cap,
 non-empty POST `/admin/schema`, and stock admin tx step translation are in
@@ -25,6 +27,19 @@ the focused test with the absent-`tx-id` path. Re-review verdict: approve.
 Independent gate on `8bf29a33`: 121/121, exit 0, restart persistence ok.
 Evidence posted on the PR; awaiting maintainer merge decision (merge order
 per GATE_PLAN remains #11→#12→#13→#14→#15→#16).
+
+#14 review cycle (2026-01-01): `542a8086` delivered the shared body-cap
+contract (`INSTANT_BLOOD_MAX_HTTP_BODY_BYTES` default 1048576/ceiling 16 MiB,
+invalid env exit 1, bounded pre-parse buffering cap + 64 KiB slack, strict
+centralized Content-Length parsing with 411/400/413 matrix) plus focused
+regression test 1. `1fd7a330` (+100/−9) reroutes storage file deletes through
+`Storage.commit_plan` (delete-only plan from stored triples, atomic + durable
+`transactions` row, loud post-commit count check on md5 round-trip mismatch)
+and lands focused test 2 (exact upload/delete bodies, tx 1→2, triples 7→0,
+idempotent repeat adds no row). Re-review verdict: approve (plan complete and
+delete-only, atomicity relied on, cap contract untouched). Independent gate
+on `1fd7a330`: 122/122, exit 0, restart persistence ok. Evidence posted on
+the PR; awaiting maintainer merge decision.
 
 ## Stock-client pre-check (2026-01-01, informational)
 
