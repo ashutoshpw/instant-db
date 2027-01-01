@@ -310,3 +310,27 @@ the integration branch. If a head was merged to main, revert that merge commit
   - *Long-duration integrated memory + whole-stack isolation gates*: orchestrator
     owned; pending combined-head integration (after #13/#14/#15 fixes), includes
     multi-app isolation checks on every surface and per-milestone memory runs.
+
+### Owner sequencing (reserved actions, no second writer)
+
+- **Admin cap regression (reserved):** sequenced after the active #13 owner
+  (`pr13-stock-tx-ops-20270101-1250`) commits/pushes the stock tx-step fix on
+  `feat/blood-admin-api`. It is a single-owner follow-up task or resumed thread
+  action on the same worktree (`admin.blood`, `server.blood`, `admin_tests.blood`
+  shared files), launched only after that head is published and gated; never a
+  concurrent second writer. Scope: admin POST 413 on oversized body, 400/411 on
+  malformed/missing `Content-Length`, reject duplicate/conflicting CL, one
+  focused `@tag("postgres")` test, port 8922.
+- **Stock/CEL harness rerun (orchestrator, read-only):** same fixture, DB
+  `instant_blood_gate_stock_test`, port 8940, binary rebuilt from the corrected
+  #13 head; records which stock rows (tx ops) close and leaves guest
+  impersonation/admin cap rows as tracked requirements.
+- **Auth routes:** active owner `auth-magic-code-routes-20270101-1250` stays on
+  the focused magic-code route brief until its first runnable result; no scope
+  expansion before then.
+- **Checkpoint 13:04 UTC:** both owners verified single-writer and running
+  (admin worktree local edits `admin.blood`/`admin_tests.blood`/`transact.blood`,
+  focused stock test iterating; auth worktree local `b7e0e3b5` + in-progress
+  `auth.blood`/`server.blood`/`storage_schema.blood`). #23 schema/indexing code
+  and rooms/presence fan-out remain outstanding with the dependencies listed
+  above.
