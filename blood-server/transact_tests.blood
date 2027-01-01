@@ -688,3 +688,304 @@ test "deep-merge-triple resolves lookup refs and leaves ref values unaffected" {
     assert (owners[0].as_str() ?? "") == "u2"
     assert db.values_for("g1", "gowner").len() == 1
 }
+
+// ---- phase3 schema-ops slices 1-2 acceptance tests ----
+
+test "update_attr_partial_patch_preserves_unset_fields" {
+    let db = AppDb.new("app")
+    let setup = tx_json(r#"[
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","title"],"unique?":true,"index?":false}]
+    ]"#)
+    apply_tx_steps(mut db, setup, 1)?
+    // Partial patch: only the named keys change; everything else is preserved.
+    let patch = tx_json(r#"[["update-attr", {"id":"gtitle","index?":true,"on-delete":"cascade"}]]"#)
+    apply_tx_steps(mut db, patch, 2)?
+    let attr = db.attr("gtitle")?
+    assert attr.index
+    assert attr.unique
+    assert attr.value_type is .Blob
+    assert attr.cardinality is .One
+    assert !attr.required
+    assert attr.forward.etype == "goals"
+    assert attr.forward.label == "title"
+    match attr.on_delete {
+        .Some(s) => assert s == "cascade"
+        .None => assert false
+    }
+    match attr.reverse {
+        .Some(_) => assert false
+        .None => {}
+    }
+    // Explicit null clears optional fields; unknown keys are BadAttr.
+    let clear = tx_json(r#"[["update-attr", {"id":"gtitle","unique?":null,"on-delete":null}]]"#)
+    apply_tx_steps(mut db, clear, 3)?
+    let cleared = db.attr("gtitle")?
+    assert !cleared.unique
+    match cleared.on_delete {
+        .Some(_) => assert false
+        .None => {}
+    }
+    let unknown = tx_json(r#"[["update-attr", {"id":"gtitle","bogus":true}]]"#)
+    let err = try {
+        apply_tx_steps(mut db, unknown, 4)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err.contains("bogus")
+    assert db.attr("gtitle")?.index
+    // The failed tx did not bump tx_id.
+    assert db.tx_id == 3
+}
+
+test "update_attr_rejects_invalid_value_type_and_cardinality" {
+    let db = AppDb.new("app")
+    let setup = tx_json(r#"[
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","title"],"unique?":false,"index?":false}]
+    ]"#)
+    apply_tx_steps(mut db, setup, 1)?
+    let bad_type = tx_json(r#"[["update-attr", {"id":"gtitle","value-type":"string"}]]"#)
+    let err = try {
+        apply_tx_steps(mut db, bad_type, 2)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err.contains("value-type")
+    let bad_card = tx_json(r#"[["update-attr", {"id":"gtitle","cardinality":"lots"}]]"#)
+    let err2 = try {
+        apply_tx_steps(mut db, bad_card, 2)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err2.contains("cardinality")
+    let null_type = tx_json(r#"[["update-attr", {"id":"gtitle","value-type":null}]]"#)
+    let err3 = try {
+        apply_tx_steps(mut db, null_type, 2)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err3.contains("value-type")
+    // The attr is unchanged and the failed txs did not bump tx_id.
+    let attr = db.attr("gtitle")?
+    assert attr.value_type is .Blob
+    assert attr.cardinality is .One
+    assert db.tx_id == 1
+    // New attrs use the same strict validator: invalid strings are BadAttr,
+    // never silently defaulted.
+    let add_bad_type = tx_json(r#"[["add-attr", {"id":"gnew","value-type":"string","cardinality":"one","forward-identity":["i2","goals","extra"]}]]"#)
+    let err4 = try {
+        apply_tx_steps(mut db, add_bad_type, 2)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err4.contains("value-type")
+    let add_bad_card = tx_json(r#"[["add-attr", {"id":"gnew","value-type":"blob","cardinality":"some","forward-identity":["i2","goals","extra"]}]]"#)
+    let err5 = try {
+        apply_tx_steps(mut db, add_bad_card, 2)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err5.contains("cardinality")
+    assert db.attrs.lookup("gnew").is_none()
+}
+
+test "update_attr_many_to_one_rejects_multi_value" {
+    let db = AppDb.new("app")
+    let setup = tx_json(r#"[
+        ["add-attr", {"id":"gtags","value-type":"blob","cardinality":"many","forward-identity":["i1","goals","tags"],"unique?":false,"index?":false}],
+        ["add-attr", {"id":"gscore","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","score"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gtags", "a"],
+        ["add-triple", "g1", "gtags", "b"],
+        ["add-triple", "g1", "gscore", "10"]
+    ]"#)
+    apply_tx_steps(mut db, setup, 1)?
+    // many -> one is rejected while any entity holds more than one value.
+    let shrink = tx_json(r#"[["update-attr", {"id":"gtags","cardinality":"one"}]]"#)
+    let err = try {
+        apply_tx_steps(mut db, shrink, 2)?
+        ""
+    } catch {
+        ModelError.Cardinality { attr_id } => attr_id.clone()
+        _ => "unexpected error"
+    }
+    assert err == "gtags"
+    assert db.attr("gtags")?.cardinality is .Many
+    assert db.values_for("g1", "gtags").len() == 2
+    assert db.tx_id == 1
+    // one -> many is allowed.
+    let grow = tx_json(r#"[["update-attr", {"id":"gscore","cardinality":"many"}]]"#)
+    apply_tx_steps(mut db, grow, 2)?
+    assert db.attr("gscore")?.cardinality is .Many
+    // After retracting to a single value, many -> one succeeds.
+    let retract = tx_json(r#"[["retract-triple", "g1", "gtags", "b"]]"#)
+    apply_tx_steps(mut db, retract, 3)?
+    let shrink_ok = tx_json(r#"[["update-attr", {"id":"gtags","cardinality":"one"}]]"#)
+    apply_tx_steps(mut db, shrink_ok, 4)?
+    let one = db.attr("gtags")?
+    assert one.cardinality is .One
+    assert db.values_for("g1", "gtags").len() == 1
+}
+
+test "delete_attr_soft_deletes_without_removing_triples" {
+    let db = delete_attr_seed_db()?
+    let steps = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, steps, 2000)?
+    // The attr row is retained as a deletion-marked tombstone snapshot.
+    match db.attrs.lookup("gtitle") {
+        .Some(attr) => {
+            match attr.deletion_marked_at {
+                .Some(ms) => assert ms == 2000
+                .None => assert false
+            }
+            assert !attr.unique
+            assert !attr.index
+            assert !attr.required
+            // Idents are renamed into the tombstone namespace.
+            assert attr.forward.etype == "gtitle_deleted$$goals"
+            assert attr.forward.label == "gtitle_deleted$$title"
+        }
+        .None => assert false
+    }
+    // The triples stay in storage.
+    let kept: u64 = 0
+    for t in db.triples {
+        if t.a == "gtitle" { kept += 1 }
+    }
+    assert kept == 1
+    // But they are invisible through the live-attr gates, and the attr
+    // resolves as unknown.
+    assert db.values_for("g1", "gtitle").len() == 0
+    let err = try {
+        db.attr("gtitle")?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err == "gtitle"
+}
+
+test "delete_attr_excludes_soft_deleted_attr_from_queries_and_indexes" {
+    let db = delete_attr_seed_db()?
+    let steps = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, steps, 2000)?
+    // Query surfaces exclude the soft-deleted attr's preserved triples.
+    assert db.values_for("g1", "gtitle").len() == 0
+    assert db.entities_with_value("gtitle", tx_json("\"ship\"")).len() == 0
+    assert db.triples_for_entity("g1").len() == 0
+    // Writes against the soft-deleted attr are rejected as unknown.
+    let add = tx_json(r#"[["add-triple","g1","gtitle","x"]]"#)
+    let err = try {
+        apply_tx_steps(mut db, add, 3000)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err == "gtitle"
+    // setup tx + delete tx; the failed add attempts did not bump tx_id.
+    assert db.tx_id == 2
+    let merge = tx_json(r#"[["deep-merge-triple","g1","gtitle","x"]]"#)
+    let err2 = try {
+        apply_tx_steps(mut db, merge, 3000)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err2 == "gtitle"
+    // update-attr on a soft-deleted attr is UnknownAttr, not a patch.
+    let upd = tx_json(r#"[["update-attr", {"id":"gtitle","index?":true}]]"#)
+    let err3 = try {
+        apply_tx_steps(mut db, upd, 3000)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err3 == "gtitle"
+    // Re-delete is rejected (idempotent no-op is not accepted).
+    let redel = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    let err4 = try {
+        apply_tx_steps(mut db, redel, 3000)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err4 == "gtitle"
+    // The index flag stays cleared and the triples remain preserved.
+    match db.attrs.lookup("gtitle") {
+        .Some(attr) => assert !attr.index
+        .None => assert false
+    }
+    let kept: u64 = 0
+    for t in db.triples {
+        if t.a == "gtitle" { kept += 1 }
+    }
+    assert kept == 1
+}
+
+test "delete_attr_then_add_attr_same_label_gets_new_id" {
+    let db = delete_attr_seed_db()?
+    let del = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, del, 2000)?
+    // A new add-attr reusing the freed label gets a new attr id and does not
+    // resurrect the old triples.
+    let readd = tx_json(r#"[
+        ["add-attr", {"id":"gtitle2","value-type":"blob","cardinality":"one","forward-identity":["i-new","goals","title"],"unique?":false,"index?":false}]
+    ]"#)
+    apply_tx_steps(mut db, readd, 3000)?
+    let fresh = db.attr("gtitle2")?
+    assert fresh.forward.label == "title"
+    assert fresh.forward.etype == "goals"
+    assert fresh.id == "gtitle2"
+    assert db.values_for("g1", "gtitle2").len() == 0
+    // The old attr remains deletion-marked with its preserved triple.
+    match db.attrs.lookup("gtitle") {
+        .Some(old) => {
+            match old.deletion_marked_at {
+                .Some(_) => {}
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    let kept: u64 = 0
+    for t in db.triples {
+        if t.a == "gtitle" { kept += 1 }
+    }
+    assert kept == 1
+    // Ident names are still unique: colliding with a live attr is BadAttr,
+    // as is re-using a tombstoned attr's original (now occupied) name pair.
+    let collide_live = tx_json(r#"[["add-attr", {"id":"gstatus2","value-type":"blob","cardinality":"one","forward-identity":["i-x","goals","status"],"unique?":false,"index?":false}]]"#)
+    let err = try {
+        apply_tx_steps(mut db, collide_live, 4000)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err.contains("identity")
+    let collide_tomb = tx_json(r#"[["add-attr", {"id":"gtomb","value-type":"blob","cardinality":"one","forward-identity":["gtitle_deleted$$goals","gtitle_deleted$$title"],"unique?":false,"index?":false}]]"#)
+    let err2 = try {
+        apply_tx_steps(mut db, collide_tomb, 4000)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err2.contains("identity")
+    assert db.attrs.lookup("gtomb").is_none()
+}

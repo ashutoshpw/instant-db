@@ -67,6 +67,9 @@ test "postgres first commit persists attrs idents triples atomically and durable
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let a_tags = Attr {
             id: attr_tags.clone(),
@@ -78,6 +81,9 @@ test "postgres first commit persists attrs idents triples atomically and durable
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let stopa = test_json_str("\"Stopa\"")
         let tag1 = test_json_str("\"t1\"")
@@ -87,6 +93,7 @@ test "postgres first commit persists attrs idents triples atomically and durable
             app_id: aid.clone(),
             attrs_upsert: [a_title.clone(), a_tags.clone()],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [t_title.clone(), t_tag.clone()],
             triples_delete: [],
         }
@@ -145,6 +152,9 @@ test "postgres incremental plan deletes upserts and keeps unchanged triple" {
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let tags_attr = Attr {
             id: attr_tags.clone(),
@@ -156,6 +166,9 @@ test "postgres incremental plan deletes upserts and keeps unchanged triple" {
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let stopa = test_json_str("\"Stopa\"")
         let joe = test_json_str("\"Joe\"")
@@ -181,6 +194,9 @@ test "postgres incremental plan deletes upserts and keeps unchanged triple" {
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let after_db = AppDb.new(aid.clone())
         after_db.attrs.insert(title_attr2.id.clone(), title_attr2.clone())
@@ -246,12 +262,16 @@ test "postgres failed plan rolls back all writes and maps constraint error" {
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let stopa = test_json_str("\"Stopa\"")
         let initial = TransactionPlan {
             app_id: aid.clone(),
             attrs_upsert: [title_attr.clone()],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 1 }],
             triples_delete: [],
         }
@@ -267,6 +287,9 @@ test "postgres failed plan rolls back all writes and maps constraint error" {
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let bad_attr_id = new_uuid()?
         let bad_attr = Attr {
@@ -279,11 +302,15 @@ test "postgres failed plan rolls back all writes and maps constraint error" {
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let bad_plan = TransactionPlan {
             app_id: aid.clone(),
             attrs_upsert: [changed_attr.clone(), bad_attr.clone()],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [],
             triples_delete: [TripleKey { e: entity.clone(), a: attr_title.clone(), v: stopa.clone() }],
         }
@@ -343,6 +370,9 @@ test "postgres load_app round-trips attrs idents triples and durable tx id" {
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let a_tags = Attr {
             id: attr_tags.clone(),
@@ -354,6 +384,9 @@ test "postgres load_app round-trips attrs idents triples and durable tx id" {
             index: false,
             required: true,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
         }
         let stopa = test_json_str("\"Stopa\"")
         let t_title = Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 777777 }
@@ -362,6 +395,7 @@ test "postgres load_app round-trips attrs idents triples and durable tx id" {
             app_id: aid.clone(),
             attrs_upsert: [a_title.clone(), a_tags.clone()],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [t_title.clone(), t_tag.clone()],
             triples_delete: [],
         }
@@ -465,8 +499,12 @@ test "postgres load_app includes system catalog attrs and app triples on them" {
                 index: false,
                 required: false,
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
+                deletion_marked_at: Option.None<i64>,
             }],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [Triple { e: entity_own.clone(), a: attr_own.clone(), v: test_json_str("\"Own\""), t: 3 }],
             triples_delete: [],
         }
@@ -558,8 +596,12 @@ test "postgres load_app returns none for unknown app and isolates apps" {
                 index: false,
                 required: false,
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
+                deletion_marked_at: Option.None<i64>,
             }],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [Triple { e: entity_a.clone(), a: attr_a.clone(), v: test_json_str("\"A\""), t: 1 }],
             triples_delete: [],
         }
@@ -580,8 +622,12 @@ test "postgres load_app returns none for unknown app and isolates apps" {
                 index: true,
                 required: false,
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
+                deletion_marked_at: Option.None<i64>,
             }],
             attrs_delete: [],
+            attrs_soft_delete: [],
             triples_upsert: [Triple { e: entity_b.clone(), a: attr_b.clone(), v: test_json_str("\"B\""), t: 5 }],
             triples_delete: [],
         }
@@ -631,5 +677,119 @@ test "postgres load_app returns none for unknown app and isolates apps" {
         assert snap_b.triples[0].a == attr_b
         assert snap_b.triples[0].e == entity_b
         assert snap_b.triples[0].v.encode() == test_json_str("\"B\"").encode()
+    }
+}
+
+@tag("postgres")
+test "schema_ops_postgres_soft_delete_partial_index_excluded" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let aid = new_uuid()?
+        defer cleanup_app(mut storage, aid)?
+
+        let aid_u = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_title = new_uuid()?
+        let ident_title = new_uuid()?
+        let entity = new_uuid()?
+
+        let a_title = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_title.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
+        }
+        let stopa = test_json_str("\"Stopa\"")
+        let t_title = Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 1 }
+        let plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [a_title.clone()],
+            attrs_delete: [],
+            attrs_soft_delete: [],
+            triples_upsert: [t_title.clone()],
+            triples_delete: [],
+        }
+        let _ = Storage.commit_plan(mut storage, aid.clone(), plan)?
+
+        let entity_u = try { pg.decode_uuid(entity)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_u = try { pg.decode_uuid(attr_title)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        // Pre-delete: the triple carries its index flags (blob/one/indexed
+        // sets ea and ave), so it appears in the ea/ave partial indexes.
+        let pre_flags = q_text(mut storage, "SELECT ea::int::text || ',' || eav::int::text || ',' || av::int::text || ',' || ave::int::text || ',' || vae::int::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(attr_u)], 355)?
+        assert pre_flags == "1,0,0,1,0"
+
+        // Soft delete: the plan carries the tombstoned snapshot exactly as
+        // AppDb.soft_delete_attr produces it — flags cleared, deletion marked,
+        // idents renamed into the "<attr-id>_deleted$..." namespace.
+        let a_tomb = Attr {
+            id: attr_title.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident {
+                id: ident_title.clone(),
+                etype: "${attr_title}_deleted$$goal".clone(),
+                label: "${attr_title}_deleted$$title".clone(),
+            },
+            reverse: .None,
+            unique: false,
+            index: false,
+            required: false,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.Some(1234),
+        }
+        let del_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [],
+            attrs_delete: [],
+            attrs_soft_delete: [a_tomb.clone()],
+            triples_upsert: [],
+            triples_delete: [],
+        }
+        let _ = Storage.commit_plan(mut storage, aid.clone(), del_plan)?
+
+        // The attr row is deletion-marked with unique/index/required cleared.
+        let attr_state = q_text(mut storage, "SELECT (deletion_marked_at IS NOT NULL)::int::text || is_unique::int::text || is_indexed::int::text || is_required::int::text FROM attrs WHERE app_id=$1 AND id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_u)], 356)?
+        assert attr_state == "1000"
+        // The ident survives under its tombstone name.
+        let ident_state = q_text(mut storage, "SELECT etype || '/' || label FROM idents WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_u)], 357)?
+        assert ident_state == "${attr_title}_deleted$$goal/${attr_title}_deleted$$title"
+        // The triple row is preserved, but every index flag is cleared, so it
+        // falls out of all five triples partial indexes.
+        let post_flags = q_text(mut storage, "SELECT ea::int::text || ',' || eav::int::text || ',' || av::int::text || ',' || ave::int::text || ',' || vae::int::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(attr_u)], 358)?
+        assert post_flags == "0,0,0,0,0"
+        let indexed_rows = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id=$2 AND (ea OR eav OR av OR ave OR vae)", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_u)], 359)?
+        assert indexed_rows == "0"
+        let triple_count = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_u)], 360)?
+        assert triple_count == "1"
+
+        // Whole-app reads exclude the soft-deleted attr and its triples, and
+        // the live catalog attrs still load.
+        let snap = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        let saw_tomb = false
+        for attr in snap.attrs {
+            if attr.id == attr_title { saw_tomb = true }
+        }
+        assert !saw_tomb
+        let saw_tomb_triple = false
+        for triple in snap.triples {
+            if triple.a == attr_title { saw_tomb_triple = true }
+        }
+        assert !saw_tomb_triple
+        // 19 shared catalog attrs, own attr excluded.
+        assert snap.attrs.len() == 19
+        assert snap.triples.len() == 0
     }
 }

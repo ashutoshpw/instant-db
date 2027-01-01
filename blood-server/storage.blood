@@ -112,7 +112,7 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
     if app_rows.rows.len() == 0 { return .None }
 
     let cap_rows = storage.conn.query(
-        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='is_required'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='deletion_marked_at'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='deletion'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='t'), EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=ANY(current_schemas(false)) AND c.relname='transactions' AND c.relkind IN ('r','p'))",
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='is_required'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='deletion_marked_at'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='deletion'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='triples' AND column_name='t'), EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=ANY(current_schemas(false)) AND c.relname='transactions' AND c.relkind IN ('r','p')), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='on_delete'), EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='attrs' AND column_name='on_delete_reverse')",
         [], 102, .Auto
     ) catch { e => fail sql_error(e) }
     let has_required = false
@@ -120,12 +120,16 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
     let has_triple_deletion = false
     let has_triple_t = false
     let has_transactions = false
+    let has_on_delete = false
+    let has_on_delete_reverse = false
     for row in cap_rows.rows {
         has_required = row_text(row, 0)? == "t"
         has_attr_deletion = row_text(row, 1)? == "t"
         has_triple_deletion = row_text(row, 2)? == "t"
         has_triple_t = row_text(row, 3)? == "t"
         has_transactions = row_text(row, 4)? == "t"
+        has_on_delete = row_text(row, 5)? == "t"
+        has_on_delete_reverse = row_text(row, 6)? == "t"
     }
 
     let ident_rows = storage.conn.query("SELECT id,attr_id,etype,label FROM idents WHERE app_id=$1 OR app_id=$2 ORDER BY attr_id,id", [pg.Param.uuid(aid), pg.Param.uuid(catalog_aid)], 103, .Auto) catch { e => fail sql_error(e) }
@@ -138,8 +142,10 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
     }
 
     let required_expr = if has_required { "COALESCE(is_required,false)" } else { "false" }
+    let on_delete_expr = if has_on_delete { "on_delete" } else { "NULL" }
+    let on_delete_reverse_expr = if has_on_delete_reverse { "on_delete_reverse" } else { "NULL" }
     let attr_filter = if has_attr_deletion { " AND deletion_marked_at IS NULL" } else { "" }
-    let attr_sql = "SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,${required_expr} FROM attrs WHERE (app_id=$1 OR app_id=$2)${attr_filter} ORDER BY id LIMIT $3::bigint OFFSET $4::bigint"
+    let attr_sql = "SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,${required_expr},${on_delete_expr},${on_delete_reverse_expr} FROM attrs WHERE (app_id=$1 OR app_id=$2)${attr_filter} ORDER BY id LIMIT $3::bigint OFFSET $4::bigint"
     let attrs: Vec<Attr> = []
     let attr_offset: i64 = 0
     let attr_done = false
@@ -165,7 +171,7 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
                 },
                 .None => .None,
             }
-            attrs.push(Attr { id, value_type: if vt == "ref" { .Ref } else { .Blob }, cardinality: if card == "many" { .Many } else { .One }, forward, reverse, unique: row_text(row, 5)? == "t", index: row_text(row, 6)? == "t", required: row_text(row, 7)? == "t", inferred_types: [] })
+            attrs.push(Attr { id, value_type: if vt == "ref" { .Ref } else { .Blob }, cardinality: if card == "many" { .Many } else { .One }, forward, reverse, unique: row_text(row, 5)? == "t", index: row_text(row, 6)? == "t", required: row_text(row, 7)? == "t", on_delete: row_optional_text(row, 8)?, on_delete_reverse: row_optional_text(row, 9)?, deletion_marked_at: Option.None<i64>, inferred_types: [] })
         }
         if page_len < 500 { attr_done = true } else { attr_offset = attr_offset + 500 }
     }
@@ -263,11 +269,19 @@ pub fn Storage.commit_plan(mut storage: Storage, app_id: str, plan: TransactionP
                 .Some(ident) => pg.Param.uuid(pg.decode_uuid(ident.id)?),
                 .None => sql_null_uuid(),
             }
+            let on_delete_param = match attr.on_delete {
+                .Some(s) => pg.Param.text(s)
+                .None => pg.Param.null()
+            }
+            let on_delete_reverse_param = match attr.on_delete_reverse {
+                .Some(s) => pg.Param.text(s)
+                .None => pg.Param.null()
+            }
             let (rev_etype, rev_label) = match rev {
                 .Some(ident) => (pg.Param.text(ident.etype), pg.Param.text(ident.label)),
                 .None => (pg.Param.null(), pg.Param.null()),
             }
-            let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,is_required,deletion_marked_at,etype,label,reverse_etype,reverse_label) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9::boolean,NULL,$10,$11,$12,$13) ON CONFLICT(id) DO UPDATE SET value_type=EXCLUDED.value_type,cardinality=EXCLUDED.cardinality,is_unique=EXCLUDED.is_unique,is_indexed=EXCLUDED.is_indexed,forward_ident=EXCLUDED.forward_ident,reverse_ident=EXCLUDED.reverse_ident,is_required=EXCLUDED.is_required,deletion_marked_at=NULL,etype=EXCLUDED.etype,label=EXCLUDED.label,reverse_etype=EXCLUDED.reverse_etype,reverse_label=EXCLUDED.reverse_label WHERE attrs.app_id=EXCLUDED.app_id", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt), pg.Param.text(card), pg_bool_param(attr.unique), pg_bool_param(attr.index), pg.Param.uuid(fi), rev_param, pg_bool_param(attr.required), pg.Param.text(attr.forward.etype), pg.Param.text(attr.forward.label), rev_etype, rev_label], 205, .Auto)?
+            let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,on_delete,on_delete_reverse,is_required,deletion_marked_at,etype,label,reverse_etype,reverse_label) VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7,$8,$9,$10,$11::boolean,NULL,$12,$13,$14,$15) ON CONFLICT(id) DO UPDATE SET value_type=EXCLUDED.value_type,cardinality=EXCLUDED.cardinality,is_unique=EXCLUDED.is_unique,is_indexed=EXCLUDED.is_indexed,forward_ident=EXCLUDED.forward_ident,reverse_ident=EXCLUDED.reverse_ident,on_delete=EXCLUDED.on_delete,on_delete_reverse=EXCLUDED.on_delete_reverse,is_required=EXCLUDED.is_required,deletion_marked_at=NULL,etype=EXCLUDED.etype,label=EXCLUDED.label,reverse_etype=EXCLUDED.reverse_etype,reverse_label=EXCLUDED.reverse_label WHERE attrs.app_id=EXCLUDED.app_id", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt), pg.Param.text(card), pg_bool_param(attr.unique), pg_bool_param(attr.index), pg.Param.uuid(fi), rev_param, on_delete_param, on_delete_reverse_param, pg_bool_param(attr.required), pg.Param.text(attr.forward.etype), pg.Param.text(attr.forward.label), rev_etype, rev_label], 205, .Auto)?
             if n != 1 { fail pg.Error.Protocol("attr upsert did not affect exactly one row") }
             let _ = c.exec("DELETE FROM idents WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid), pg.Param.uuid(au)], 206, .Auto)?
         }
@@ -282,6 +296,50 @@ pub fn Storage.commit_plan(mut storage: Storage, app_id: str, plan: TransactionP
                 },
                 .None => {}
             }
+        }
+
+        // Soft-deleted attrs: keep the row (deletion-marked, not indexed,
+        // not unique, not required), keep its triples with all index flags
+        // cleared, and rename the idents into the tombstone namespace so the
+        // original ident names are free for a future add-attr.
+        for attr in plan.attrs_soft_delete {
+            let au = pg.decode_uuid(attr.id)?
+            let fi = pg.decode_uuid(attr.forward.id)?
+            let vt = if attr.value_type is .Ref { "ref" } else { "blob" }
+            let card = if attr.cardinality is .Many { "many" } else { "one" }
+            let rev = attr.reverse.clone()
+            let rev_param = match rev.clone() {
+                .Some(ident) => pg.Param.uuid(pg.decode_uuid(ident.id)?),
+                .None => sql_null_uuid(),
+            }
+            let on_delete_param = match attr.on_delete {
+                .Some(s) => pg.Param.text(s)
+                .None => pg.Param.null()
+            }
+            let on_delete_reverse_param = match attr.on_delete_reverse {
+                .Some(s) => pg.Param.text(s)
+                .None => pg.Param.null()
+            }
+            let (rev_etype, rev_label) = match rev {
+                .Some(ident) => (pg.Param.text(ident.etype), pg.Param.text(ident.label)),
+                .None => (pg.Param.null(), pg.Param.null()),
+            }
+            let marked_ms = match attr.deletion_marked_at {
+                .Some(ms) => ms
+                .None => 0
+            }
+            let n = c.exec("INSERT INTO attrs(id,app_id,value_type,cardinality,is_unique,is_indexed,forward_ident,reverse_ident,on_delete,on_delete_reverse,is_required,deletion_marked_at,etype,label,reverse_etype,reverse_label) VALUES($1,$2,$3,$4,false,false,$5,$6,$7,$8,false,to_timestamp($9::double precision / 1000.0),$10,$11,$12,$13) ON CONFLICT(id) DO UPDATE SET value_type=EXCLUDED.value_type,cardinality=EXCLUDED.cardinality,is_unique=false,is_indexed=false,is_required=false,forward_ident=EXCLUDED.forward_ident,reverse_ident=EXCLUDED.reverse_ident,on_delete=EXCLUDED.on_delete,on_delete_reverse=EXCLUDED.on_delete_reverse,deletion_marked_at=EXCLUDED.deletion_marked_at,etype=EXCLUDED.etype,label=EXCLUDED.label,reverse_etype=EXCLUDED.reverse_etype,reverse_label=EXCLUDED.reverse_label WHERE attrs.app_id=EXCLUDED.app_id", [pg.Param.uuid(au), pg.Param.uuid(aid), pg.Param.text(vt), pg.Param.text(card), pg.Param.uuid(fi), rev_param, on_delete_param, on_delete_reverse_param, pg.Param.text(std.text.show(marked_ms)), pg.Param.text(attr.forward.etype), pg.Param.text(attr.forward.label), rev_etype, rev_label], 210, .Auto)?
+            if n != 1 { fail pg.Error.Protocol("attr soft delete did not affect exactly one row") }
+            let _ = c.exec("DELETE FROM idents WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid), pg.Param.uuid(au)], 211, .Auto)?
+            let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(fi), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(attr.forward.etype), pg.Param.text(attr.forward.label)], 212, .Auto)?
+            match attr.reverse.clone() {
+                .Some(ident) => {
+                    let ri = pg.decode_uuid(ident.id)?
+                    let _ = c.exec("INSERT INTO idents(id,app_id,attr_id,etype,label) VALUES($1,$2,$3,$4,$5)", [pg.Param.uuid(ri), pg.Param.uuid(aid), pg.Param.uuid(au), pg.Param.text(ident.etype), pg.Param.text(ident.label)], 212, .Auto)?
+                },
+                .None => {}
+            }
+            let _ = c.exec("UPDATE triples SET ea=false,eav=false,av=false,ave=false,vae=false WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid), pg.Param.uuid(au)], 213, .Auto)?
         }
 
         for triple in plan.triples_upsert {

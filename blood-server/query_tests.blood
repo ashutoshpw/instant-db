@@ -12,6 +12,9 @@ fn seed_goals() -> AppDb {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     })
     db.put_attr(Attr {
         id: "gtitle",
@@ -23,6 +26,9 @@ fn seed_goals() -> AppDb {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     })
     db.put_attr(Attr {
         id: "gdone",
@@ -34,6 +40,9 @@ fn seed_goals() -> AppDb {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     })
     db.add_triple("g1", "gid", parse_json("\"g1\""), 1) ?? ()
     db.add_triple("g1", "gtitle", parse_json("\"ship\""), 2) ?? ()
@@ -104,6 +113,9 @@ test "nested link query includes related triples" {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     })
     db.put_attr(Attr {
         id: "uemail",
@@ -115,6 +127,9 @@ test "nested link query includes related triples" {
         index: true,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     })
     db.put_attr(Attr {
         id: "gowner",
@@ -126,6 +141,9 @@ test "nested link query includes related triples" {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     })
     db.add_triple("u1", "uid", parse_json("\"u1\""), 7) ?? ()
     db.add_triple("u1", "uemail", parse_json("\"a@example.com\""), 8) ?? ()
@@ -150,6 +168,9 @@ fn one_blob_attr(id: str, etype: str, label: str, unique: bool, index: bool) -> 
         index,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     }
 }
 
@@ -164,6 +185,9 @@ fn many_blob_attr(id: str, etype: str, label: str) -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     }
 }
 
@@ -184,6 +208,9 @@ fn seed_query_options() -> AppDb {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     })
     db.put_attr(one_blob_attr("uid", "users", "id", true, false))
     db.put_attr(one_blob_attr("uemail", "users", "email", true, true))
@@ -571,6 +598,9 @@ fn hidden_test_attr(id: str, etype: str, label: str, ident_id: str, value_type: 
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
+        deletion_marked_at: Option.None<i64>,
     }
 }
 
