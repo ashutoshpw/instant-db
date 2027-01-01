@@ -13,6 +13,7 @@ in `LOAD_EVIDENCE.md`; this file holds combined-head and cross-client evidence.
 | #15 | `8bf29a33` | `feat/blood-sync-tables` | `scripts/test.sh` full | pass 121/121, integration + restart ok (owner + independent) | `instant_blood_gate15`/`_mig` (dropped + recreated), 8924 |
 | #14 | `542a8086` | `feat/blood-file-storage` | focused file + live 413 check | pass 5/5 focused; live `PUT` over-cap CL → 413 | `instant_blood_storage_gate`/`_mig`, 8923 |
 | #14 | `1fd7a330` | `feat/blood-file-storage` | `scripts/test.sh` full | pass 122/122, integration + restart ok (owner + independent) | `instant_blood_gate14`/`_mig` (dropped + recreated), 8923 |
+| #25 | `1a5d47ef` | `feat/blood-scaling` | `scripts/test.sh` full | pass 120/120, integration + TLS + restart ok (independent) | `instant_blood_scaling_test`/`_mig_test` (dropped + recreated), 8913 |
 
 #13 `0032b9e8` is not the final fix head: remaining bounded admin body cap,
 non-empty POST `/admin/schema`, and stock admin tx step translation are in
@@ -40,6 +41,17 @@ idempotent repeat adds no row). Re-review verdict: approve (plan complete and
 delete-only, atomicity relied on, cap contract untouched). Independent gate
 on `1fd7a330`: 122/122, exit 0, restart persistence ok. Evidence posted on
 the PR; awaiting maintainer merge decision.
+
+#25 scaling lane (2026-01-01): `1a5d47ef` on `feat/blood-scaling` adds
+`scaling.blood` (+214: Postgres LISTEN/NOTIFY refresh fan-out with
+self-origin suppression) and `scaling_tests.blood` (+254: one focused
+`@tag("postgres")` two-process regression). Focused run passed=1 failed=0
+(port 8913); independent exact-head full gate passed 120/120, exit 0, with
+fresh dropped/recreated DBs (`instant_blood_scaling_test`/`_mig_test`, port
+8913); integration, TLS, and restart blocks green. Diff touches only the two
+new files. Evidence comment posted on PR #25; exact-head review delegate
+pinned to `1a5d47ef` launched. Rooms/presence cross-process replication
+remains deferred to Task B.
 
 ## Stock-client pre-check (2026-01-01, informational)
 
