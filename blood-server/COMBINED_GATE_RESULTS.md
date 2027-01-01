@@ -494,3 +494,39 @@ migrations + seeded app/token, port 8940):
   classification (not gating stock user-tx success); guest query remains the
   separate Blood 403 fail-closed CEL requirement; as-email/as-token status
   parity holds.
+
+### #28 auth-review-fix owner completion `311346a8` (13:36 UTC)
+
+- `auth-review-fix-20270101-1322` pushed `311346a8` to
+  `origin/feat/blood-auth-parity` (PR #28; parent `2337e790`, hooks ran, clean).
+  - `server.blood`: `query_param`/`url_decode` (first-occurrence-wins duplicates,
+    %XX/`+` decoding, malformed escapes -> absent) and header-first `app_id`
+    resolution in `handle_http_route_with_storage`; missing/non-UUID gives same
+    `400 {"message":"missing app id"}` shape; `?app_id=` no longer stripped.
+  - `auth.blood`: `link_guest` writes upstream `$users.linkedPrimaryUser` ref
+    triple (guest -> primary) when email user already exists; create path still
+    upgrades in place. New seeded `linkedPrimaryUser`/`linkedGuestUsers` catalog
+    attrs (catalog counts 10->11 / 11->12, both seed lists); reported as catalog
+    `"system"`. Documented simplification: `ON CONFLICT DO NOTHING` keeps first
+    link on re-verify (upstream replaces).
+  - `auth_tests.blood`: same single focused `@tag("postgres")` test extended
+    with query-only acceptance, header-over-query precedence, tenant binding
+    (app A token rejected when id resolves to app B via header or query),
+    non-UUID error shapes, `query_param` decode/duplicate/absence, guest-link
+    assertions.
+  - `protocol_tests.blood`: hidden-attrs expectation 4->5 (keeps leak assertion).
+- Owner gate: fresh DBs, `./scripts/test.sh` exit 0, **117/117 passed, 0 failed,
+  0 refused**, release build ok, integration + restart integration ok.
+- Independent exact-head re-review `review-auth-311346a8-20270101-1340` launched
+  against `311346a8` (read-only, fresh DBs, port 8914).
+
+### #13 admin-cap writer state (13:34 UTC checkpoint)
+
+- Published `2fc60e09` (fix(admin): enforce shared HTTP body cap contract on
+  admin routes); working tree has `admin_tests.blood` raw-TCP framing test and
+  `scripts/test.sh` reorder (live server started before `blood test`) plus
+  `server.blood` cap changes. Latest working-tree gate 124/125: declared
+  oversized expected 413 got 400; focused transport diagnosis ongoing. Owner
+  instructed to retain transport assertions and push only when gate green;
+  independent re-review will be tied to the actual published SHA. Prior delta
+  `8a093514` remains approved 124/124.
