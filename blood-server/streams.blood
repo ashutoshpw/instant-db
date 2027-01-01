@@ -676,6 +676,29 @@ pub fn StreamStore.unsubscribe_by_event(mut s: StreamStore, session_id: str, eve
     false
 }
 
+// True once a stream has been completed or aborted.
+pub fn StreamStore.is_terminal(s: StreamStore, stream_id: str) -> bool {
+    match s.streams.lookup(stream_id) {
+        .Some(meta) => meta.done || meta.has_abort_reason
+        .None => false,
+    }
+}
+
+// Number of chunks at or after `cursor` that still have unread characters.
+fn unread_chunk_count(meta: StreamMeta, cursor: i64) -> i64 {
+    let count: i64 = 0
+    let i: u64 = 0
+    while i < meta.chunks.len() {
+        let c = meta.chunks[i].clone()
+        let end = c.offset + c.data.len().to_i64()
+        if end > cursor {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
 pub fn StreamStore.reader_batch(r: StreamReader, meta: StreamMeta) -> StreamReadBatch {
     let cursor = r.cursor
     let out: Vec<StreamChunk> = []
@@ -695,14 +718,18 @@ pub fn StreamStore.reader_batch(r: StreamReader, meta: StreamMeta) -> StreamRead
         i += 1
     }
     let start = if out.len() > 0 { out[0].offset } else { meta.total_offset }
+    // Terminal flags only ride the window that actually drains the backlog.
+    // A capped window leaves unread chunks behind, so advertising done/abort
+    // here would close the client iterator before the tail is delivered.
+    let final_window = unread_chunk_count(meta.clone(), cursor) <= r.max_inflight
     StreamReadBatch {
         stream_id: meta.stream_id.clone(),
         client_id: meta.client_id.clone(),
         chunks: out,
         offset: start,
-        done: meta.done,
+        done: final_window && meta.done,
         abort_reason: meta.abort_reason.clone(),
-        has_abort_reason: meta.has_abort_reason,
+        has_abort_reason: final_window && meta.has_abort_reason,
     }
 }
 
@@ -738,7 +765,7 @@ pub fn StreamStore.poll_reader(mut s: StreamStore, reader_id: str) -> StreamRead
 // Polls every reader subscribed to a stream, advancing cursors. Readers whose
 // window is empty and whose stream is not done are omitted so the protocol
 // layer stays quiet; undelivered chunks stay behind the cursor and are
-// re-batched on the next poll. A terminal batch (done or abort with no new
+// re-batched on the next poll. A terminal batch (done or abort with no unread
 // data) is delivered exactly once, then the reader is flagged finished.
 pub fn StreamStore.poll_stream(mut s: StreamStore, stream_id: str) -> Vec<StreamDelivery> {
     let out: Vec<StreamDelivery> = []
@@ -761,25 +788,36 @@ pub fn StreamStore.poll_stream(mut s: StreamStore, stream_id: str) -> Vec<Stream
                 i += 1
                 continue
             }
-            let batch = match s.streams.lookup(r.stream_id.clone()) {
-                .Some(found) => StreamStore.reader_batch(r.clone(), found.clone())
-                .None => StreamReadBatch {
+            let meta = match s.streams.lookup(r.stream_id.clone()) {
+                .Some(found) => found
+                .None => StreamMeta {
                     stream_id: r.stream_id.clone(),
+                    app_id: "".clone(),
                     client_id: "".clone(),
+                    reconnect_token: "".clone(),
+                    rule_params: "".clone(),
+                    writer_session: "".clone(),
                     chunks: [],
-                    offset: r.cursor,
+                    total_offset: r.cursor,
                     done: false,
                     abort_reason: "".clone(),
                     has_abort_reason: false,
                 }
             }
+            let batch = StreamStore.reader_batch(r.clone(), meta.clone())
             let advanced_cursor = if batch.chunks.len() > 0 {
                 let last = batch.chunks[batch.chunks.len() - 1].clone()
                 last.offset + last.data.len().to_i64()
             } else {
                 r.cursor
             }
-            if batch.chunks.len() > 0 {
+            // A capped window can leave unread chunks behind the cursor even
+            // when the stream is already done or aborted. reader_batch only
+            // carries terminal flags on the window that drains the backlog, so
+            // only that batch flags the reader finished; earlier windows keep
+            // the reader live for the next poll.
+            let is_last = batch.done || batch.has_abort_reason
+            if batch.chunks.len() > 0 || is_last {
                 let updated = StreamReader {
                     reader_id: r.reader_id.clone(),
                     stream_id: r.stream_id.clone(),
@@ -787,27 +825,9 @@ pub fn StreamStore.poll_stream(mut s: StreamStore, stream_id: str) -> Vec<Stream
                     cursor: advanced_cursor,
                     event_id: r.event_id.clone(),
                     max_inflight: r.max_inflight,
-                    finished: r.finished,
+                    finished: is_last,
                 }
                 s.readers.insert(key.clone(), updated)
-            }
-            let terminal = batch.chunks.len() == 0 && (batch.done || batch.has_abort_reason)
-            if batch.chunks.len() > 0 || terminal {
-                // Any batch carrying done/abort is the reader's terminal
-                // delivery; never repeat it on later polls.
-                let is_last = terminal || batch.done || batch.has_abort_reason
-                if is_last {
-                    let updated = StreamReader {
-                        reader_id: r.reader_id.clone(),
-                        stream_id: r.stream_id.clone(),
-                        session_id: r.session_id.clone(),
-                        cursor: advanced_cursor,
-                        event_id: r.event_id.clone(),
-                        max_inflight: r.max_inflight,
-                        finished: true,
-                    }
-                    s.readers.insert(key.clone(), updated)
-                }
                 out.push(StreamDelivery {
                     session_id: r.session_id.clone(),
                     event_id: r.event_id.clone(),

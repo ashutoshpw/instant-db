@@ -767,7 +767,7 @@ priv fn handle_append_stream(mut store: Store, session: Session, msg: std.json.V
     let replies: Vec<str> = []
     replies.push(stream_flushed_json(meta.stream_id.clone(), meta.total_offset, meta.done))
     let peers: Vec<PeerMessage> = []
-    let deliveries = store.streams.poll_stream(stream_id.clone())
+    let deliveries = poll_stream_deliveries(mut store, stream_id.clone())
     fan_out_stream_deliveries(mut replies, mut peers, session.app_id.clone(), session.id.clone(), deliveries)
     HandleResult {
         replies: replies,
@@ -793,7 +793,7 @@ priv fn handle_subscribe_stream(mut store: Store, session: Session, msg: std.jso
     }
     let replies: Vec<str> = []
     let peers: Vec<PeerMessage> = []
-    let deliveries = store.streams.poll_stream(reader.stream_id.clone())
+    let deliveries = poll_stream_deliveries(mut store, reader.stream_id.clone())
     fan_out_stream_deliveries(mut replies, mut peers, session.app_id.clone(), session.id.clone(), deliveries)
     HandleResult {
         replies: replies,
@@ -816,6 +816,36 @@ priv fn handle_unsubscribe_stream(mut store: Store, session: Session, msg: std.j
         refresh_app: Option.None<str>,
         peer_messages: [],
     }
+}
+
+// Polls readers once, then keeps polling while the stream is already terminal
+// so a backlog larger than one max_inflight window drains in this request.
+// Active streams stay windowed: the next append or subscribe triggers the next
+// poll instead of one request carrying the whole backlog.
+priv fn poll_stream_deliveries(mut store: Store, stream_id: str) -> Vec<StreamDelivery> {
+    let out: Vec<StreamDelivery> = []
+    let terminal = StreamStore.is_terminal(store.streams.clone(), stream_id.clone())
+    let batch = store.streams.poll_stream(stream_id.clone())
+    let j: u64 = 0
+    while j < batch.len() {
+        out.push(batch[j].clone())
+        j += 1
+    }
+    if terminal {
+        let more = batch.len() > 0
+        while more {
+            let next = store.streams.poll_stream(stream_id.clone())
+            let k: u64 = 0
+            while k < next.len() {
+                out.push(next[k].clone())
+                k += 1
+            }
+            if next.len() == 0 {
+                more = false
+            }
+        }
+    }
+    out
 }
 
 priv fn fan_out_stream_deliveries(mut replies: Vec<str>, mut peers: Vec<PeerMessage>, app_id: str, sender_session: str, deliveries: Vec<StreamDelivery>) {

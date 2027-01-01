@@ -966,6 +966,58 @@ test "stream ops cover start, append fan-out, resume, errors, and unsubscribe" {
     assert cross.replies[0].contains("stream does not exist")
 }
 
+test "stream terminal append delivers backlog beyond one window before done" {
+    let store = Store.new()
+    let writer = Session.new("w1")
+    let reader = Session.new("r1")
+    handle_message(mut store, mut writer, init_msg("app-a", "i1"), 1)
+    handle_message(mut store, mut reader, init_msg("app-a", "i2"), 2)
+
+    let start = handle_message(mut store, mut writer, r#"{"op":"start-stream","client-id":"c1","reconnect-token":"tok","client-event-id":"st1"}"#, 3)
+    let sid = json_str_field(prt_json(start.replies[0].clone()), "stream-id") ?? ""
+    assert sid.len() > 0
+
+    // A live reader subscribes before the terminal append lands.
+    let sub = handle_message(mut store, mut reader, "{\"op\":\"subscribe-stream\",\"stream-id\":\"${sid}\",\"client-event-id\":\"sb1\"}", 4)
+    assert sub.replies.len() == 0
+    assert sub.peer_messages.len() == 0
+
+    // 20 chunks exceed the 16-chunk read window in a single done append.
+    let chunks = std.bytes.Bytes.new()
+    chunks.push_byte(0x5b)
+    let n: u64 = 0
+    while n < 20 {
+        if n > 0 {
+            chunks.push_byte(0x2c)
+        }
+        chunks.push_str("\"x\"")
+        n += 1
+    }
+    chunks.push_byte(0x5d)
+    let chunks_text = chunks.to_str() ?? "[]"
+    let ap = handle_message(mut store, mut writer, "{\"op\":\"append-stream\",\"stream-id\":\"${sid}\",\"chunks\":${chunks_text},\"offset\":0,\"done\":true,\"client-event-id\":\"ap1\"}", 5)
+    assert ap.replies.len() == 1
+    assert ap.replies[0].contains("\"op\":\"stream-flushed\"")
+    assert ap.replies[0].contains("\"offset\":20")
+    assert ap.replies[0].contains("\"done\":true")
+
+    // Every backlog window is delivered in order; only the window that reaches
+    // the end of the stream carries done, so the reader is not closed at 16.
+    assert ap.peer_messages.len() == 2
+    assert ap.peer_messages[0].session_id == "r1"
+    assert ap.peer_messages[0].text.contains("\"client-event-id\":\"sb1\"")
+    assert ap.peer_messages[0].text.contains("\"content\":\"xxxxxxxxxxxxxxxx\"")
+    assert ap.peer_messages[0].text.contains("\"offset\":0")
+    assert !ap.peer_messages[0].text.contains("\"done\":true")
+    assert ap.peer_messages[1].text.contains("\"content\":\"xxxx\"")
+    assert ap.peer_messages[1].text.contains("\"offset\":16")
+    assert ap.peer_messages[1].text.contains("\"done\":true")
+
+    // The terminal window finishes the reader; a later poll stays quiet.
+    let quiet = StreamStore.poll_stream(mut store.streams, sid.clone())
+    assert quiet.len() == 0
+}
+
 @tag("postgres")
 test "postgres init and queries hide system refresh token attrs and triples" {
     provide { std.sys.Host } {
