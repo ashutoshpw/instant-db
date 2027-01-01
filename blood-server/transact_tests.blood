@@ -30,6 +30,21 @@ fn delete_attr_seed_db() -> AppDb fails { ModelError } {
     db
 }
 
+// Seed for the restore-attr tests: gtitle carries unique/index/required,
+// an on-delete policy, a reverse identity, and one preserved triple so a
+// restore can be checked against every snapshot field.
+fn restore_seed_db() -> AppDb fails { ModelError } {
+    let db = AppDb.new("app")
+    let steps = tx_json(r#"[
+        ["add-attr", {"id":"gid","value-type":"blob","cardinality":"one","forward-identity":["i0","goals","id"],"unique?":true,"index?":false}],
+        ["add-attr", {"id":"gtitle","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","title"],"reverse-identity":["ri1","tasks","goal"],"unique?":true,"index?":true,"required?":true,"on-delete":"cascade"}],
+        ["add-attr", {"id":"gstatus","value-type":"blob","cardinality":"one","forward-identity":["i2","goals","status"],"unique?":false,"index?":false}],
+        ["add-triple", "g1", "gtitle", "ship"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 1)?
+    db
+}
+
 test "add-attr and add-triple persist an entity" {
     let db = AppDb.new("app")
     let steps = tx_json(r#"[
@@ -988,4 +1003,243 @@ test "delete_attr_then_add_attr_same_label_gets_new_id" {
     }
     assert err2.contains("identity")
     assert db.attrs.lookup("gtomb").is_none()
+}
+
+test "restore_attr_restores_identities_and_starts_not_indexed" {
+    let db = restore_seed_db()?
+    let del = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, del, 2000)?
+    // Sanity: the tombstone snapshot has renamed idents and cleared flags.
+    match db.attrs.lookup("gtitle") {
+        .Some(attr) => {
+            assert attr.forward.etype == "gtitle_deleted$$goals"
+            assert attr.forward.label == "gtitle_deleted$$title"
+            assert !attr.index
+        }
+        .None => assert false
+    }
+    let res = tx_json(r#"[["restore-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, res, 3000)?
+    // The attr is live again with its original identities, cleared deletion
+    // mark, and restored metadata snapshot.
+    let attr = db.attr("gtitle")?
+    assert attr.id == "gtitle"
+    assert attr.forward.etype == "goals"
+    assert attr.forward.label == "title"
+    match attr.reverse {
+        .Some(r) => {
+            assert r.id == "ri1"
+            assert r.etype == "tasks"
+            assert r.label == "goal"
+        }
+        .None => assert false
+    }
+    match attr.deletion_marked_at {
+        .None => {}
+        .Some(_) => assert false
+    }
+    match attr.on_delete {
+        .Some(s) => assert s == "cascade"
+        .None => assert false
+    }
+    // Deliberately starts not-indexed / not-required / not-unique even
+    // though the pre-delete snapshot had them true; the caller must
+    // re-enable them via update-attr.
+    assert !attr.unique
+    assert !attr.index
+    assert !attr.required
+    // The preserved triple is visible again through the fallback scan and
+    // new writes resolve the attr.
+    assert db.values_for("g1", "gtitle").len() == 1
+    let add = tx_json(r#"[["add-triple","g2","gtitle","sail"]]"#)
+    apply_tx_steps(mut db, add, 3500)?
+    assert db.values_for("g2", "gtitle").len() == 1
+    // setup + delete + restore + add-triple.
+    assert db.tx_id == 4
+}
+
+test "restore_attr_rejects_live_unknown_and_cross_app_attr" {
+    let db = restore_seed_db()?
+    // A live attr of this app resolves as unknown for restore.
+    let live = tx_json(r#"[["restore-attr","gstatus"]]"#)
+    let err = try {
+        apply_tx_steps(mut db, live, 2000)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err == "gstatus"
+    // An unknown id — including a well-formed uuid belonging to another
+    // app (cross-app ids are never in this app's catalog) — is unknown.
+    let unknown = tx_json(r#"[["restore-attr","ffffffff-ffff-4fff-8fff-ffffffffffff"]]"#)
+    let err2 = try {
+        apply_tx_steps(mut db, unknown, 2000)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err2 == "ffffffff-ffff-4fff-8fff-ffffffffffff"
+    let garbage = tx_json(r#"[["restore-attr","nope"]]"#)
+    let err3 = try {
+        apply_tx_steps(mut db, garbage, 2000)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err3 == "nope"
+    // A restored attr is live again, so a second restore is rejected.
+    let del = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, del, 2000)?
+    let res = tx_json(r#"[["restore-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, res, 3000)?
+    let again = tx_json(r#"[["restore-attr","gtitle"]]"#)
+    let err4 = try {
+        apply_tx_steps(mut db, again, 3500)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err4 == "gtitle"
+    // The rejected txs did not bump tx_id.
+    assert db.tx_id == 3
+}
+
+test "restore_attr_rolls_back_on_commit_validation_failure" {
+    let db = restore_seed_db()?
+    let del = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, del, 2000)?
+    let base = db.clone()
+    // The restore step succeeds, then a later step fails (an unknown attr
+    // id): apply_tx_steps fails and the whole tx is discarded.
+    let steps = tx_json(r#"[
+        ["restore-attr","gtitle"],
+        ["add-triple","g1","missing-attr","x"]
+    ]"#)
+    let next = base.clone()
+    let err = try {
+        apply_tx_steps(mut next, steps, 3000)?
+        ""
+    } catch {
+        ModelError.UnknownAttr { id } => id.clone()
+        _ => "unexpected error"
+    }
+    assert err == "missing-attr"
+    // Every server transact path (websocket storage and in-memory, admin,
+    // impersonated) clones the pre-tx db, applies into the clone, and
+    // discards the clone on any failure without committing a plan, so the
+    // surviving durable state keeps the attr deletion-marked with
+    // tombstoned idents, unchanged triples, and the old tx id.
+    match base.attrs.lookup("gtitle") {
+        .Some(attr) => {
+            match attr.deletion_marked_at {
+                .Some(ms) => assert ms == 2000
+                .None => assert false
+            }
+            assert attr.forward.etype == "gtitle_deleted$$goals"
+            assert attr.forward.label == "gtitle_deleted$$title"
+            assert !attr.index
+        }
+        .None => assert false
+    }
+    let kept: u64 = 0
+    for t in base.triples {
+        if t.a == "gtitle" { kept += 1 }
+    }
+    assert kept == 1
+    assert base.values_for("g1", "gtitle").len() == 0
+    assert base.tx_id == 2
+    // Nothing was half-committed: a fresh restore of the same attr on the
+    // surviving state succeeds.
+    let retry = base.clone()
+    let res = tx_json(r#"[["restore-attr","gtitle"]]"#)
+    apply_tx_steps(mut retry, res, 3000)?
+    let retry_attr = retry.attr("gtitle")?
+    assert retry_attr.forward.label == "title"
+}
+
+test "restore_attr_then_delete_attr_commits_deletion_marked" {
+    let db = restore_seed_db()?
+    let del = tx_json(r#"[["delete-attr","gtitle"]]"#)
+    apply_tx_steps(mut db, del, 2000)?
+    let before = db.clone()
+    // Restore followed by delete in the same tx: the net outcome is the
+    // deletion-marked attr; no restored-attr state is observable.
+    let steps = tx_json(r#"[
+        ["restore-attr","gtitle"],
+        ["delete-attr","gtitle"]
+    ]"#)
+    apply_tx_steps(mut db, steps, 3000)?
+    match db.attrs.lookup("gtitle") {
+        .Some(attr) => {
+            match attr.deletion_marked_at {
+                .Some(ms) => assert ms == 3000
+                .None => assert false
+            }
+            assert attr.forward.etype == "gtitle_deleted$$goals"
+            assert attr.forward.label == "gtitle_deleted$$title"
+            assert !attr.unique
+            assert !attr.index
+            assert !attr.required
+        }
+        .None => assert false
+    }
+    assert db.values_for("g1", "gtitle").len() == 0
+    let kept: u64 = 0
+    for t in db.triples {
+        if t.a == "gtitle" { kept += 1 }
+    }
+    assert kept == 1
+    // The net plan has no attr writes: the final commit only sees the
+    // deletion-marked attr again (equal snapshot, new mark time), so no
+    // partial index/job side effects are committed.
+    let plan = TransactionPlan.between(before, db.clone())
+    assert plan.attrs_upsert.len() == 0
+    assert plan.attrs_soft_delete.len() == 0
+    assert plan.attrs_delete.len() == 0
+    assert plan.triples_upsert.len() == 0
+    assert plan.triples_delete.len() == 0
+    assert db.tx_id == 3
+}
+
+test "add_attr_rejects_forward_equal_reverse_ident_pair" {
+    // F4: a forward identity equal to the attr's own reverse identity
+    // occupies the same ident pair twice; it must be BadAttr at the
+    // validation layer, not a storage-level uniqueness failure.
+    let db = AppDb.new("app")
+    let add = tx_json(r#"[["add-attr",{"id":"selfpair","value-type":"blob","cardinality":"one","forward-identity":["i1","goals","title"],"reverse-identity":["i2","goals","title"],"unique?":false,"index?":false}]]"#)
+    let err = try {
+        apply_tx_steps(mut db, add, 1)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err.contains("identity")
+    assert db.attrs.lookup("selfpair").is_none()
+    // The same self-collision through update-attr is BadAttr too.
+    let seed = tx_json(r#"[
+        ["add-attr", {"id":"ok","value-type":"blob","cardinality":"one","forward-identity":["i3","goals","score"],"reverse-identity":["i4","tasks","goal"],"unique?":false,"index?":false}]
+    ]"#)
+    apply_tx_steps(mut db, seed, 1)?
+    let upd = tx_json(r#"[["update-attr", {"id":"ok","reverse-identity":["i5","goals","score"]}]]"#)
+    let err2 = try {
+        apply_tx_steps(mut db, upd, 2)?
+        ""
+    } catch {
+        ModelError.BadAttr { message } => message.clone()
+        _ => "unexpected error"
+    }
+    assert err2.contains("identity")
+    match db.attr("ok")?.reverse {
+        .Some(r) => {
+            assert r.etype == "tasks"
+            assert r.label == "goal"
+        }
+        .None => assert false
+    }
+    assert db.tx_id == 1
 }

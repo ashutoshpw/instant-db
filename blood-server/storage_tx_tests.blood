@@ -772,24 +772,288 @@ test "schema_ops_postgres_soft_delete_partial_index_excluded" {
         let triple_count = q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_u)], 360)?
         assert triple_count == "1"
 
-        // Whole-app reads exclude the soft-deleted attr and its triples, and
-        // the live catalog attrs still load.
+        // Whole-app reads carry the soft-deleted attr as a tombstone row
+        // (deletion-marked, renamed idents) so model-level ident validation
+        // stays tombstone-aware on storage-backed deployments; its
+        // preserved triples remain excluded.
         let snap = match Storage.load_app(mut storage, aid.clone())? {
             .Some(s) => s,
             .None => fail StorageError.Codec { message: "expected app snapshot" },
         }
         let saw_tomb = false
         for attr in snap.attrs {
-            if attr.id == attr_title { saw_tomb = true }
+            if attr.id == attr_title {
+                saw_tomb = true
+                match attr.deletion_marked_at {
+                    .Some(_) => {}
+                    .None => assert false
+                }
+                assert attr.forward.etype == "${attr_title}_deleted$$goal"
+                assert attr.forward.label == "${attr_title}_deleted$$title"
+                assert !attr.index
+            }
         }
-        assert !saw_tomb
+        assert saw_tomb
         let saw_tomb_triple = false
         for triple in snap.triples {
             if triple.a == attr_title { saw_tomb_triple = true }
         }
         assert !saw_tomb_triple
-        // 19 shared catalog attrs, own attr excluded.
-        assert snap.attrs.len() == 19
+        // 19 shared catalog attrs + the app's tombstoned attr.
+        assert snap.attrs.len() == 20
         assert snap.triples.len() == 0
+    }
+}
+
+@tag("postgres")
+test "schema_ops_postgres_restore_attr_ident_collision_rolls_back" {
+    provide { std.sys.Host } {
+        let storage = open_test_storage()?
+        defer Storage.close(move storage)
+        let aid = new_uuid()?
+        defer cleanup_app(mut storage, aid)?
+
+        let aid_u = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_x = new_uuid()?
+        let ident_x = new_uuid()?
+        let attr_y = new_uuid()?
+        let ident_y = new_uuid()?
+        let attr_f4 = new_uuid()?
+        let ident_f4 = new_uuid()?
+        let ident_f4_rev = new_uuid()?
+        let entity = new_uuid()?
+
+        let a_x = Attr {
+            id: attr_x.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_x.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: true,
+            required: false,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
+        }
+        let t_x = Triple { e: entity.clone(), a: attr_x.clone(), v: test_json_str("\"Stopa\""), t: 1 }
+        let seed_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [a_x.clone()],
+            attrs_delete: [],
+            attrs_soft_delete: [],
+            triples_upsert: [t_x.clone()],
+            triples_delete: [],
+        }
+        let _ = Storage.commit_plan(mut storage, aid.clone(), seed_plan)?
+
+        // Soft-delete X exactly as AppDb.soft_delete_attr produces: the
+        // tombstoned snapshot with idents renamed into the tombstone
+        // namespace.
+        let a_x_tomb = Attr {
+            id: attr_x.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident {
+                id: ident_x.clone(),
+                etype: "${attr_x}_deleted$$goal".clone(),
+                label: "${attr_x}_deleted$$title".clone(),
+            },
+            reverse: .None,
+            unique: false,
+            index: false,
+            required: false,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.Some(1234),
+        }
+        let del_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [],
+            attrs_delete: [],
+            attrs_soft_delete: [a_x_tomb.clone()],
+            triples_upsert: [],
+            triples_delete: [],
+        }
+        let _ = Storage.commit_plan(mut storage, aid.clone(), del_plan)?
+
+        // Y re-uses the freed (goal,title) pair while X is tombstoned.
+        let a_y = Attr {
+            id: attr_y.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: ident_y.clone(), etype: "goal".clone(), label: "title".clone() },
+            reverse: .None,
+            unique: false,
+            index: false,
+            required: false,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+            deletion_marked_at: Option.None<i64>,
+        }
+        let readd_plan = TransactionPlan {
+            app_id: aid.clone(),
+            attrs_upsert: [a_y.clone()],
+            attrs_delete: [],
+            attrs_soft_delete: [],
+            triples_upsert: [],
+            triples_delete: [],
+        }
+        let _ = Storage.commit_plan(mut storage, aid.clone(), readd_plan)?
+
+        let tx_count_sql = "SELECT count(*)::text FROM transactions WHERE app_id=$1"
+        let tx_count = q_text(mut storage, tx_count_sql, [pg.Param.uuid(aid_u)], 370)?
+        assert tx_count == "3"
+
+        // The snapshot is tombstone-aware: X loads as a deletion-marked attr
+        // with its renamed idents, Y as live. This is the validation view
+        // the F1 fix rests on.
+        let snap1 = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        let db1 = AppDb.from_snapshot(snap1)
+        match db1.attrs.lookup(attr_x.clone()) {
+            .Some(attr) => {
+                match attr.deletion_marked_at {
+                    .Some(ms) => assert ms == 1234
+                    .None => assert false
+                }
+                assert attr.forward.etype == "${attr_x}_deleted$$goal"
+                assert attr.forward.label == "${attr_x}_deleted$$title"
+            }
+            .None => assert false
+        }
+        let y_live = db1.attr(attr_y.clone())?
+        assert y_live.forward.label == "title"
+
+        // restore-attr of X collides with live Y's (goal,title) pair:
+        // BadAttr at the validation layer, and the failed tx leaves the
+        // stored rows completely untouched (atomic rollback).
+        let res_steps = tx_json("[[\"restore-attr\",\"${attr_x}\"]]")
+        let err = try {
+            apply_tx_steps(mut db1, res_steps, 5000)?
+            ""
+        } catch {
+            ModelError.BadAttr { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert err.contains("already used")
+        let attr_x_u = try { pg.decode_uuid(attr_x)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let attr_y_u = try { pg.decode_uuid(attr_y)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let marked = q_text(mut storage, "SELECT (deletion_marked_at IS NOT NULL)::int::text FROM attrs WHERE app_id=$1 AND id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_x_u)], 371)?
+        assert marked == "1"
+        let ident_state = q_text(mut storage, "SELECT etype || '/' || label FROM idents WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_x_u)], 372)?
+        assert ident_state == "${attr_x}_deleted$$goal/${attr_x}_deleted$$title"
+        let y_state = q_text(mut storage, "SELECT (a.deletion_marked_at IS NULL)::int::text || i.etype || '/' || i.label FROM idents i JOIN attrs a ON a.app_id=i.app_id AND a.id=i.attr_id WHERE i.app_id=$1 AND i.attr_id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_y_u)], 373)?
+        assert y_state == "1goal/title"
+        let tx_count2 = q_text(mut storage, tx_count_sql, [pg.Param.uuid(aid_u)], 374)?
+        assert tx_count2 == "3"
+
+        // F1: an add-attr re-using the exact tombstoned pair
+        // (<old-uuid>_deleted$<e>, <old-uuid>_deleted$<l>) is BadAttr like
+        // on the in-memory model — before the fix this passed validation and
+        // died on the Postgres pair constraint as a storage failure.
+        let add_tomb = tx_json("[[\"add-attr\",{\"id\":\"${attr_f4}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"fx\",\"${attr_x}_deleted$$goal\",\"${attr_x}_deleted$$title\"],\"unique?\":false,\"index?\":false}]]")
+        let err2 = try {
+            apply_tx_steps(mut db1, add_tomb, 5000)?
+            ""
+        } catch {
+            ModelError.BadAttr { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert err2.contains("already used")
+        // The same tombstoned pair through update-attr is BadAttr too.
+        let upd_tomb = tx_json("[[\"update-attr\",{\"id\":\"${attr_y}\",\"forward-identity\":[\"fy\",\"${attr_x}_deleted$$goal\",\"${attr_x}_deleted$$title\"]}]]")
+        let err3 = try {
+            apply_tx_steps(mut db1, upd_tomb, 5000)?
+            ""
+        } catch {
+            ModelError.BadAttr { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert err3.contains("already used")
+        // F4: a forward pair equal to the attr's own reverse pair is BadAttr
+        // at the validation layer instead of an idents-table violation.
+        let self_pair = tx_json("[[\"add-attr\",{\"id\":\"${attr_f4}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"i9\",\"goal\",\"f4\"],\"reverse-identity\":[\"i10\",\"goal\",\"f4\"],\"unique?\":false,\"index?\":false}]]")
+        let _ident_f4 = ident_f4
+        let _ident_f4_rev = ident_f4_rev
+        let err4 = try {
+            apply_tx_steps(mut db1, self_pair, 5000)?
+            ""
+        } catch {
+            ModelError.BadAttr { message } => message.clone()
+            _ => "unexpected error"
+        }
+        assert err4.contains("already used")
+        let tx_count3 = q_text(mut storage, tx_count_sql, [pg.Param.uuid(aid_u)], 375)?
+        assert tx_count3 == "3"
+
+        // Happy path: soft-delete Y through the model + plan commit, then
+        // restore X and commit. The restore resurrects X live with its
+        // original identities and not-indexed start state; the preserved
+        // triple's stale index flags stay false.
+        let snap2 = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        let db2 = AppDb.from_snapshot(snap2)
+        let next2 = db2.clone()
+        let del_y = tx_json("[[\"delete-attr\",\"${attr_y}\"]]")
+        apply_tx_steps(mut next2, del_y, 6000)?
+        let y_del_plan = TransactionPlan.between(db2, next2.clone())
+        let _ = Storage.commit_plan(mut storage, aid.clone(), y_del_plan)?
+        let snap3 = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        let db3 = AppDb.from_snapshot(snap3)
+        let next3 = db3.clone()
+        let res_ok = tx_json("[[\"restore-attr\",\"${attr_x}\"]]")
+        apply_tx_steps(mut next3, res_ok, 7000)?
+        let restored = next3.attr(attr_x.clone())?
+        assert restored.forward.etype == "goal"
+        assert restored.forward.label == "title"
+        assert !restored.index
+        let res_plan = TransactionPlan.between(db3, next3.clone())
+        let _ = Storage.commit_plan(mut storage, aid.clone(), res_plan)?
+
+        let x_state = q_text(mut storage, "SELECT (deletion_marked_at IS NULL)::int::text || is_indexed::int::text || is_unique::int::text || is_required::int::text FROM attrs WHERE app_id=$1 AND id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_x_u)], 376)?
+        assert x_state == "1000"
+        let x_idents = q_text(mut storage, "SELECT etype || '/' || label FROM idents WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_x_u)], 377)?
+        assert x_idents == "goal/title"
+        let y_idents = q_text(mut storage, "SELECT etype || '/' || label FROM idents WHERE app_id=$1 AND attr_id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(attr_y_u)], 378)?
+        assert y_idents == "${attr_y}_deleted$$goal/${attr_y}_deleted$$title"
+        let entity_u = try { pg.decode_uuid(entity)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let flags = q_text(mut storage, "SELECT ea::int::text || ',' || eav::int::text || ',' || av::int::text || ',' || ave::int::text || ',' || vae::int::text FROM triples WHERE app_id=$1 AND entity_id=$2 AND attr_id=$3", [pg.Param.uuid(aid_u), pg.Param.uuid(entity_u), pg.Param.uuid(attr_x_u)], 379)?
+        assert flags == "0,0,0,0,0"
+        // The restored attr's preserved triple is visible again through the
+        // whole-app read (fallback scan).
+        let snap4 = match Storage.load_app(mut storage, aid.clone())? {
+            .Some(s) => s,
+            .None => fail StorageError.Codec { message: "expected app snapshot" },
+        }
+        let saw_restored = false
+        let saw_triple = false
+        for attr in snap4.attrs {
+            if attr.id == attr_x {
+                saw_restored = true
+                match attr.deletion_marked_at {
+                    .None => {}
+                    .Some(_) => assert false
+                }
+            }
+        }
+        for triple in snap4.triples {
+            if triple.a == attr_x { saw_triple = true }
+        }
+        assert saw_restored
+        assert saw_triple
+        // 19 catalog + restored X + tombstoned Y.
+        assert snap4.attrs.len() == 21
+        assert snap4.triples.len() == 1
     }
 }
