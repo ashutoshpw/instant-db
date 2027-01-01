@@ -77,10 +77,14 @@ test "restore schema parses upstream typed config and remints ids" {
         assert files.unique
         let files_rev = files.reverse ?? fail RestoreError.Internal { message: "missing files reverse" }
         assert files_rev.etype == "$$files" && files_rev.label == "$$stream"
+        assert files.on_delete == Option.Some("cascade".clone())
+        assert files.on_delete_reverse.is_none()
     
         let primary = rst_find_ref(s, "$$users", "linkedPrimaryUser") ?? fail RestoreError.Internal { message: "missing linkedPrimaryUser" }
         assert primary.cardinality is .One
         assert !primary.unique
+        assert primary.on_delete.is_none()
+        assert primary.on_delete_reverse == Option.Some("cascade".clone())
     
         // All attr and ident ids are freshly minted and unique.
         let attr_ids: Map<str, bool> = Map.new()
@@ -304,6 +308,198 @@ test "postgres restore round-trips zeneca fixture schema and triples" {
         let is_existing = try { restore_app(mut storage, dup)?; false } catch { e => match e { .ExistingDestination => true, _ => false } }
         assert is_existing
 
+    }
+}
+
+@tag("postgres")
+test "postgres backup export and restore preserve cascade delete policies" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let src_app_id = rst_new_uuid()?
+        let dst_app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, src_app_id.clone())
+        defer rst_cleanup_app(mut storage, dst_app_id.clone())
+
+        let parent_id = rst_new_uuid()?
+        let child_id = rst_new_uuid()?
+        let goal_id = rst_new_uuid()?
+        let owner_id = rst_new_uuid()?
+
+        let a_parent_id = rst_new_uuid()?
+        let a_child_id = rst_new_uuid()?
+        let a_goal_id = rst_new_uuid()?
+        let a_owner_id = rst_new_uuid()?
+        let a_child_parent_id = rst_new_uuid()?
+        let a_goal_owner_id = rst_new_uuid()?
+
+        let a_parent = Attr {
+            id: a_parent_id.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: rst_new_uuid()?, etype: "parent".clone(), label: "id".clone() },
+            reverse: Option.None<Ident>,
+            unique: true,
+            index: true,
+            required: true,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+        }
+        let a_child = Attr {
+            id: a_child_id.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: rst_new_uuid()?, etype: "child".clone(), label: "id".clone() },
+            reverse: Option.None<Ident>,
+            unique: true,
+            index: true,
+            required: true,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+        }
+        let a_goal = Attr {
+            id: a_goal_id.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: rst_new_uuid()?, etype: "goal".clone(), label: "id".clone() },
+            reverse: Option.None<Ident>,
+            unique: true,
+            index: true,
+            required: true,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+        }
+        let a_owner = Attr {
+            id: a_owner_id.clone(),
+            value_type: .Blob,
+            cardinality: .One,
+            forward: Ident { id: rst_new_uuid()?, etype: "user".clone(), label: "id".clone() },
+            reverse: Option.None<Ident>,
+            unique: true,
+            index: true,
+            required: true,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
+        }
+        let a_child_parent = Attr {
+            id: a_child_parent_id.clone(),
+            value_type: .Ref,
+            cardinality: .One,
+            forward: Ident { id: rst_new_uuid()?, etype: "child".clone(), label: "parent".clone() },
+            reverse: .Some(Ident { id: rst_new_uuid()?, etype: "parent".clone(), label: "children".clone() }),
+            unique: false,
+            index: false,
+            required: false,
+            inferred_types: [],
+            on_delete: Option.Some("cascade".clone()),
+            on_delete_reverse: Option.None<str>,
+        }
+        let a_goal_owner = Attr {
+            id: a_goal_owner_id.clone(),
+            value_type: .Ref,
+            cardinality: .One,
+            forward: Ident { id: rst_new_uuid()?, etype: "goal".clone(), label: "owner".clone() },
+            reverse: .Some(Ident { id: rst_new_uuid()?, etype: "user".clone(), label: "goals".clone() }),
+            unique: false,
+            index: false,
+            required: false,
+            inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.Some("cascade".clone()),
+        }
+        let plan = TransactionPlan {
+            app_id: src_app_id.clone(),
+            attrs_upsert: [a_parent.clone(), a_child.clone(), a_goal.clone(), a_owner.clone(), a_child_parent.clone(), a_goal_owner.clone()],
+            attrs_delete: [],
+            triples_upsert: [
+                Triple { e: parent_id.clone(), a: a_parent_id.clone(), v: std.json.Value.parse("\"${parent_id}\"") ?? std.json.Value.Null, t: 1 },
+                Triple { e: child_id.clone(), a: a_child_id.clone(), v: std.json.Value.parse("\"${child_id}\"") ?? std.json.Value.Null, t: 2 },
+                Triple { e: child_id.clone(), a: a_child_parent_id.clone(), v: std.json.Value.parse("\"${parent_id}\"") ?? std.json.Value.Null, t: 3 },
+                Triple { e: goal_id.clone(), a: a_goal_id.clone(), v: std.json.Value.parse("\"${goal_id}\"") ?? std.json.Value.Null, t: 4 },
+                Triple { e: owner_id.clone(), a: a_owner_id.clone(), v: std.json.Value.parse("\"${owner_id}\"") ?? std.json.Value.Null, t: 5 },
+                Triple { e: goal_id.clone(), a: a_goal_owner_id.clone(), v: std.json.Value.parse("\"${owner_id}\"") ?? std.json.Value.Null, t: 6 },
+            ],
+            triples_delete: [],
+        }
+        let result = Storage.commit_plan(mut storage, src_app_id.clone(), plan)?
+        assert result.tx_id > 0
+        let snapshot = Storage.load_app(mut storage, src_app_id.clone())? ?? fail RestoreError.Internal { message: "cascade source app missing" }
+        assert snapshot.triples.len() == 6
+
+        let lines: Vec<str> = []
+        let etypes: Vec<str> = []
+        let configs: Vec<str> = []
+        let export_summary = export_app(snapshot, BackupConfig {
+            app_id: src_app_id.clone(),
+            backup_id: rst_new_uuid()?,
+            title: "cascade-backup".clone(),
+            description: "cascade backup".clone(),
+            backup_at: "2026-01-01T00:00:00Z".clone(),
+            isn: "0".clone(),
+            entity_created_at: Map.new(),
+        }, { line, etype => {
+            lines.push(line.clone())
+            etypes.push(etype.clone())
+        } }, { cfg => {
+            configs.push(cfg.clone())
+        } })
+        assert export_summary.entity_count == 4
+        assert export_summary.triple_count == 6
+        assert configs.len() == 1
+
+        let parsed = std.json.Value.parse(configs[0].clone()) ?? fail RestoreError.Internal { message: "invalid exported config" }
+        let schema = json_get(parsed, "schema") ?? fail RestoreError.Internal { message: "missing schema" }
+        let links = json_get(schema, "links") ?? fail RestoreError.Internal { message: "missing links" }
+        let child_link = json_get(links.clone(), "childParent") ?? fail RestoreError.Internal { message: "missing childParent link" }
+        let child_rev = json_get(child_link, "reverse") ?? fail RestoreError.Internal { message: "missing childParent reverse" }
+        assert (json_str_field(child_rev, "onDelete") ?? "") == "cascade"
+        let goal_link = json_get(links.clone(), "goalOwner") ?? fail RestoreError.Internal { message: "missing goalOwner link" }
+        let goal_fwd = json_get(goal_link, "forward") ?? fail RestoreError.Internal { message: "missing goalOwner forward" }
+        assert (json_str_field(goal_fwd, "onDelete") ?? "") == "cascade"
+
+        let restore_files: Vec<RestoreEntityFile> = []
+        let seen_etypes: Map<str, bool> = Map.new()
+        let li: u64 = 0
+        while li < etypes.len() {
+            let et = etypes[li].clone()
+            if !seen_etypes.contains(et.clone()) {
+                seen_etypes.insert(et.clone(), true)
+                let et_lines: Vec<str> = []
+                let lj: u64 = 0
+                while lj < etypes.len() {
+                    if etypes[lj] == et { et_lines.push(lines[lj].clone()) }
+                    lj += 1
+                }
+                restore_files.push(RestoreEntityFile { etype: et.clone(), lines: et_lines })
+            }
+            li += 1
+        }
+
+        let req = RestoreRequest {
+            config: RestoreConfig { app_id: dst_app_id.clone(), title: "cascade-restored".clone(), creator_id: SYSTEM_CREATOR.clone(), org_id: .None },
+            config_json: configs[0].clone(),
+            entity_files: restore_files,
+            file_ids: [],
+        }
+        let summary = restore_app(mut storage, req)?
+        assert summary.entity_count == 4
+        assert summary.triple_count == 6
+
+        let restored = Storage.load_app(mut storage, dst_app_id.clone())? ?? fail RestoreError.Internal { message: "restored cascade app missing" }
+        let db = AppDb.from_snapshot(restored)
+        let child_parent = AppDb.find_fwd(db, "child", "parent") ?? fail RestoreError.Internal { message: "restored child.parent missing" }
+        assert child_parent.on_delete == Option.Some("cascade".clone())
+        let goal_owner = AppDb.find_fwd(db, "goal", "owner") ?? fail RestoreError.Internal { message: "restored goal.owner missing" }
+        assert goal_owner.on_delete_reverse == Option.Some("cascade".clone())
+
+        let parent_cascade = expand_delete_cascade(db, parent_id.clone())
+        assert parent_cascade.contains(child_id.clone())
+        let goal_cascade = expand_delete_cascade(db, goal_id.clone())
+        assert goal_cascade.contains(owner_id.clone())
     }
 }
 

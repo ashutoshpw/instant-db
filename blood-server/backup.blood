@@ -322,6 +322,15 @@ priv fn bkp_build_config(config: BackupConfig, attrs: Map<str, Attr>, counts: Ma
                 out.push_str(",\"has\":")
                 out.push_str(json_str(bkp_has(attr.cardinality)))
                 if attr.required { out.push_str(",\"required\":true") }
+                // Upstream link shape maps forward.onDelete to deleting the
+                // reverse-linked entity when the forward entity is removed.
+                match attr.on_delete_reverse {
+                    .Some(v) => {
+                        out.push_str(",\"onDelete\":")
+                        out.push_str(json_str(v))
+                    }
+                    .None => {}
+                }
                 out.push_str("},\"reverse\":{")
                 match attr.reverse {
                     .Some(rev) => {
@@ -331,6 +340,13 @@ priv fn bkp_build_config(config: BackupConfig, attrs: Map<str, Attr>, counts: Ma
                         out.push_str(json_str(rev.label))
                         out.push_str(",\"has\":")
                         out.push_str(json_str(if attr.unique { "one" } else { "many" }))
+                        match attr.on_delete {
+                            .Some(v) => {
+                                out.push_str(",\"onDelete\":")
+                                out.push_str(json_str(v))
+                            }
+                            .None => {}
+                        }
                     }
                     .None => {}
                 }
