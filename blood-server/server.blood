@@ -13,6 +13,75 @@ pub struct Conn {
     pub cleaned: bool,
 }
 
+// Shared HTTP request-body cap (specs/ops-hardening.md): bounded by default
+// to 1 MiB, adjustable via INSTANT_BLOOD_MAX_HTTP_BODY_BYTES, and never above
+// FILE_STORAGE_MAX_BODY (the storage-upload absolute ceiling). An invalid env
+// value is a startup error rather than a silent fallback.
+priv const HTTP_BODY_DEFAULT_MAX: u64 = 1_048_576
+// Head slack on top of the body cap: pre-upgrade buffering never exceeds
+// cap + HTTP_HEAD_MAX (+4 for the \r\n\r\n terminator once a valid head has
+// been parsed), so a client cannot grow memory indefinitely without ever
+// completing a request.
+priv const HTTP_HEAD_MAX: u64 = 65536
+// WebSocket frames decode with this cap (ops-hardening's frame bound); raw
+// pre-decode buffering additionally stops at WS_FRAME_MAX + HTTP_HEAD_MAX.
+priv const WS_FRAME_MAX: u64 = 8 * 1024 * 1024
+
+priv fn http_body_cap() -> u64 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let raw = match std.sys.Env.var("INSTANT_BLOOD_MAX_HTTP_BODY_BYTES") {
+        .None => return HTTP_BODY_DEFAULT_MAX,
+        .Some(v) => v.trim().clone(),
+    }
+    let requested = std.num.parse_u64(raw) catch {
+        _ => {
+            std.sys.Stdio.write_err_bytes("invalid INSTANT_BLOOD_MAX_HTTP_BODY_BYTES \"${raw}\": expected a non-negative integer\n")?
+            std.os.exit(1)
+            return 0
+        }
+    }
+    if requested > FILE_STORAGE_MAX_BODY { FILE_STORAGE_MAX_BODY } else { requested }
+}
+
+// Content-Length scan across every header line of the head: at most one
+// Content-Length may appear and its value must be a plain non-negative
+// integer. Duplicated or conflicting values (request smuggling) and
+// malformed/negative values are rejected with 400 instead of being silently
+// reduced to a first-match or zero-length read.
+priv enum ClParse {
+    Absent,
+    Ok(u64),
+    Malformed,
+    Duplicate,
+}
+
+priv fn parse_content_length(head: str) -> ClParse {
+    let lines = head.split("\r\n")
+    let found: Option<u64> = Option.None<u64>
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let colon = line.find(":") ?? {
+            i += 1
+            continue
+        }
+        if header_lower(line[0..colon].clone()) == "content-length" {
+            if found is .Some(_) {
+                return ClParse.Duplicate
+            }
+            let raw = line[colon + 1..line.len()].trim()
+            let value = std.num.parse_u64(raw) catch {
+                _ => return ClParse.Malformed
+            }
+            found = Option.Some(value)
+        }
+        i += 1
+    }
+    match found {
+        .Some(v) => ClParse.Ok(v),
+        .None => ClParse.Absent,
+    }
+}
+
 pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
     // Postgres is the default runtime. Tests and deliberate local demos can opt
     // out explicitly; an accidentally missing URL is a startup error rather
@@ -33,6 +102,8 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
     let listen_raw = listener.borrow().raw_fd()
     std.sys.Poll.register(mut poller, listen_raw, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     std.sys.Stdio.write_out("instant-blood listening on 0.0.0.0:$port\n")?
+    let max_body = http_body_cap()?
+    std.sys.Stdio.write_out("instant-blood request body cap: ${u64_text(max_body)} bytes (INSTANT_BLOOD_MAX_HTTP_BODY_BYTES, ceiling ${u64_text(FILE_STORAGE_MAX_BODY)})\n")?
 
     let store = Store.new()
     let conns: Vec<Conn> = []
@@ -47,7 +118,7 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
             if ev.token.raw == 0 {
                 accept_ready(mut poller, listener, mut conns, mut next_token)?
             } else {
-                handle_conn_event(mut poller, mut store, mut conns, ev, mut storage)?
+                handle_conn_event(mut poller, mut store, mut conns, ev, mut storage, max_body)?
             }
             ei += 1
         }
@@ -109,11 +180,11 @@ priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns:
     }
 }
 
-priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let idx = find_conn(conns, ev.token.raw)
     if idx >= conns.len() { return }
     if ev.readable || ev.hangup || ev.error {
-        read_conn(mut store, mut conns, idx, mut storage)?
+        read_conn(mut store, mut conns, idx, mut storage, max_body)?
     }
     if ev.writable {
         write_conn(mut conns, idx)?
@@ -129,32 +200,72 @@ priv fn find_conn(conns: Vec<Conn>, token: u64) -> u64 {
     conns.len()
 }
 
-priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let fd = std.os.from_raw(conns[idx].raw)
-    let n = try {
-        std.sys.Net.recv(fd, mut conns[idx].inbuf)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = std.os.into_raw(move fd)
-            if kind is .WouldBlock { return }
+priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    // Bounded inbound accumulation (specs/ops-hardening.md): a pre-upgrade
+    // connection whose head never completes within max_body + HTTP_HEAD_MAX
+    // is rejected without reading further, and every recv pulls at most up
+    // to the bound so the buffer cannot grow past cap + head slack (+4 for
+    // the terminator once a valid CL-framed body is being completed).
+    if !conns[idx].upgraded {
+        let head_bound = max_body + HTTP_HEAD_MAX
+        let head_done = match http_head_split(conns[idx].inbuf.view_of()) { .Some(_) => true, .None => false }
+        if conns[idx].inbuf.len() >= head_bound && !head_done {
+            queue_http(mut conns, idx, 413, "request too large")
+            conns[idx].closed = true
+            return
+        }
+        let allowance = head_bound + 4 - conns[idx].inbuf.len()
+        let fd = std.os.from_raw(conns[idx].raw)
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut conns[idx].inbuf, allowance)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = std.os.into_raw(move fd)
+                if kind is .WouldBlock { return }
+                conns[idx].closed = true
+                return
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if n == 0 {
+            conns[idx].closed = true
+            return
+        }
+    } else {
+        // Upgraded WebSocket: the same bound on raw bytes, with the frame
+        // cap itself enforced by ws_decode_frame in drain_ws.
+        let ws_bound = WS_FRAME_MAX + HTTP_HEAD_MAX
+        if conns[idx].inbuf.len() >= ws_bound {
+            conns[idx].closed = true
+            return
+        }
+        let allowance = ws_bound - conns[idx].inbuf.len()
+        let fd = std.os.from_raw(conns[idx].raw)
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut conns[idx].inbuf, allowance)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = std.os.into_raw(move fd)
+                if kind is .WouldBlock { return }
+                conns[idx].closed = true
+                return
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if n == 0 {
             conns[idx].closed = true
             return
         }
     }
-    let _ = std.os.into_raw(move fd)
-    if n == 0 {
-        conns[idx].closed = true
-        return
-    }
     if !conns[idx].upgraded {
-        try_http(mut conns, idx, mut storage)?
+        try_http(mut conns, idx, mut storage, max_body)?
     }
     if conns[idx].upgraded {
         drain_ws(mut store, mut conns, idx, mut storage)?
     }
 }
 
-priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     // Binary-safe head split: upload bodies are arbitrary bytes, so the
     // buffered request is never decoded as UTF-8 wholesale. Only the head
     // (always ASCII for our routes) is converted to text.
@@ -219,7 +330,7 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) n
         return
     }
     if method == "PUT" && path == "/storage/upload" {
-        handle_storage_upload(mut conns, idx, head, split, mut storage)
+        handle_storage_upload(mut conns, idx, head, split, mut storage, max_body)
         return
     }
     if method == "GET" && is_storage_download_path(path) {
@@ -227,7 +338,7 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) n
         return
     }
     if method == "DELETE" && path == "/storage/files" {
-        handle_storage_delete(mut conns, idx, head, split, target, mut storage)
+        handle_storage_delete(mut conns, idx, head, split, target, mut storage, max_body)
         return
     }
     if method == "POST" && path == "/admin/query" {
@@ -387,25 +498,28 @@ priv fn http_head_split(bytes: [u8]) -> Option<u64> {
 // PUT /storage/upload framing: the body is exactly Content-Length bytes after
 // the head. Short bodies keep buffering; oversized ones are rejected with 413
 // before more bytes are read, mirroring the max request body cap.
-priv fn handle_storage_upload(mut conns: Vec<Conn>, idx: u64, head: str, split: u64, mut storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+priv fn handle_storage_upload(mut conns: Vec<Conn>, idx: u64, head: str, split: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let bytes = conns[idx].inbuf.view_of()
     let body_start = split + 4
-    let raw_len = match header_value(head, "content-length") {
-        .Some(v) => v,
-        .None => {
+    let content_length: u64 = match parse_content_length(head) {
+        .Ok(v) => v,
+        .Absent => {
             queue_http_json(mut conns, idx, 411, "{\"error\":{\"message\":\"Content-Length is required.\"}}")
             conns[idx].closed = true
             return
-        }
-    }
-    let content_length = std.num.parse_u64_radix(raw_len, 10u8) catch {
-        _ => {
+        },
+        .Malformed => {
             queue_http_json(mut conns, idx, 400, "{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")
             conns[idx].closed = true
             return
-        }
+        },
+        .Duplicate => {
+            queue_http_json(mut conns, idx, 400, "{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")
+            conns[idx].closed = true
+            return
+        },
     }
-    if content_length > FILE_STORAGE_MAX_BODY {
+    if content_length > max_body {
         queue_http_json(mut conns, idx, 413, "{\"error\":{\"message\":\"File too large.\"}}")
         conns[idx].closed = true
         return
@@ -459,20 +573,26 @@ priv fn handle_storage_download(mut conns: Vec<Conn>, idx: u64, head: str, targe
 // one of the path sources), so only wait for bytes when a valid
 // Content-Length is declared; oversized bodies are rejected with 413 before
 // more bytes are read.
-priv fn handle_storage_delete(mut conns: Vec<Conn>, idx: u64, head: str, split: u64, target: str, mut storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn handle_storage_delete(mut conns: Vec<Conn>, idx: u64, head: str, split: u64, target: str, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.sys.Poll } {
     let bytes = conns[idx].inbuf.view_of()
     let body_start = split + 4
-    let content_length: u64 = match header_value(head, "content-length") {
-        .Some(v) => std.num.parse_u64_radix(v, 10u8) catch {
-            _ => {
-                queue_http_json(mut conns, idx, 400, "{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")
-                conns[idx].closed = true
-                return
-            }
+    let content_length: u64 = match parse_content_length(head) {
+        .Ok(v) => v,
+        // The delete body is optional: an absent Content-Length simply means
+        // no JSON path body, but a present-but-invalid value is still a 400.
+        .Absent => 0,
+        .Malformed => {
+            queue_http_json(mut conns, idx, 400, "{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")
+            conns[idx].closed = true
+            return
         },
-        .None => 0,
+        .Duplicate => {
+            queue_http_json(mut conns, idx, 400, "{\"error\":{\"message\":\"Malformed parameter: [:content-length]\"}}")
+            conns[idx].closed = true
+            return
+        },
     }
-    if content_length > FILE_STORAGE_MAX_BODY {
+    if content_length > max_body {
         queue_http_json(mut conns, idx, 413, "{\"error\":{\"message\":\"File too large.\"}}")
         conns[idx].closed = true
         return
@@ -549,7 +669,7 @@ priv fn http_reason(status: u64) -> str {
 
 priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     loop {
-        let decoded = http.ws_decode_frame(conns[idx].inbuf.view_of(), 8 * 1024 * 1024)
+        let decoded = http.ws_decode_frame(conns[idx].inbuf.view_of(), WS_FRAME_MAX)
         match decoded {
             .Incomplete => break
             .TooLarge { .. } => {
