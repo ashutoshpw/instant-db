@@ -477,3 +477,19 @@ limit, and upload staging under `TMPDIR`.
   lookup-ref update reports success but rewrites the entity's id value to the
   lookup array. Fix lookup-ref create/update resolution and persistence, and add
   unmodified `@instantdb/core` regression coverage.
+
+### 13:57 UTC checkpoint — composed CEL candidate `bd94a725`
+
+- `feat/blood-cel-compose` reconciled merge of #13 `57fd838d` over #14
+  `1fd7a330` -> `bd94a725` (pushed, clean, hooks ran). Fresh composed gate
+  `instant_blood_gate_cel_{test,mig}_test` port 8948: 144/144 passed exit 0,
+  integration + restart green.
+- Composed raw-TCP cap=1024 probe: 200 small / 413 oversized / 411 missing /
+  400 malformed, duplicate, conflicting CL.
+- Composed classified stock harness: exit 0; stock tx create+query/delete/link
+  green; `$attrs` divergence classified; as-guest 403 fail-closed. Auth parity
+  awaits candidate including #28.
+- Open: CEL PR blocked on user merging #13/#14; rooms/presence fan-out,
+  long-duration memory, whole-stack isolation, dashboard routes, schema/indexing
+  (single-owner conflict with uncommitted `model.blood`/`query.blood` work),
+  auth mail delivery/throttling/lifecycle, #28 merge decision.

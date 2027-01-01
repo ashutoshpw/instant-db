@@ -591,3 +591,43 @@ migrations + seeded app/token, port 8940):
   admin-CRUD rows (`/tmp/opencode/stock-compare-auth-311346a8.json`, exit 1) —
   expected standalone scope, not a regression; the harness is gated on #13 or
   the composed CEL candidate.
+
+### CEL composition reconciled at `bd94a725` (13:57 UTC)
+
+- Single composition writer resolved the shared HTTP framing conflict in
+  `blood-server/server.blood` on `feat/blood-cel-compose` (merge of published #13
+  `57fd838d` over #14 `1fd7a330`; commit `bd94a725`, parents `4d3d73ac` +
+  `57fd838d`, pushed to `origin/feat/blood-cel-compose`, clean, hooks ran).
+  - Kept one shared body cap: default `HTTP_BODY_DEFAULT_MAX` 1 MiB, ceiling
+    `FILE_STORAGE_MAX_BODY` 16 MiB (alias of `HTTP_BODY_CEILING_MAX`), WS frame
+    bound `WS_FRAME_MAX` 8 MiB, head slack `HTTP_HEAD_MAX` 65_536; invalid env
+    -> stderr + exit 1; startup log line `instant-blood request body cap:
+    <n> bytes (INSTANT_BLOOD_MAX_HTTP_BODY_BYTES, ceiling 16777216)`.
+  - Kept binary-safe `http_head_split`/HEAD/`text` split from #14 storage, and
+    #13 framing guard `admin_body_ready` before auth/dispatch on all admin POST
+    routes (`/admin/query`, `/admin/transact`, `/admin/query_perms_check`,
+    `/admin/transact_perms_check`, `/admin/schema`, plus `/admin/rules` POST now
+    routed through the same guard; GET unchanged). Kept `recv_upto` bound
+    cap + 65_536 + 4 with pre-read and incomplete-head 413 JSON guards,
+    canonical `http_reason` phrases, single `queue_http_json`.
+- Fresh composed gate: fresh DBs `instant_blood_gate_cel_test`/`_mig_test`,
+  port 8948, `./scripts/test.sh` exit 0, **144/144 passed, 0 failed, 0
+  refused**, integration (connect/write/query/live update/pagination/lookups/
+  merge) and restart integration green; log
+  `/tmp/opencode/cel-bd94a725-gate.log`.
+- Rebuilt `/tmp/opencode/instant-blood-cel-bd94a725`. Raw-TCP cap probe
+  (`INSTANT_BLOOD_MAX_HTTP_BODY_BYTES=1024`, port 8940): small valid body 200
+  `{"goals":[]}`; 2048-byte valid CL 413 `Payload Too Large`; malformed CL 400
+  `Malformed parameter: [:content-length]`; missing CL 411 `Content-Length is
+  required.`; duplicate same CL 400; conflicting CL 400
+  (`/tmp/opencode/cap-raw-probe-cel-bd94a725.out`).
+- Classified stock harness on composed `bd94a725` (fresh
+  `instant_blood_gate_stock_test`, upstream migrations + seeded app/admin token,
+  port 8940): exit 0, `failed:false`; stock user-tx rows pass create+query,
+  delete, link; `$attrs` update accepted and classified as divergence
+  (`countsAsStockUserTx:false`); as-guest query still 403 permission-denied
+  (CEL-scope fail-closed); unknown as-email 400
+  (`/tmp/opencode/stock-compare-cel-bd94a725.json`).
+- CEL PR remains blocked until user merges #13/#14. Auth-parity capture requires
+  a candidate including #28 (`311346a8`); composed candidate does not yet carry
+  #28.
