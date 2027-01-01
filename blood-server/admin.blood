@@ -73,29 +73,35 @@ pub fn admin_handle_query(mut storage: Option<Storage>, app_id: Option<str>, tok
         .None => return invalid,
         .Some(v) => v,
     }
-    // Authenticate before resolving any user/email/refresh-token row:
-    // the admin Bearer token is verified only when the impersonation
-    // headers require it (as-token and as-guest run without one).
-    if admin_requires_token(impersonation.clone()) {
-        let token_v = match token {
-            .Some(v) => v,
-            .None => {
-                let old_storage = std.mem.replace(mut storage, Option.Some(move s))
-                admin_discard_storage_option(move old_storage)
-                return invalid
-            }
-        }
-        if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+    // Every /admin/* route requires the admin Bearer token, regardless
+    // of impersonation headers. Verify it before resolving any
+    // user/email/refresh-token row.
+    let token_v = match token {
+        .Some(v) => v,
+        .None => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return invalid
         }
     }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
+    }
     let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
     match principal {
         .Admin => {}
-        .Guest => {}
-        .Entity { .. } => {}
+        .Guest => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_impersonation_unavailable_response()
+        }
+        .Entity { .. } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_impersonation_unavailable_response()
+        }
         .Bad { message } => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
@@ -138,29 +144,35 @@ pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, 
         .None => return invalid,
         .Some(v) => v,
     }
-    // Authenticate before resolving any user/email/refresh-token row:
-    // the admin Bearer token is verified only when the impersonation
-    // headers require it (as-token and as-guest run without one).
-    if admin_requires_token(impersonation.clone()) {
-        let token_v = match token {
-            .Some(v) => v,
-            .None => {
-                let old_storage = std.mem.replace(mut storage, Option.Some(move s))
-                admin_discard_storage_option(move old_storage)
-                return invalid
-            }
-        }
-        if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+    // Every /admin/* route requires the admin Bearer token, regardless
+    // of impersonation headers. Verify it before resolving any
+    // user/email/refresh-token row.
+    let token_v = match token {
+        .Some(v) => v,
+        .None => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return invalid
         }
     }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
+    }
     let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
     match principal {
         .Admin => {}
-        .Guest => {}
-        .Entity { .. } => {}
+        .Guest => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_impersonation_unavailable_response()
+        }
+        .Entity { .. } => {
+            let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+            admin_discard_storage_option(move old_storage)
+            return admin_impersonation_unavailable_response()
+        }
         .Bad { message } => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
@@ -413,9 +425,8 @@ pub fn admin_handle_schema(mut storage: Option<Storage>, app_id: Option<str>, to
 
 // Impersonation arrives as HTTP request headers set by @instantdb/admin's
 // withImpersonation: "as-email", "as-token" and "as-guest", with
-// precedence as-token > as-email > as-guest. Only as-email impersonation
-// still requires the admin Bearer token; as-token and as-guest run
-// without one.
+// precedence as-token > as-email > as-guest. Every admin route still
+// requires the admin Bearer token regardless of impersonation headers.
 pub struct AdminImpersonation {
     pub email: Option<str>,
     pub token: Option<str>,
@@ -425,25 +436,6 @@ pub struct AdminImpersonation {
 // No impersonation headers: the request runs as the admin principal.
 pub fn admin_impersonation_none() -> AdminImpersonation {
     AdminImpersonation { email: Option.None<str>, token: Option.None<str>, guest: Option.None<str> }
-}
-
-// Whether the request must carry (and verify) an admin Bearer token:
-// as-email impersonation always requires one; only as-token or
-// as-guest impersonation without an as-email header is token-less.
-priv fn admin_requires_token(imp: AdminImpersonation) -> bool {
-    match imp.email {
-        .Some(_) => return true
-        .None => {}
-    }
-    match imp.token {
-        .Some(_) => return false
-        .None => {}
-    }
-    match imp.guest {
-        .Some(_) => return false
-        .None => {}
-    }
-    true
 }
 
 priv enum Impersonation {
@@ -464,6 +456,13 @@ priv fn as_token_malformed() -> str {
 
 priv fn admin_malformed_param_response(message: str) -> AdminResponse {
     AdminResponse { status: 400, body: admin_error_json("malformed-param", message) }
+}
+
+// Impersonated query/transact must not fall back to default-allow: until
+// permission rule evaluation is wired for impersonated principals, fail
+// closed so an impersonated request can never bypass future rules.
+pub fn admin_impersonation_unavailable_response() -> AdminResponse {
+    AdminResponse { status: 403, body: admin_error_json("permission-denied", "Permission enforcement for impersonated admin requests is not available yet.") }
 }
 
 // Resolves {"email": <string>} against the app's $users triples.
@@ -544,23 +543,21 @@ pub fn admin_handle_query_perms_check(mut storage: Option<Storage>, app_id: Opti
         .None => return invalid,
         .Some(v) => v,
     }
-    // Authenticate before resolving any user/email/refresh-token row:
-    // the admin Bearer token is verified only when the impersonation
-    // headers require it (as-token and as-guest run without one).
-    if admin_requires_token(impersonation.clone()) {
-        let token_v = match token {
-            .Some(v) => v,
-            .None => {
-                let old_storage = std.mem.replace(mut storage, Option.Some(move s))
-                admin_discard_storage_option(move old_storage)
-                return invalid
-            }
-        }
-        if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+    // Every /admin/* route requires the admin Bearer token, regardless
+    // of impersonation headers. Verify it before resolving any
+    // user/email/refresh-token row.
+    let token_v = match token {
+        .Some(v) => v,
+        .None => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return invalid
         }
+    }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
     }
     let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
     match principal {
@@ -663,23 +660,21 @@ pub fn admin_handle_transact_perms_check(mut storage: Option<Storage>, app_id: O
         .None => return invalid,
         .Some(v) => v,
     }
-    // Authenticate before resolving any user/email/refresh-token row:
-    // the admin Bearer token is verified only when the impersonation
-    // headers require it (as-token and as-guest run without one).
-    if admin_requires_token(impersonation.clone()) {
-        let token_v = match token {
-            .Some(v) => v,
-            .None => {
-                let old_storage = std.mem.replace(mut storage, Option.Some(move s))
-                admin_discard_storage_option(move old_storage)
-                return invalid
-            }
-        }
-        if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+    // Every /admin/* route requires the admin Bearer token, regardless
+    // of impersonation headers. Verify it before resolving any
+    // user/email/refresh-token row.
+    let token_v = match token {
+        .Some(v) => v,
+        .None => {
             let old_storage = std.mem.replace(mut storage, Option.Some(move s))
             admin_discard_storage_option(move old_storage)
             return invalid
         }
+    }
+    if !verify_admin_token(mut s, app_id_v.clone(), token_v) {
+        let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+        admin_discard_storage_option(move old_storage)
+        return invalid
     }
     let principal = resolve_impersonation(mut s, app_id_v.clone(), impersonation)
     match principal {
