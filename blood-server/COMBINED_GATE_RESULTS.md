@@ -9,10 +9,22 @@ in `LOAD_EVIDENCE.md`; this file holds combined-head and cross-client evidence.
 | --- | --- | --- | --- | --- | --- |
 | #13 | `0032b9e8` | `feat/blood-admin-api` | `scripts/test.sh` full | pass 123/123, integration + restart ok | `instant_blood_admin_verify_test`/`_mig_test`, 8922 |
 | #20 | `13268221` | `feat/blood-cascades` | `scripts/test.sh` full (×2) | pass 124/124 each | `instant_blood_cascade_*`, 8926/8927 |
+| #15 | `7860e8e5` | `feat/blood-sync-tables` | `scripts/test.sh` full | pass 121/121, integration + restart ok | `instant_blood_gate15`/`_mig` (fresh), 8924 |
+| #15 | `8bf29a33` | `feat/blood-sync-tables` | `scripts/test.sh` full | pass 121/121, integration + restart ok (owner + independent) | `instant_blood_gate15`/`_mig` (dropped + recreated), 8924 |
 
 #13 `0032b9e8` is not the final fix head: remaining bounded admin body cap,
 non-empty POST `/admin/schema`, and stock admin tx step translation are in
 progress; re-review follows the corrected head.
+
+#15 review cycle (2026-01-01): exact-head review of `7860e8e5` requested
+changes (focused test missing `@tag("postgres")`; missing/invalid `tx-id`
+bypassed the resync-required check). Corrected head `8bf29a33` (+13/−1) adds
+the tag, rejects stale watermarks and absent `tx-id` on trimmed subs
+(`earliest_retained_tx > 0 && client_tx < earliest_retained_tx`), and extends
+the focused test with the absent-`tx-id` path. Re-review verdict: approve.
+Independent gate on `8bf29a33`: 121/121, exit 0, restart persistence ok.
+Evidence posted on the PR; awaiting maintainer merge decision (merge order
+per GATE_PLAN remains #11→#12→#13→#14→#15→#16).
 
 ## Stock-client pre-check (2026-01-01, informational)
 
