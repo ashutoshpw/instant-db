@@ -2120,3 +2120,54 @@ migrations + seeded app/token, port 8940):
   prerequisite ownership or concrete dependency recorded.
 - `ca27f5a0` approved; `daec073c` stays excluded; `25270187` NO-GO; no
   duplicate writer, stall, landing, deployment or schedule action.
+
+### 20:19 UTC — supervisor checkpoint ACK; composition `527c8d98` recorded; exact-head validation dispatched
+
+- ACKed 20:19 UTC supervisor checkpoint (prior ledger `0c3b6201`).
+  Cross-fixture kill guidance relayed to both active reviewers (`296a7f8c`
+  slice-4 review on 8955, `7ecb134b` auth-delivery verifier on 8958): stop
+  only recorded PIDs, clean only assigned DBs, no process-name-wide
+  `instant-blood` kills. Auth isolation retry1 was mid-load (48 ws
+  connected, 4.7 MiB) at 20:20 UTC; aborted first-run receipts (58/59
+  reported, 9 missing checks) preserved; existing verifier repeats, no
+  duplicate auth owner.
+- **Composition writer `8259ca1c` COMPLETE at `527c8d98`** on
+  `feat/blood-compose-org-schemaops` (pushed to origin; no PR, no merge to
+  main). Base `66360a5f`; clean merges `09aee617` (org `ca27f5a0`,
+  includes dashboard authz core `43c9379c`) and `c0cd3b38` (slice 3
+  `b26d732c`), expected composed tree `a53bf5e4`, commit tree `925124d1`,
+  diffstat vs base 23 files +3906/−75. Writer receipts (not yet
+  independently accepted): org-focused native 18/18, sops-focused native
+  98/98 + shared 14/14, full gate 169/169 + live + restart on 8946,
+  repo-wide native sweep 73/73 with owned live server on 8940; binary
+  2,894,656 B sha256
+  `9b64e41435f8005bcec627ce73ebd56ad1dff4aa276b300d086516bfb594a9d0`;
+  exclusions `7d339e08`, `27b613fe`, `daec073c`, `1a93fcb4`, `41b80367`,
+  `8bf29a33`, `7eebfa1b`, `bdf382d8` verified absent; teardown clean.
+  Report `/tmp/opencode/compose-org-schemaops-20270101/report.md`.
+- **Dashboard prerequisite ownership/dependency (recorded)**: authz core
+  `43c9379c` is now contained in composed `527c8d98`; `/dash/auth/*` and
+  `/dash/cli/auth/*` (sessions, CLI ticket store) are not implemented in
+  `527c8d98` or `3b1c327e` (spec only, `specs/admin-api.md:80`); #27
+  `57fd838d` admin-api not composed. Dashboard session/CLI-ticket/route
+  slices remain unowned and gated on independent acceptance of the composed
+  head (org schema accepted at `ca27f5a0`; composition pending verification)
+  plus delivery follow-up verdict; next ownership pass to name a route owner.
+- **Exact-head validation of `527c8d98` dispatched `3355c7a8-98b2-42e1-ae5d-ed6e0ab6a710`**
+  (review, async, target `opencode/aistack/coding-go`), detached worktree
+  `review/composeorgsops-527c8d98`, evidence dir
+  `/tmp/opencode/verify-composeorgsops-527c8d98/`, fence ports 8952
+  (stock) / 8953 (restart) / 8954 (isolation) / 8959 (sustained load),
+  DBs `instant_blood_gate_composeverify_{stock,restart,memory}` +
+  `instant_blood_gate_composeverify_iso_*`. Suites: ancestry/exclusions
+  audit; stock client 30 rows vs `66360a5f`; restart/recovery; isolation
+  (expect 68/68); sustained load 480 updates/40 rounds flat RSS. Brief
+  requires own binary sha, per-fixture cleanup only, and PASS/FAIL per
+  suite in `summary.md`. (First dispatch `bf769355` inherited
+  `coding-pro`; cancelled at 20:23 UTC before completion, its own stock-only
+  DB `..._composeverify_stock` dropped and own evidence dir cleared, then
+  re-dispatched with the approved target.)
+- Still in flight (no poll): slice-4 review `296a7f8c` (port 8955),
+  auth-delivery verifier `7ecb134b` (port 8958), composition verifier
+  `3355c7a8`. `daec073c` stays excluded; `25270187` NO-GO; no PR merged or
+  deployed, Blood 0.0.26 preserved, no schedule action.
