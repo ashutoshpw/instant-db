@@ -303,3 +303,178 @@ test "in-memory server protocol still transacts without storage" {
         assert db.triples.len() == 2
     }
 }
+
+// Port the live-harness tests dial (scripts/test.sh starts instant-blood on
+// INSTANT_BLOOD_PORT before `blood test` runs); mirror of adm_live_port.
+fn srv_live_port() -> u16 needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    match std.sys.Env.var("INSTANT_BLOOD_PORT") {
+        .Some(text) => {
+            let n = std.num.parse_u64(text.trim())?
+            if n > 65535 { 8899 } else { n.to_u16() }
+        }
+        .None => 8899
+    }
+}
+
+fn srv_ws_mask_frame(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x81)
+    let len = payload.len()
+    if len < 126 {
+        out.push_byte(0x80 | len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(len)
+    }
+    out.push_byte(0x11)
+    out.push_byte(0x22)
+    out.push_byte(0x33)
+    out.push_byte(0x44)
+    let i: u64 = 0
+    while i < len {
+        let m = i % 4
+        let mask_byte = if m == 0 { 0x11u8 } else if m == 1 { 0x22u8 } else if m == 2 { 0x33u8 } else { 0x44u8 }
+        out.push_byte(payload[i] ^ mask_byte)
+        i += 1
+    }
+    out
+}
+
+// Parses one complete (unmasked, server->client) ws frame from `raw` and
+// returns its payload decoded as text; "" when the bytes are not valid utf8.
+fn srv_ws_payload_text(raw: [u8]) -> str {
+    let len7 = raw[1] & 0x7f
+    let off = if len7 < 126 { 2 } else if len7 == 126 { 4 } else { 10 }
+    let payload_len = if len7 < 126 { len7.to_u64() } else if len7 == 126 {
+        (raw[2].to_u64() << 8) | raw[3].to_u64()
+    } else {
+        let v: u64 = 0
+        let b: u64 = 0
+        while b < 8 {
+            v = (v << 8) | raw[2 + b].to_u64()
+            b += 1
+        }
+        v
+    }
+    let payload = std.bytes.Bytes.new()
+    let i = off
+    while i < off + payload_len {
+        payload.push_byte(raw[i])
+        i += 1
+    }
+    payload.to_str() ?? ""
+}
+
+// Regression for the first-frame/session RSS hotspot: the upgraded read path
+// used to admit each frame through a single recv with a multi-megabyte
+// allowance, and the runtime allocator never returns freed pages to the OS,
+// so every connection's first frame materialized an allowance-sized buffer
+// reservation (~8 MiB per socket) that the reaper's per-cycle Conn clone
+// then copied again. Reads are chunked now; this proves a first init frame
+// larger than one chunk still arrives intact and the session still inits
+// with the identical init-ok reply over the live postgres-backed server.
+@tag("postgres")
+test "postgres live ws first frame spanning multiple recv chunks still inits" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(srv_open_storage()?)
+        defer srv_close_opt(move opt)
+        let aid = srv_new_uuid()?
+        defer srv_cleanup_app(mut opt, aid)?
+        let port = srv_live_port()?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None<std.os.Timespec>)?
+        defer std.sys.Net.close_quiet(move fd)
+
+        // 1. WebSocket upgrade handshake.
+        let hs = std.bytes.Bytes.new()
+        hs.push_str("GET /runtime/session HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        std.sys.Net.send(fd, hs.view_of())?
+        let head = std.bytes.Bytes.new()
+        loop {
+            let buf = std.bytes.Bytes.new()
+            let n = std.sys.Net.recv(fd, mut buf)?
+            if n == 0 { fail StorageError.Codec { message: "server closed during ws handshake" } }
+            head.push_bytes(buf.view_of())
+            let text = head.to_str() ?? ""
+            if text.contains("\r\n\r\n") { break }
+        }
+        let head_text = head.to_str() ?? ""
+        assert head_text.contains("101")
+
+        // 2. First frame: an init whose JSON payload is several recv chunks
+        // long (RECV_CHUNK_MAX is 64 KiB; the pad makes the frame ~200 KiB).
+        let init_json = std.bytes.Bytes.new()
+        init_json.push_str("{\"op\":\"init\",\"app-id\":\"${aid}\",\"pad\":\"")
+        let k: u64 = 0
+        while k < 200 * 1024 {
+            init_json.push_byte(0x78)
+            k += 1
+        }
+        init_json.push_str("\"}")
+        let framed = srv_ws_mask_frame(init_json.view_of())
+        std.sys.Net.send(fd, framed.view_of())?
+
+        // 3. Read the init-ok reply frame (header says how long it is).
+        let reply = std.bytes.Bytes.new()
+        loop {
+            let raw = reply.view_of()
+            if raw.len() >= 2 {
+                let len7 = raw[1] & 0x7f
+                let off = if len7 < 126 { 2 } else if len7 == 126 { 4 } else { 10 }
+                let payload_len = if len7 < 126 { len7.to_u64() } else if len7 == 126 {
+                    ((raw[2].to_u64() << 8)) | raw[3].to_u64()
+                } else {
+                    let v: u64 = 0
+                    let b: u64 = 0
+                    while b < 8 {
+                        v = (v << 8) | raw[2 + b].to_u64()
+                        b += 1
+                    }
+                    v
+                }
+                if raw.len() >= off + payload_len { break }
+            }
+            let buf = std.bytes.Bytes.new()
+            let n = std.sys.Net.recv(fd, mut buf)?
+            if n == 0 { fail StorageError.Codec { message: "server closed before init-ok reply" } }
+            reply.push_bytes(buf.view_of())
+        }
+        let payload_text = srv_ws_payload_text(reply.view_of())
+        assert payload_text.contains("init-ok")
+        assert payload_text.contains("session-id")
+        assert payload_text.contains(aid)
+        // 4. The same connection still speaks: a second init now errors with
+        // the exact already-inited message rather than desyncing.
+        let second = srv_ws_mask_frame(std.bytes.of_str("{\"op\":\"init\",\"app-id\":\"${aid}\"}").view_of())
+        std.sys.Net.send(fd, second.view_of())?
+        let err = std.bytes.Bytes.new()
+        loop {
+            let raw = err.view_of()
+            if raw.len() >= 2 {
+                let len7 = raw[1] & 0x7f
+                let off = if len7 < 126 { 2 } else if len7 == 126 { 4 } else { 10 }
+                let payload_len = if len7 < 126 { len7.to_u64() } else if len7 == 126 {
+                    ((raw[2].to_u64() << 8)) | raw[3].to_u64()
+                } else {
+                    let v: u64 = 0
+                    let b: u64 = 0
+                    while b < 8 {
+                        v = (v << 8) | raw[2 + b].to_u64()
+                        b += 1
+                    }
+                    v
+                }
+                if raw.len() >= off + payload_len { break }
+            }
+            let buf = std.bytes.Bytes.new()
+            let n = std.sys.Net.recv(fd, mut buf)?
+            if n == 0 { fail StorageError.Codec { message: "server closed before second reply" } }
+            err.push_bytes(buf.view_of())
+        }
+        let err_text = srv_ws_payload_text(err.view_of())
+        assert err_text.contains("\"op\":\"error\"")
+        assert err_text.contains("init` has already run")
+    }
+}
