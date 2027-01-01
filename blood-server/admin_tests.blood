@@ -120,7 +120,6 @@ fn adm_imp_email(email: str) -> AdminImpersonation {
 fn adm_imp_token(token: str) -> AdminImpersonation {
     AdminImpersonation { email: Option.None<str>, token: Option.Some(token.clone()), guest: Option.None<str> }
 }
-
 fn adm_imp_guest() -> AdminImpersonation {
     AdminImpersonation { email: Option.None<str>, token: Option.None<str>, guest: Option.Some("true".clone()) }
 }
@@ -641,5 +640,140 @@ test "postgres admin routes require admin token and impersonated query/transact 
         // The admin principal without impersonation still works.
         let r = admin_handle_query(mut opt, Option.Some(app_id.clone()), Option.Some(token.clone()), adm_imp_none(), q_body)
         assert r.status == 200
+    }
+}
+
+// Port of the live instant-blood server from the test harness (scripts/test.sh
+// starts it on INSTANT_BLOOD_PORT before `blood test` runs).
+fn adm_live_port() -> u16 needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    match std.sys.Env.var("INSTANT_BLOOD_PORT") {
+        .Some(text) => {
+            let n = std.num.parse_u64(text.trim())?
+            if n > 65535 { 8899 } else { n.to_u16() }
+        }
+        .None => 8899
+    }
+}
+
+// One raw-HTTP request over a real TCP connection to the live server; the
+// server answers with Connection: close, so we read until EOF.
+fn adm_raw_request_bytes(port: u16, raw: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None<std.os.Timespec>)?
+    let res: Result<str, std.sys.IoError> = try {
+        // A rejected request can make the server stop reading mid-send and
+        // reset the connection; tolerate send/recv errors as long as the
+        // response bytes made it back.
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(fd, raw.view_of())?
+            Option.None<std.sys.IoError>
+        } catch { e => Option.Some(e) }
+        let buf = std.bytes.Bytes.new()
+        loop {
+            let n = try {
+                std.sys.Net.recv(fd, mut buf)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0 { break }
+        }
+        if buf.len() == 0 {
+            match send_err {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        }
+        .Ok(buf.to_str() ?? "")
+    } catch { e => .Err(e) }
+    std.sys.Net.close_quiet(move fd)
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+fn adm_raw_request(port: u16, raw: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(raw)
+    adm_raw_request_bytes(port, out)?
+}
+
+fn adm_status_of(resp: str) -> Option<u64> {
+    let sp = resp.find(" ") ?? return .None
+    let rest = resp[sp + 1..resp.len()]
+    let end = rest.find(" ") ?? return .None
+    let n = std.num.parse_u64(rest[0..end]) catch { _ => return .None }
+    Option.Some(n)
+}
+
+fn adm_reason_of(resp: str) -> Option<str> {
+    let sp = resp.find(" ") ?? return .None
+    let rest = resp[sp + 1..resp.len()]
+    let sp2 = rest.find(" ") ?? return .None
+    let rest2 = rest[sp2 + 1..rest.len()]
+    let end = rest2.find("\r") ?? return .None
+    Option.Some(rest2[0..end].clone())
+}
+
+fn adm_expect_framing(port: u16, raw: str, status: u64, reason: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let resp = adm_raw_request(port, raw)?
+    let got = adm_status_of(resp) ?? 0
+    assert got == status
+    let got_reason = adm_reason_of(resp) ?? ""
+    assert got_reason == reason
+}
+
+@tag("postgres")
+test "postgres admin routes enforce the shared body-cap framing over raw TCP" {
+    provide { std.sys.Host } {
+        let port = adm_live_port()?
+        let small_body = "{\"query\":{\"x\":{}}}"
+
+        // Small valid body with one Content-Length: framing passes and the
+        // request reaches the admin handler (400 = token-less dispatch,
+        // not a framing rejection). Existing behavior is unchanged.
+        let req = "POST /admin/query HTTP/1.1\r\nHost: h\r\nContent-Length: 18\r\n\r\n${small_body}"
+        let resp = adm_raw_request(port, req)?
+        let got = adm_status_of(resp) ?? 0
+        assert got == 400
+        let got_reason = adm_reason_of(resp) ?? ""
+        assert got_reason == "Bad Request"
+        assert resp.contains("Content-Type: application/json")
+
+        // Declared Content-Length over the 1 MiB default cap -> 413 JSON.
+        let req = "POST /admin/query HTTP/1.1\r\nHost: h\r\nContent-Length: 2097152\r\n\r\n"
+        adm_expect_framing(port, req, 413, "Payload Too Large")?
+
+        // Actual bytes past the cap + 65_536 head slack with a head that
+        // never completes -> 413 from the bounded-accumulation guard. Send
+        // exactly the bound so the server consumes every byte before
+        // replying and the client never sees a mid-send reset.
+        let flood = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 1_048_576 + 65_536 {
+            flood.push_byte(0x78)
+            i += 1
+        }
+        let resp = adm_raw_request_bytes(port, flood)?
+        let got = adm_status_of(resp) ?? 0
+        assert got == 413
+        let got_reason = adm_reason_of(resp) ?? ""
+        assert got_reason == "Payload Too Large"
+
+        // Missing Content-Length -> 411.
+        let req = "POST /admin/query HTTP/1.1\r\nHost: h\r\n\r\n"
+        adm_expect_framing(port, req, 411, "Length Required")?
+
+        // Malformed and negative Content-Length -> 400.
+        let req = "POST /admin/query HTTP/1.1\r\nHost: h\r\nContent-Length: 18abc\r\n\r\n"
+        adm_expect_framing(port, req, 400, "Bad Request")?
+        let req = "POST /admin/query HTTP/1.1\r\nHost: h\r\nContent-Length: -5\r\n\r\n"
+        adm_expect_framing(port, req, 400, "Bad Request")?
+
+        // Duplicate (same value) and conflicting Content-Length -> 400;
+        // never silently take the first.
+        let req = "POST /admin/query HTTP/1.1\r\nHost: h\r\nContent-Length: 18\r\nContent-Length: 18\r\n\r\n"
+        adm_expect_framing(port, req, 400, "Bad Request")?
+        let req = "POST /admin/query HTTP/1.1\r\nHost: h\r\nContent-Length: 18\r\nContent-Length: 19\r\n\r\n"
+        adm_expect_framing(port, req, 400, "Bad Request")?
     }
 }

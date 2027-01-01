@@ -302,7 +302,16 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
 priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let text = conns[idx].inbuf.to_str() ?? ""
     let split = text.find("\r\n\r\n") catch {
-        std.NotFound {} => return
+        std.NotFound {} => {
+            // Incomplete head already at the cap + head-slack bound: reject
+            // now, even if no further poll event ever arrives for this
+            // connection (the client may be done sending and just waiting).
+            if !conns[idx].upgraded && conns[idx].inbuf.len() >= max_body + HTTP_HEAD_MAX {
+                queue_http_json(mut conns, idx, 413, "{\"error\":{\"message\":\"Payload Too Large.\"}}")
+                conns[idx].closed = true
+            }
+            return
+        }
     }
     let head = text[0..split].clone()
     let req_line_end = head.find("\r\n") ?? head.len()
