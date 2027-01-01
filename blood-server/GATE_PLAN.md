@@ -1,13 +1,14 @@
 # Blood Phase 3 combined-head gate plan
 
 Status: plan only (no merges, no gate run). Base: `origin/main` `788e7963`.
-Scope: docs-only; source/tests untouched.
+Scope: docs-only; source/tests untouched. Reconciled 2027-01-01 with open PRs #19–#21
+and in-flight PR #13–#15 fix delegates; §8 is the current-state table.
 
 ## 1. Purpose and scope
 
 One integrated combined-head gate after all Phase 3 Blood streams land, proving the
 union on one fresh Postgres DB set with unmodified `@instantdb/core`/`@instantdb/admin`.
-Streams, inspected heads (2027-01-01):
+Streams, heads at first inspection (current state and PR links in §8):
 
 | Stream | Branch | Head | Contribution |
 | --- | --- | --- | --- |
@@ -19,7 +20,9 @@ Streams, inspected heads (2027-01-01):
 | #16 TLS | `feat/blood-tls` | `7eebfa1b` | `SSL_PORT`, `INSTANT_BLOOD_TLS_*`, `tls.mjs` |
 | #17 load docs | `docs/blood-load-evidence` | `e65451a2` | `LOAD_EVIDENCE.md` |
 | #18 review docs | `docs/blood-pr-review` | `606ebd41` | `phase3-pr-review.md` blockers/order |
-| Parity docs | `docs/blood-parity-inventory` | `64f47362` | `PARITY.md`, README/PROGRESS |
+| #19 parity docs | `docs/blood-parity-inventory` | `7e83dd8e` | `PARITY.md`, README/PROGRESS |
+| #20 cascades | `feat/blood-cascades` | `6efd94aa` | `on-delete` cascades, ref-aware attr schema |
+| #21 dashboard contract | `docs/blood-dashboard-contract` | `73f146a9` | `DASHBOARD_CONTRACT.md` inventory (docs only) |
 | Pending CEL | `feat/blood-cel-permissions` | `4d8879d4` | CEL rules storage/endpoints/enforcement, `$files` seam |
 | Scaling | `feat/blood-scaling` (on TLS) | `d37a2d85` | Spec only; NOTIFY fan-out slice, rooms slice 2 later |
 | Auth parity | `feat/blood-auth-parity` | `788e7963` (empty) | Magic codes, guests, signup, OAuth later, revocation |
@@ -29,12 +32,16 @@ Streams, inspected heads (2027-01-01):
 
 ## 2. Integration sequence and conflicts
 
-Recommended merge order: **#11 → #12 → #13 → #14 → #15 → #16**; CEL after #13/#14
-merge and rebase; scaling rebases on TLS/main when slices land; auth parity, streams,
-rate-limit and cascades are independent (rebase on main). #12→#15 overlap
-protocol/model; #13→#15 share `app_admin_tokens` DDL; CEL depends on #13/#14; #16
-lands last to avoid rebasing the largest `server.blood` change. Docs merge any time;
-reconcile `PROGRESS.md`/`README.md` last.
+Recommended merge order: **#11 → #12 → #13 → #14 → #15 → #16**, with #20 cascades and
+#21 doc and the other independent streams (auth parity, streams, rate-limit) rebased
+on main and merged as they land; CEL after #13/#14 merge and rebase; scaling rebases
+on TLS/main when slices land. #12→#15 overlap protocol/model; #13→#15 share
+`app_admin_tokens` DDL; CEL depends on #13/#14; #16 lands last to avoid rebasing the
+largest `server.blood` change. Docs merge any time; reconcile `PROGRESS.md`/`README.md`
+last. #13/#14/#15 corrected heads must carry focused regression tests and pass an
+independent re-review before any merge recommendation. CEL local composition on the
+corrected #13/#14 heads may be prepared on a separate branch but is tracked separately
+from landing approval (see §10).
 
 Combined-head assembly (orchestrator only, not executed here): create one integration
 branch from the then-current `origin/main`, merge each PR head in the order above
@@ -210,28 +217,33 @@ codes. Do not overwrite baseline figures.
 
 Delegate IDs share prefix `node:delegated-task:command%3Amcp%3A9655c808-2e6c-4deb-83d4-d0135bef6b15%3Adelegate-task%3A`
 (suffixes below); owners are orchestration streams. Gate entrance: fix #13 blockers
-(admin auth bypass, impersonation ignored, unbounded body buffering) and #15 blocker
+(admin auth bypass, impersonation ignored, unbounded body buffering), #14 blockers
+(unbounded body buffering, `$files` delete bypasses tx history), and #15 blocker
 (unbounded `sync_subs`/`tx_log` growth) first; document CEL deviations + dashboard/isolation gaps.
+Fix delegates are named in the table and in `PROGRESS.md` (PR #19 table); corrected
+heads need independent re-review (`e8844bfc` reviewed #20; separate reviewers for
+corrected #13/#14/#15 heads are launched from new worktrees against exact heads).
 
 | Workstream | Owner / delegate | Branch / head | Status | Dependency gate |
 | --- | --- | --- | --- | --- |
 | #11 docs | orchestration | `docs/blood-phase3-progress` `be95b280` | open PR | docs, reconcile last |
 | #12 aggregates | orchestration | `feat/blood-server-rewrite` `7f90f41e` | open PR | first feature merge |
-| #13 admin API | orchestration | `feat/blood-admin-api` `938320c2` | open PR, blockers | fix auth bypass/impersonation ignored/unbounded body first |
-| #14 storage | orchestration | `feat/blood-file-storage` `0a92ce05` | open PR | after #13; share body cap |
-| #15 sync | orchestration | `feat/blood-sync-tables` `c7f57285` | open PR, blocker | after #13/#14; cap `sync_subs`/`tx_log` + cleanup first |
+| #13 admin API | fix delegate `8ccbef21-...`, then independent re-review | `feat/blood-admin-api` `938320c2` + fix | open PR, blockers fixing | re-review exact head; auth+impersonation first gate |
+| #14 storage | fix delegate `37269c80-...`, then independent re-review | `feat/blood-file-storage` `0a92ce05` + fix | open PR, blockers fixing | re-review exact head; after #13; shared body cap; delete tx history |
+| #15 sync | fix delegate `4c419010-...`, then independent re-review | `feat/blood-sync-tables` `c7f57285` + fix | open PR, blocker fixing | re-review exact head; after #13/#14; cap `sync_subs`/`tx_log` + cleanup first |
 | #16 TLS | orchestration | `feat/blood-tls` `7eebfa1b` | open PR | last of #11–#16; scaling base |
 | #17 load docs | orchestration | `docs/blood-load-evidence` `e65451a2` | open PR | docs, baseline ref |
 | #18 review docs | delegate `a222a4fb-...` (done) | `docs/blood-pr-review` `606ebd41` | open PR | blockers source |
-| Parity docs | delegate `b409f1f6-...` (done) | `docs/blood-parity-inventory` `64f47362` | open PR | parity/gaps |
+| Parity docs | delegate `b409f1f6-...` (done) | `docs/blood-parity-inventory` `7e83dd8e` | open PR #19 | parity/gaps/coordination |
+| Dashboard contract | delegate `01db54f9-...` (done) | `docs/blood-dashboard-contract` `73f146a9` | open PR #21 | docs only; routes inventory |
 | CEL | orchestration | `feat/blood-cel-permissions` `4d8879d4` | branch, no PR | after #13/#14; deviations documented (no `ref`, rateLimit, matches, pushdown, rule_versions, `/dash`) |
 | Scaling | delegate `575c560b-...` | `feat/blood-scaling` `d37a2d85` | spec on TLS, slices pending | rebase on TLS/main; slice 2 rooms later |
 | Auth parity | delegate `7bd263ef-...` | `feat/blood-auth-parity` (empty) | pending | independent; OAuth/admin token/revocation residuals |
 | Streams | delegate `c1b33c8f-...` | `feat/blood-streams` (empty) | pending | independent |
-| Rate limit | delegate `958f4de5-...` | `feat/blood-rate-limit` (empty) | pending | independent; gate needs `/ready` |
-| Cascades | newly launched | `feat/blood-cascades` (empty) | pending | independent; restore snapshot check |
-| Gate plan | newly launched | `docs/blood-combined-gate` | this doc | none |
-| Integrated testing | orchestrator | integration from main | not started | after all above + #13/#15 fixes |
+| Rate limit | delegate `1b2e08fa-...` (wiring), first pass `958f4de5-...` | `feat/blood-rate-limit` (uncommitted) | in progress | independent; gate needs `/ready` |
+| Cascades | delegate `748e8c59-...` (done); review `e8844bfc-...` | `feat/blood-cascades` `6efd94aa` | open PR #20, approved with nits | independent; restore snapshot check |
+| Gate plan | delegate `661cad0c-...` (done) | `docs/blood-combined-gate` | this doc | none |
+| Integrated testing | orchestrator | integration from main | not started | after all above + #13/#14/#15 fixes |
 | Dashboard/isolation | orchestrator | — | gap/to verify | wire parity only; `/dash/*` out of gate; verify multi-app isolation all surfaces |
 
 ## 9. Exit criteria, failure handling, rollback
@@ -248,3 +260,24 @@ gate from step 1 (no skipped stages, recreate DBs).
 Rollback: individual PRs stay unmerged during the gate; on failure abandon/revert
 the integration branch. If a head was merged to main, revert that merge commit
 (never force-push) and redeploy previous main. Keep this plan and results for audit.
+
+## 10. Tracking CEL composition separately, named owners
+
+- **CEL local composition (not landing approval):** tracked on a separate branch
+  composed from corrected #13/#14 heads (never from uncommitted work), with its own
+  isolated gate port/DBs (`8948/8949`, `instant_blood_gate_cel_*`). It proves CEL
+  composes on the corrected heads and records any deviations (six test fns,
+  `display-code`==`code`, dropped stub `rule-wheres`, `$files` deny-by-default vs
+  #14, `request.ip` Option.None, storage deny 403 shape). Passing this composition
+  gate does NOT approve landing CEL or #13/#14; accelerator #13/#14 still require
+  their own tests + independent re-review, and CEL PR opens only after you merge
+  #13/#14.
+- **Stock-client upstream comparisons:** orchestrator-owned via fresh delegate
+  task(s) after corrected heads land, using unmodified `@instantdb/core` /
+  matching `@instantdb/admin` installed with `--no-save` into a temp harness
+  (never edit `integration/package.json`/lock or package sources); results appended
+  to `COMBINED_GATE_RESULTS.md`.
+- **Per-milestone memory gates:** orchestrator-owned, one delegate per milestone
+  row in §7 on isolated DB/port (`instant_blood_gate_memory`/`8947`), each writing
+  only its own result section; a single combined-head memory run is re-executed by
+  the orchestrator before exit.
