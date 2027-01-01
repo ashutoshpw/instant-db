@@ -109,7 +109,7 @@ priv fn accept_ready(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns:
     }
 }
 
-priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let idx = find_conn(conns, ev.token.raw)
     if idx >= conns.len() { return }
     if ev.readable || ev.hangup || ev.error {
@@ -129,7 +129,7 @@ priv fn find_conn(conns: Vec<Conn>, token: u64) -> u64 {
     conns.len()
 }
 
-priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let fd = std.os.from_raw(conns[idx].raw)
     let n = try {
         std.sys.Net.recv(fd, mut conns[idx].inbuf)?
@@ -147,14 +147,14 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
         return
     }
     if !conns[idx].upgraded {
-        try_http(mut conns, idx)?
+        try_http(mut conns, idx, mut storage)?
     }
     if conns[idx].upgraded {
         drain_ws(mut store, mut conns, idx, mut storage)?
     }
 }
 
-priv fn try_http(mut conns: Vec<Conn>, idx: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+priv fn try_http(mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     let text = conns[idx].inbuf.to_str() ?? ""
     let split = text.find("\r\n\r\n") catch {
         std.NotFound {} => return
@@ -203,6 +203,27 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64) needs { std.sys.Clock } fails {
         let rest = if consumed < text.len() { text[consumed..text.len()] } else { "" }
         conns[idx].inbuf.clear()
         conns[idx].inbuf.push_str(rest)
+        return
+    }
+    if method == "POST" && (path == "/admin/magic_code" || path == "/admin/send_magic_code" || path == "/admin/verify_magic_code") {
+        let clen = match header_u64(head, "content-length") {
+            .Some(n) => n,
+            .None => 0,
+        }
+        if clen > 1048576 {
+            queue_http(mut conns, idx, 400, "request body too large")
+            conns[idx].closed = true
+            conns[idx].inbuf.clear()
+            return
+        }
+        let body_start = split + 4
+        // Wait for the full body before dispatching; inbuf keeps accumulating.
+        if text.len() < body_start + clen { return }
+        let body = if clen > 0 { text[body_start..body_start + clen].clone() } else { "".clone() }
+        let resp = handle_http_route(mut storage, method.clone(), path.clone(), header_value(head, "authorization"), header_value(head, "app-id"), body)
+        queue_http_json(mut conns, idx, resp.status, resp.body)
+        conns[idx].closed = true
+        conns[idx].inbuf.clear()
         return
     }
     queue_http(mut conns, idx, 404, "not found")
@@ -383,13 +404,199 @@ priv fn flush_and_reap(mut poller: std.sys.Poller, mut store: Store, mut conns: 
 }
 
 priv fn queue_http(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
-    let reason = if status == 200 { "OK" } else if status == 404 { "Not Found" } else { "Bad Request" }
+    queue_http_content(mut conns, idx, status, "text/plain", body)
+}
+
+priv fn queue_http_json(mut conns: Vec<Conn>, idx: u64, status: u64, body: str) {
+    queue_http_content(mut conns, idx, status, "application/json", body)
+}
+
+priv fn queue_http_content(mut conns: Vec<Conn>, idx: u64, status: u64, content_type: str, body: str) {
+    let reason = if status == 200 { "OK" } else if status == 400 { "Bad Request" } else if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else if status == 500 { "Internal Server Error" } else { "Bad Request" }
     let out = std.bytes.Bytes.new()
-    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: text/plain\r\nContent-Length: ")
+    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: ${content_type}\r\nContent-Length: ")
     out.push_str(u64_text(body.len()))
     out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     out.push_str(body)
     conns[idx].outbuf.push_bytes(out.view_of())
+}
+
+priv fn header_u64(head: str, name: str) -> Option<u64> {
+    let raw = match header_value(head, name) {
+        .Some(v) => v,
+        .None => return Option.None<u64>,
+    }
+    let n = std.num.parse_u64(std.text.trim(raw)) catch { _ => return Option.None<u64> }
+    Option.Some(n)
+}
+
+// JSON error body shaped like upstream admin API errors: {"message": "..."}.
+priv fn admin_error(status: u64, message: str) -> HttpResponse {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"message\":")
+    out.push_str(json_str(message))
+    out.push_byte(0x7d)
+    HttpResponse { status, body: out.to_str() ?? "{}" }
+}
+
+priv fn admin_code_json(code: str) -> HttpResponse {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"code\":")
+    out.push_str(json_str(code))
+    out.push_byte(0x7d)
+    HttpResponse { status: 200, body: out.to_str() ?? "{}" }
+}
+
+priv fn discard_storage_opt(move storage: Option<Storage>) needs { std.sys.Net, std.sys.Poll } {
+    match move storage {
+        .Some(s) => Storage.close(move s),
+        .None => {}
+    }
+}
+
+priv fn admin_bearer_token(authorization: Option<str>) -> Option<str> {
+    let raw = match authorization {
+        .Some(v) => std.text.trim(v),
+        .None => return Option.None<str>,
+    }
+    let lower = std.text.ascii_lower_str(raw.clone())
+    if !std.text.starts_with(lower, "bearer ") { return Option.None<str> }
+    let rest = raw[7..raw.len()].clone()
+    if std.text.trim(rest).len() == 0 { return Option.None<str> }
+    Option.Some(std.text.trim(rest))
+}
+
+// Admin authorization (upstream req->app-id-authed! via app-admin-token-model
+// fetch!): the bearer token must exist in app_admin_tokens for the app.
+// Tokens are app-scoped raw UUIDs; anything malformed or foreign fails closed.
+priv fn admin_token_authorized(mut storage: Storage, app_id: str, token: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { _ => return false }
+    let tid = pg.decode_uuid(std.text.trim(token)) catch { _ => return false }
+    let rows = storage.conn.query(
+        "SELECT 1 FROM app_admin_tokens WHERE token=$1::uuid AND app_id=$2::uuid",
+        [pg.Param.uuid(tid), pg.Param.uuid(aid)],
+        645,
+        .Auto,
+    ) catch {
+        _ => return false,
+    }
+    rows.rows.len() > 0
+}
+
+// HTTP dispatch for Blood admin routes. Mirrors upstream admin/routes.clj
+// magic-code endpoints: app-id header, bearer admin token, JSON bodies, and
+// JSON responses with application/json content type.
+pub fn handle_http_route(mut storage: Option<Storage>, method: str, path: str, authorization: Option<str>, app_id_header: Option<str>, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let s: Storage = match std.mem.replace(mut storage, Option.None<Storage>) {
+        .None => return admin_error(500, "admin routes require postgres storage"),
+        .Some(s) => s,
+    }
+    let resp = handle_http_route_with_storage(mut s, method, path, authorization, app_id_header, body)
+    let old_storage = std.mem.replace(mut storage, Option.Some(move s))
+    discard_storage_opt(move old_storage)
+    resp
+}
+
+pub fn handle_http_route_with_storage(mut s: Storage, method: str, path: str, authorization: Option<str>, app_id_header: Option<str>, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if method != "POST" { return admin_error(404, "not found") }
+    if !(path == "/admin/magic_code" || path == "/admin/send_magic_code" || path == "/admin/verify_magic_code") {
+        return admin_error(404, "not found")
+    }
+    let app_id = match app_id_header {
+        .Some(v) => std.text.trim(v),
+        .None => "",
+    }
+    if app_id.len() == 0 { return admin_error(400, "missing app id") }
+    let token = match admin_bearer_token(authorization) {
+        .Some(t) => t,
+        .None => return admin_error(401, "missing bearer token"),
+    }
+    if !admin_token_authorized(mut s, app_id.clone(), token) {
+        return admin_error(403, "invalid admin token for app")
+    }
+    let parsed = std.json.Value.parse(body) catch {
+        _ => return admin_error(400, "invalid JSON body"),
+    }
+    let email_raw = match json_str_field(parsed.clone(), "email") {
+        .Some(v) => v,
+        .None => return admin_error(400, "missing email"),
+    }
+    let email = std.text.trim(email_raw)
+    if !valid_email(email.clone()) { return admin_error(400, "invalid email") }
+    if path == "/admin/magic_code" || path == "/admin/send_magic_code" {
+        let code = match create_magic_code(mut s, app_id.clone(), email.clone()) {
+            .Some(c) => c,
+            .None => return admin_error(500, "failed to create magic code"),
+        }
+        return admin_code_json(code)
+    }
+    // verify_magic_code
+    let code_raw = match json_str_field(parsed, "code") {
+        .Some(v) => v,
+        .None => return admin_error(400, "missing code"),
+    }
+    let code = std.text.trim(code_raw)
+    if code.len() == 0 { return admin_error(400, "missing code") }
+    // Optional guest upgrade: a refresh token resolving to a guest in this
+    // app is upgraded into the email user (upstream guest-user handling).
+    let guest = Option.None<User>
+    match json_str_field(parsed, "refresh-token") {
+        .Some(rt) => {
+            match resolve_refresh_token(mut s, app_id.clone(), rt) {
+                .Some(u) => {
+                    if u.is_guest { guest = Option.Some(u) }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // Look up the user before consuming so a failed route does not burn the
+    // one-time code (upstream ordering).
+    let existing = find_app_user_by_email(mut s, app_id.clone(), email.clone())
+    let created = existing.is_none()
+    if !consume_magic_code(mut s, app_id.clone(), email.clone(), code.clone()) {
+        return admin_error(400, "invalid or expired magic code")
+    }
+    let user = match existing {
+        .Some(u) => u,
+        .None => {
+            let uid = match auth_new_uuid_text() {
+                .Some(v) => v,
+                .None => return admin_error(500, "failed to allocate user id"),
+            }
+            match guest {
+                .Some(g) => {
+                    if !upgrade_guest_with_email(mut s, app_id.clone(), g.id.clone(), email.clone()) {
+                        return admin_error(500, "failed to upgrade guest user")
+                    }
+                    User { id: g.id.clone(), email: Option.Some(email.clone()), image_url: g.image_url.clone(), type: "user".clone(), is_guest: false }
+                }
+                .None => {
+                    if !create_app_user(mut s, app_id.clone(), uid.clone(), Option.Some(email.clone()), "user".clone(), Option.None<str>) {
+                        return admin_error(500, "failed to create user")
+                    }
+                    User { id: uid.clone(), email: Option.Some(email.clone()), image_url: Option.None<str>, type: "user".clone(), is_guest: false }
+                }
+            }
+        }
+    }
+    let refresh = match new_refresh_token_for_user(mut s, app_id.clone(), user.id.clone()) {
+        .Some(t) => t,
+        .None => return admin_error(500, "failed to create refresh token"),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"user\":")
+    out.push_str(user_with_refresh_json(user, refresh))
+    out.push_str(",\"created\":")
+    out.push_str(if created { "true" } else { "false" })
+    out.push_byte(0x7d)
+    HttpResponse { status: 200, body: out.to_str() ?? "{}" }
+}
+
+pub struct HttpResponse {
+    pub status: u64,
+    pub body: str,
 }
 
 priv fn path_only(target: str) -> str {

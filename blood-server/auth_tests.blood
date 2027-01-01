@@ -211,3 +211,95 @@ test "postgres create helpers reject invalid ids and tokens without writing" {
         assert token_count == "0"
     }
 }
+
+@tag("postgres")
+test "postgres admin magic code routes create verify and reject bad input" {
+    provide { std.sys.Host } {
+        let storage = auth_t_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_id.clone())
+        auth_t_create_app(mut storage, app_id.clone())?
+
+        let admin_token = auth_t_new_uuid()?
+        let app_uuid = pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let token_uuid = pg.decode_uuid(admin_token.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = auth_t_exec(mut storage, "INSERT INTO app_admin_tokens(token,app_id) VALUES($1,$2)", [pg.Param.uuid(token_uuid), pg.Param.uuid(app_uuid)], 617)?
+
+        let email = "magic-user@example.com"
+        let create_body = "{\"email\":\"${email}\"}"
+
+        // Missing admin token is rejected.
+        let no_auth = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.None<str>, Option.Some(app_id.clone()), create_body.clone())
+        assert no_auth.status == 401 || no_auth.status == 403
+
+        // A token that is not registered for this app is rejected.
+        let wrong_auth = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}x".clone()), Option.Some(app_id.clone()), create_body.clone())
+        assert wrong_auth.status == 403
+
+        // Creating a one-time magic code returns the plaintext code once.
+        let created = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), create_body.clone())
+        assert created.status == 200
+        let parsed_create = std.json.Value.parse(created.body.clone()) catch { _ => fail StorageError.Codec { message: "create response was not JSON" } }
+        let code = match json_str_field(parsed_create, "code") {
+            .Some(c) => c,
+            .None => fail StorageError.Codec { message: "create response missing code" },
+        }
+        assert code.len() == 6
+
+        // Only the upstream-compatible hash reaches storage, never the code.
+        let stored = auth_t_q_text(mut storage, "SELECT value #>> '{}' FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_uuid)], 618)?
+        let expected_hash = match hash_magic_code(code.clone()) {
+            .Some(h) => h,
+            .None => fail StorageError.Codec { message: "failed to hash magic code" },
+        }
+        assert stored == expected_hash
+        let raw_count = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND value=to_jsonb($2::text)", [pg.Param.uuid(app_uuid), pg.Param.text(code.clone())], 619)?
+        assert raw_count == "0"
+
+        // Magic code attrs stay hidden from client-facing catalog JSON.
+        assert is_hidden_auth_attr_id(SYSTEM_MAGIC_CODES_CODE_HASH_ATTR.clone())
+        assert is_hidden_auth_attr_id(SYSTEM_MAGIC_CODES_EMAIL_ATTR.clone())
+
+        // Verifying with a guaranteed-wrong code is a 400 and burns nothing.
+        let wrong_code = if code == "000000" { "000001".clone() } else { "000000".clone() }
+        let rejected = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), "{\"email\":\"${email}\",\"code\":\"${wrong_code}\"}".clone())
+        assert rejected.status == 400
+        let still_there = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_uuid)], 621)?
+        assert still_there == "1"
+
+        // Verifying the issued code creates the user and a refresh token.
+        let ok_body = "{\"email\":\"${email}\",\"code\":\"${code}\"}"
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), ok_body.clone())
+        assert verified.status == 200
+        let parsed_verify = std.json.Value.parse(verified.body.clone()) catch { _ => fail StorageError.Codec { message: "verify response was not JSON" } }
+        assert json_bool_field(parsed_verify.clone(), "created", false)
+        let user_val = match json_get(parsed_verify, "user") {
+            .Some(u) => u,
+            .None => fail StorageError.Codec { message: "verify response missing user" },
+        }
+        let refresh = match json_str_field(user_val.clone(), "refresh_token") {
+            .Some(t) => t,
+            .None => fail StorageError.Codec { message: "verify response missing refresh_token" },
+        }
+        let user_email = match json_str_field(user_val.clone(), "email") {
+            .Some(e) => e,
+            .None => fail StorageError.Codec { message: "verify response missing email" },
+        }
+        assert user_email == email
+        assert refresh.len() > 0
+        let resolved = resolve_refresh_token(mut storage, app_id.clone(), refresh.clone())
+        match resolved {
+            .Some(u) => assert u.email == Option.Some(email.clone()),
+            .None => fail StorageError.Codec { message: "returned refresh token did not resolve" },
+        }
+
+        // Replaying the same code fails: codes are one-time.
+        let replay = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), ok_body.clone())
+        assert replay.status == 400
+
+        // Malformed email is a 400 on the create route.
+        let bad_email = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), "{\"email\":\"not-an-email\"}".clone())
+        assert bad_email.status == 400
+    }
+}

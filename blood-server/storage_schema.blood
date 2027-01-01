@@ -37,6 +37,11 @@ pub const SYSTEM_MAGIC_CODES_CODE_HASH_IDENT: str = "96653231-03ff-ffff-60b4-270
 pub const SYSTEM_MAGIC_CODES_EMAIL_ATTR: str = "96653230-13ff-ffff-60b4-46010bffffff"
 pub const SYSTEM_MAGIC_CODES_EMAIL_IDENT: str = "96653231-03ff-ffff-60b4-46010bffffff"
 
+// Upstream apps.magic_code_expiry_minutes default (flags/default-magic-code-
+// expiry-minutes). Blood's apps table has no such column yet, so codes expire
+// after this many minutes.
+pub const MAGIC_CODE_EXPIRY_MINUTES: i64 = 1440
+
 pub const BOOTSTRAP_SQL: str = r#"
 DO $blood_bootstrap$
 DECLARE base_ready boolean;

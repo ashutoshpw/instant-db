@@ -207,3 +207,219 @@ pub fn resolve_refresh_token(mut storage: Storage, app_id: str, token: str) -> O
     }
     Option.None<User>
 }
+
+pub fn auth_new_uuid_text() -> Option<str> needs { std.sys.Random } {
+    let id = std.Uuid.v4() catch { _ => return Option.None<str> }
+    Option.Some(id.text())
+}
+
+// Matches upstream `instant.util.crypt/str->sha256`: SHA-256 of the trimmed
+// six-digit code string, lowercase hex. Magic codes are only ever six ASCII
+// digits, so a malformed code hashes to None and fails closed.
+pub fn hash_magic_code(code: str) -> Option<str> {
+    let trimmed = std.text.trim(code)
+    if trimmed.len() != 6 { return Option.None<str> }
+    let data = std.bytes.of_str(trimmed)
+    let digest = std.crypto.sha256(data.view_of())
+    Option.Some(std.enc.hex_32(digest))
+}
+
+// Six-digit numeric code, zero padded, from a random UUID like upstream
+// `rand-num-str`.
+pub fn new_magic_code() -> Option<str> needs { std.sys.Random } {
+    let id = std.Uuid.v4() catch { _ => return Option.None<str> }
+    let digits = ""
+    std.text.push_u64_pad_start(mut digits, id.lo % 1000000, 6, std.text.Char(0x30))
+    Option.Some(digits)
+}
+
+// Basic email shape check for admin magic-code params (upstream coerces via
+// email/coerce): trimmed, non-empty, one "@", non-empty local and domain
+// parts, and no embedded whitespace.
+pub fn valid_email(email: str) -> bool {
+    let e = std.text.trim(email)
+    if e.len() == 0 || e.len() > 320 { return false }
+    let at = match email_find_opt(e.clone(), "@") {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if at == 0 || at + 1 >= e.len() { return false }
+    if email_find_opt(e[at + 1..e.len()].clone(), "@").is_some() { return false }
+    if email_find_opt(e.clone(), " ").is_some() { return false }
+    if email_find_opt(e.clone(), "\t").is_some() { return false }
+    if email_find_opt(e.clone(), "\r").is_some() { return false }
+    if email_find_opt(e.clone(), "\n").is_some() { return false }
+    true
+}
+
+fn email_find_opt(e: str, needle: str) -> Option<u64> {
+    let hit = e.find(needle) catch { std.NotFound {} => return Option.None<u64> }
+    Option.Some(hit)
+}
+
+// One-time magic code creation (upstream app-user-magic-code-model/create!):
+// a fresh system-catalog entity with id, codeHash (hashed at rest), and email
+// triples. Returns the plaintext code for the admin response, or None on
+// malformed ids or database errors.
+pub fn create_magic_code(mut storage: Storage, app_id: str, email: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    let entity = match auth_new_uuid_text() {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    let eid = match auth_uuid_param(entity.clone()) {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    let code = match new_magic_code() {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    let hashed = match hash_magic_code(code.clone()) {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    let attr_deletion = if auth_has_column(mut storage, "attrs", "deletion_marked_at") { " AND a.deletion_marked_at IS NULL" } else { "" }
+    let sql = "INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,$2::uuid,a.id,to_jsonb(v.val),md5(to_jsonb(v.val)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM (VALUES ('${SYSTEM_MAGIC_CODES_ID_ATTR}'::uuid,$2::uuid::text),('${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid,$3::text),('${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid,$4::text)) AS v(attr_id,val) JOIN attrs a ON a.id=v.attr_id${attr_deletion}"
+    let inserted = storage.conn.exec(
+        sql,
+        [pg.Param.uuid(aid), pg.Param.uuid(eid), pg.Param.text(hashed), pg.Param.text(email)],
+        640,
+        .Auto,
+    ) catch {
+        _ => return Option.None<str>,
+    }
+    if inserted != 3 { return Option.None<str> }
+    Option.Some(code)
+}
+
+// Atomic find-by-(email, codeHash), delete, and expiry check (upstream
+// app-user-magic-code-model/consume! plus expired?): the code rows are
+// removed on an attempt and only unexpired codes match. Blood's apps table
+// has no magic_code_expiry_minutes column yet, so the upstream default of
+// 1440 minutes applies.
+pub fn consume_magic_code(mut storage: Storage, app_id: str, email: str, code: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let hashed = match hash_magic_code(code) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let t_del = if auth_has_column(mut storage, "triples", "deletion") { " AND NOT t.deletion" } else { "" }
+    let e_del = if auth_has_column(mut storage, "triples", "deletion") { " AND NOT e.deletion" } else { "" }
+    let h_del = if auth_has_column(mut storage, "triples", "deletion") { " AND NOT h.deletion" } else { "" }
+    let sql = "WITH m AS (SELECT e.entity_id FROM triples e JOIN triples h ON h.app_id=e.app_id AND h.entity_id=e.entity_id AND h.attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND h.value=to_jsonb($2::text)${h_del} WHERE e.app_id=$1::uuid AND e.attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND e.value=to_jsonb($3::text)${e_del} AND e.created_at > now() - ('${MAGIC_CODE_EXPIRY_MINUTES} minutes')::interval) DELETE FROM triples t USING m WHERE t.app_id=$1::uuid AND t.entity_id=m.entity_id${t_del} RETURNING t.entity_id"
+    let res = storage.conn.query(
+        sql,
+        [pg.Param.uuid(aid), pg.Param.text(hashed), pg.Param.text(email)],
+        641,
+        .Auto,
+    ) catch {
+        _ => return false,
+    }
+    res.rows.len() > 0
+}
+
+// Finds the app user for an email (upstream app-user-model/get-by-email).
+pub fn find_app_user_by_email(mut storage: Storage, app_id: str, email: str) -> Option<User> needs { std.sys.Net, std.sys.Poll } {
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return Option.None<User>,
+    }
+    let has_triple_deletion = auth_has_column(mut storage, "triples", "deletion")
+    let u_del = if has_triple_deletion { " AND NOT u.deletion" } else { "" }
+    let utype_del = if has_triple_deletion { " AND NOT utype.deletion" } else { "" }
+    let image_del = if has_triple_deletion { " AND NOT image.deletion" } else { "" }
+    let sql = "SELECT u.entity_id::text, u.value #>> '{}', utype.value #>> '{}', image.value #>> '{}' FROM triples u LEFT JOIN triples utype ON utype.app_id=u.app_id AND utype.entity_id=u.entity_id AND utype.attr_id='${SYSTEM_USERS_TYPE_ATTR}'::uuid${utype_del} LEFT JOIN triples image ON image.app_id=u.app_id AND image.entity_id=u.entity_id AND image.attr_id='${SYSTEM_USERS_IMAGE_URL_ATTR}'::uuid${image_del} WHERE u.app_id=$1::uuid AND u.attr_id='${SYSTEM_USERS_EMAIL_ATTR}'::uuid AND u.value=to_jsonb($2::text)${u_del} LIMIT 1"
+    let res = storage.conn.query(
+        sql,
+        [pg.Param.uuid(aid), pg.Param.text(email)],
+        642,
+        .Auto,
+    ) catch {
+        _ => return Option.None<User>,
+    }
+    for row in res.rows {
+        let id = match auth_row_text(row.clone(), 0) {
+            .Some(value) => value,
+            .None => return Option.None<User>,
+        }
+        let user_type = match auth_row_text(row.clone(), 2) {
+            .Some(value) => value,
+            .None => "user".clone(),
+        }
+        return Option.Some(User {
+            id,
+            email: auth_row_text(row.clone(), 1),
+            image_url: auth_row_text(row, 3),
+            is_guest: user_type == "guest",
+            type: user_type,
+        })
+    }
+    Option.None<User>
+}
+
+// Guest upgrade during magic-code verification (upstream app-user-model
+// create-with-existing-id path): the guest entity gains the verified email
+// and flips from guest to user in place. Returns false on database errors.
+pub fn upgrade_guest_with_email(mut storage: Storage, app_id: str, guest_id: str, email: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let gid = match auth_uuid_param(guest_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let attr_deletion = if auth_has_column(mut storage, "attrs", "deletion_marked_at") { " AND a.deletion_marked_at IS NULL" } else { "" }
+    let insert_sql = "INSERT INTO triples(app_id,entity_id,attr_id,value,value_md5,ea,eav,av,ave,vae) SELECT $1::uuid,$2::uuid,a.id,to_jsonb($3::text),md5(to_jsonb($3::text)::text),(a.cardinality='one'),(a.value_type='ref'),a.is_unique,a.is_indexed,(a.value_type='ref') FROM attrs a WHERE a.id='${SYSTEM_USERS_EMAIL_ATTR}'::uuid${attr_deletion} ON CONFLICT DO NOTHING"
+    let inserted = storage.conn.exec(
+        insert_sql,
+        [pg.Param.uuid(aid), pg.Param.uuid(gid), pg.Param.text(email)],
+        643,
+        .Auto,
+    ) catch {
+        _ => return false,
+    }
+    if inserted > 1 { return false }
+    let update_sql = "UPDATE triples SET value=to_jsonb('user'::text), value_md5=md5(to_jsonb('user'::text)::text) WHERE app_id=$1::uuid AND entity_id=$2::uuid AND attr_id='${SYSTEM_USERS_TYPE_ATTR}'::uuid AND value=to_jsonb('guest'::text)"
+    let _ = storage.conn.exec(
+        update_sql,
+        [pg.Param.uuid(aid), pg.Param.uuid(gid)],
+        644,
+        .Auto,
+    ) catch {
+        _ => return false,
+    }
+    true
+}
+
+// Fresh app-user refresh token (upstream app-user-refresh-token-model
+// create!): only the hash reaches storage; the raw token is returned once.
+pub fn new_refresh_token_for_user(mut storage: Storage, app_id: str, user_id: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let token = match auth_new_uuid_text() {
+        .Some(value) => value,
+        .None => return Option.None<str>,
+    }
+    match create_refresh_token(mut storage, app_id, user_id, token.clone()) {
+        .Some(_) => Option.Some(token),
+        .None => Option.None<str>,
+    }
+}
+
+// User JSON extended with refresh_token, as returned by upstream admin
+// verify-magic-code (user map plus :refresh_token).
+pub fn user_with_refresh_json(user: User, refresh_token: str) -> str {
+    let base = user_to_json(user)
+    let out = std.bytes.Bytes.new()
+    out.push_str(base[0..base.len() - 1].clone())
+    out.push_str(",\"refresh_token\":")
+    out.push_str(json_str(refresh_token))
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
