@@ -151,6 +151,7 @@ pub fn is_system_catalog_attr_id(id: str) -> bool {
     || id == SYSTEM_USERS_EMAIL_ATTR
     || id == SYSTEM_USERS_TYPE_ATTR
     || id == SYSTEM_USERS_IMAGE_URL_ATTR
+    || id == SYSTEM_USERS_LINKED_PRIMARY_USER_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_ID_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_USER_ATTR
@@ -162,12 +163,27 @@ pub fn is_system_catalog_attr_id(id: str) -> bool {
     || id == SYSTEM_FILES_LOCATION_ID_ATTR
     || id == SYSTEM_FILES_KEY_VERSION_ATTR
     || id == SYSTEM_FILES_URL_ATTR
+    || id == SYSTEM_MAGIC_CODES_ID_ATTR
+    || id == SYSTEM_MAGIC_CODES_CODE_HASH_ATTR
+    || id == SYSTEM_MAGIC_CODES_EMAIL_ATTR
 }
 
 pub fn is_user_refresh_token_attr_id(id: str) -> bool {
     id == SYSTEM_USER_REFRESH_TOKENS_ID_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR
     || id == SYSTEM_USER_REFRESH_TOKENS_USER_ATTR
+}
+
+// Magic codes hold one-time secrets: hide them from client-facing attr,
+// triple, and query JSON just like refresh tokens.
+pub fn is_magic_code_attr_id(id: str) -> bool {
+    id == SYSTEM_MAGIC_CODES_ID_ATTR
+    || id == SYSTEM_MAGIC_CODES_CODE_HASH_ATTR
+    || id == SYSTEM_MAGIC_CODES_EMAIL_ATTR
+}
+
+pub fn is_hidden_auth_attr_id(id: str) -> bool {
+    is_user_refresh_token_attr_id(id) || is_magic_code_attr_id(id)
 }
 
 pub fn attr_to_json(a: Attr) -> str {
@@ -231,7 +247,7 @@ pub fn attrs_json(db: AppDb) -> str {
     while i < ids.len() {
         match db.attrs.lookup(ids[i].clone()) {
             .Some(a) => {
-                if !is_user_refresh_token_attr_id(a.id.clone()) {
+                if !is_hidden_auth_attr_id(a.id.clone()) {
                     if !first { out.push_byte(0x2c) }
                     first = false
                     out.push_str(attr_to_json(a))
@@ -527,7 +543,7 @@ pub fn triples_json(triples: Vec<Triple>) -> str {
     let first = true
     while i < triples.len() {
         let t = triples[i].clone()
-        if !is_user_refresh_token_attr_id(t.a.clone()) {
+        if !is_hidden_auth_attr_id(t.a.clone()) {
             if !first { out.push_byte(0x2c) }
             first = false
             out.push_str(triple_json(t))

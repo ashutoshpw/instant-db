@@ -888,9 +888,10 @@ test "postgres init and queries hide system refresh token attrs and triples" {
         let reply = prt_json(res.replies[0].clone())
         let attrs = json_get(reply, "attrs") ?? std.json.Value.Null
         assert attrs.is_array()
-        // The catalog attrs minus refresh-token attrs: $users id/email/type/
-        // imageURL plus the 8 $files attrs, all shipped as catalog "system".
-        assert attrs.len() == 12
+        // The catalog attrs minus hidden auth attrs (refresh-token and
+        // magic-code attrs): $users id/email/type/imageURL/linkedPrimaryUser
+        // plus the 8 $files attrs, all shipped as catalog "system".
+        assert attrs.len() == 13
         let saw_users_email = false
         let i: u64 = 0
         while i < attrs.len() {
