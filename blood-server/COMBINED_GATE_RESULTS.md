@@ -14,7 +14,7 @@ in `LOAD_EVIDENCE.md`; this file holds combined-head and cross-client evidence.
 | #14 | `542a8086` | `feat/blood-file-storage` | focused file + live 413 check | pass 5/5 focused; live `PUT` over-cap CL → 413 | `instant_blood_storage_gate`/`_mig`, 8923 |
 | #14 | `1fd7a330` | `feat/blood-file-storage` | `scripts/test.sh` full | pass 122/122, integration + restart ok (owner + independent) | `instant_blood_gate14`/`_mig` (dropped + recreated), 8923 |
 | #25 | `1a5d47ef` | `feat/blood-scaling` | `scripts/test.sh` full | pass 120/120, integration + TLS + restart ok (independent) | `instant_blood_scaling_test`/`_mig_test` (dropped + recreated), 8913 |
-| #26 | `41b80367` | `feat/blood-streams` | `scripts/test.sh` full | pass 127/127, integration + restart ok (independent; first run had 1 unrelated pre-existing flake passing in isolation); re-review in flight | `instant_blood_streams_test`/`_mig_test` (dropped + recreated), 8916 |
+| #26 | `41b80367` | `feat/blood-streams` | `scripts/test.sh` full | pass 127/127, integration + restart ok (independent; first run had 1 unrelated pre-existing flake passing in isolation); re-review APPROVE (0 blockers) | `instant_blood_streams_test`/`_mig_test` (dropped + recreated), 8916 |
 | #27 | `43c9379c` | `feat/blood-dash-authz` | `scripts/test.sh` full | pass 118/118, integration + restart ok (independent) | `instant_blood_dashauthz_test`/`_mig_test` (dropped + recreated), 8915 |
 | #24 | `1a93fcb4` | `feat/blood-rate-limit` | `scripts/test.sh` full | pass 129/129, live + restart integration ok (independent); re-review APPROVE (0 blockers) | `instant_blood_rate_limit_test`/`_mig_test` (dropped + recreated), 8917 |
 
@@ -105,7 +105,14 @@ in two windows. Owner focused 16/16; full gate 127/127. Independent gate at
 unrelated existing `migrations_compat_tests.blood` test; it passed 1/1 in
 isolation and the clean rerun was 127/127); integration + restart green.
 Evidence comment posted on PR #26; exact-head re-review delegate `fdbdab3e`
-pinned to `41b80367` launched.
+returned **APPROVE** at `41b80367` (0 blockers; blocker fixed — `reader_batch`
+gates done/abort on `final_window = unread_chunk_count(meta, cursor) <=
+r.max_inflight`, `poll_stream` flags finished only on draining window, finished
+readers skipped, multi-window drain ordered/offset-correct/bounded, abort
+reason once on final window, 20-chunk wire regression genuine; diff scope 3
+files vs `ff6a169a` / 6 vs main). Verdict comment posted on PR #26.
+Non-blocking nit: dotted `mut store.streams` argument at
+`protocol_tests.blood:1017`; normalize when convenient.
 
 #24 ops lane (2026-01-01): corrected head `1a93fcb4` (parent `80df8065`) on
 `feat/blood-rate-limit` addresses the four request-changes blockers: identity
