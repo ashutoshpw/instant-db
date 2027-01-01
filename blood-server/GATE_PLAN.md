@@ -21,7 +21,7 @@ Streams, heads at first inspection (current state and PR links in §8):
 | #17 load docs | `docs/blood-load-evidence` | `e65451a2` | `LOAD_EVIDENCE.md` |
 | #18 review docs | `docs/blood-pr-review` | `606ebd41` | `phase3-pr-review.md` blockers/order |
 | #19 parity docs | `docs/blood-parity-inventory` | `7e83dd8e` | `PARITY.md`, README/PROGRESS |
-| #20 cascades | `feat/blood-cascades` | `6efd94aa` | `on-delete` cascades, ref-aware attr schema |
+| #20 cascades | `feat/blood-cascades` | `13268221` | `on-delete` cascades, ref-aware attr schema, backup/restore cascade policy preservation |
 | #21 dashboard contract | `docs/blood-dashboard-contract` | `73f146a9` | `DASHBOARD_CONTRACT.md` inventory (docs only) |
 | Pending CEL | `feat/blood-cel-permissions` | `4d8879d4` | CEL rules storage/endpoints/enforcement, `$files` seam |
 | Scaling | `feat/blood-scaling` (on TLS) | `d37a2d85` | Spec only; NOTIFY fan-out slice, rooms slice 2 later |
@@ -242,7 +242,7 @@ corrected #13/#14/#15 heads are launched from new worktrees against exact heads)
 | Streams | delegate `c1b33c8f-...` (cancelled, empty) → fresh owner `9a3e0ece-...` | `feat/blood-streams` (empty) | `StreamStore` slice in progress | independent |
 | Rate limit | delegate `4211809e-...` (wiring; replaces failed `1b2e08fa-...`), first pass `958f4de5-...` | `feat/blood-rate-limit` (`09da085c` limiter, wiring in progress) | in progress | independent; gate needs `/ready` |
 | Cascades | delegate `748e8c59-...` (done); review `e8844bfc-...` tied to `6efd94aa` | `feat/blood-cascades` `6efd94aa` | open PR #20, approved with nits; review comment posted | independent; restore snapshot check |
-| Cascade recovery | delegate `57c2caa1-...` (completed `13268221`, gate 124/124); new-head review `2567a270-...` | `feat/blood-cascade-recovery` (`13268221`, from `6efd94aa`) | review in progress on `docs/review-pr20-cascades-recovery` | **review `e8844bfc` stays tied to `6efd94aa`**; `13268221` needs its own passing review before merge; no PR yet |
+| Cascade recovery | delegate `57c2caa1-...` (completed `13268221`, gate 124/124 on port 8926); new-head review `2567a270-...` (completed `5de0c2ae`, **approve**, gate 124/124 on port 8927) | `feat/blood-cascades` (PR #20 head `13268221`, pushed from `feat/blood-cascade-recovery`) | PR #20 now points to exact reviewed/tested head `13268221` | review `e8844bfc` stays tied to `6efd94aa`; recovery review file `blood-server/reviews/pr20-cascades-recovery-review.md` on `docs/review-pr20-cascades-recovery` |
 | Schema/indexing contract | delegate `62194093-...` (completed `ce8050c4`) | `docs/blood-schema-ops-spec` (PR #23, from `788e7963`) | open docs PR #23 | non-overlapping docs slice; implementation depends on contract + merged #13/#14 (attr lifecycle/soft-delete) |
 | Gate plan | delegate `661cad0c-...` (done) | `docs/blood-combined-gate` | this doc | none |
 | Integrated testing | orchestrator | integration from main | not started | after all above + #13/#14/#15 fixes |
