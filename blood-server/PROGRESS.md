@@ -717,3 +717,47 @@ limit, and upload staging under `TMPDIR`.
   Rooms `aff714a9` still in progress (probe file + scaling tests edit, 2
   runtime failures); org-schema `6847130f` first edit in `storage_schema.blood`
   + `bootstrap_extract.sql`, no commit yet.
+
+### 18:50 UTC — schemaops review APPROVE; rooms/org-schema published; four owners launched
+
+- Supervisor checkpoints 18:19, 18:34 and 18:49 UTC acknowledged; cadence 15 min,
+  healthy streak 0; no landing approval; no PR merged/deployed; Blood 0.0.26
+  preserved.
+- #23 schemaops slices 1–2 independent review `ddcf8896` **APPROVE** with
+  non-blocking F1–F4 (`6dcc26fa`; 153/153 fresh uncached, native 1/1, 6/6
+  focused, live/restart, same-tx 17/17; report
+  `/tmp/opencode/schemaops-review-20270101/review.md`). F1 tombstoned-ident
+  collisions surface as storage error on PG instead of `BadAttr` (uniqueness
+  never violated; atomic) — follow-up owner schemaops slice 3 writer
+  `ed330cca`; F4 same validation layer if feasible; F2 gate-binary
+  non-reproducibility note (committed tree gate green); F3 cosmetic
+  `attr_label` cursor-message leak. Teardown clean.
+- Live permission denial attributed to pre-existing stale-`AppDb`-cache
+  fixture artifact on `8c09e53b` and `6dcc26fa`; retained as existing parity
+  gap.
+- Rooms slice 2 `aff714a9` COMPLETE **`27b613fe`** on `feat/blood-rooms-fanout`
+  (pushed, no PR): gate 126/126 (44 executed + 82 cached), integration
+  phases 1/2/2.5/3/3b ok (phase 2 RSS 14 MB peak, fds 24→12), binary sha
+  `4d654f5e…`, clean teardown; limitations retained (channel/reconnect,
+  missed-leave).
+- Org-schema `6847130f` COMPLETE **`25270187`** on `feat/blood-org-schema`
+  (pushed, no PR): 8 files +1104/−13, gate 154/154 uncached, 5 native
+  postgres cases, live/restart, fresh/upgrade/bootstrap/restore verified,
+  binary sha `68c9cbaa…`, clean teardown; upstream 79/80 mirrored (79/80)
+  with recorded deferrals; owner gate does not establish deferred triggers,
+  creator/org constraint, app_members, subscriptions, restore-job FK or
+  dashboard routes.
+- Launched four disjoint tasks (all running at 18:50): rooms review
+  `83d03fa7` (port 8950, worktree `review/rooms-27b613fe`), org review
+  `ff356c6e` (port 8952, worktree `review/orgschema-25270187`), schemaops
+  slice 3 + F1 `ed330cca` (port 8954, `feat/blood-schema-ops-slice3` off
+  `6dcc26fa`), auth-lifecycle slice 1 `81285d20` (port 8956,
+  `feat/blood-auth-lifecycle` off `66360a5f`; excludes #24 throttling/OAuth/
+  #24-dependent routes; `1a93fcb4` not in base). Branch pushes and no PRs
+  required; evidence dirs under `/tmp/opencode/{schemaops-slice3,auth-lifecycle-slice1}-20270101/`
+  empty at 18:50.
+- Open: rooms/org review verdicts pending; schemaops slices 4–8 (slice 3 in
+  flight); auth mail delivery (slice 1 in flight), throttling blocked on #24,
+  wrong/expired code mapping; dashboard session tokens + CLI ticket store +
+  route slices; #13/#14 landing + CEL PR await user merge approval; full-stack
+  composition and sustained-load/per-milestone evidence.

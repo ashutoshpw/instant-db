@@ -1289,3 +1289,150 @@ migrations + seeded app/token, port 8940):
   edit, still chasing two runtime assertion failures; not pushed. Org-schema
   (`6847130f`): started `storage_schema.blood` edit, extracted
   `bootstrap_extract.sql`, evidence dir created 18:13; no commit yet.
+
+### 18:50 UTC — supervisor checkpoints 18:19/18:34/18:49 ACKed; schemaops review APPROVE; rooms + org-schema published; four owners launched
+
+- **Supervisor checkpoints ACKed** (main thread `51ca8591-06f4-4b22-97ff-dd670aef2625`):
+  18:19 UTC (`pos 1143`/`1145`) and 18:34 UTC (`pos 1167`/`1169`) ACKed
+  ~18:50 UTC; 18:49 UTC (`pos 1188`, run 55, item 1190) acknowledged this
+  cycle. Cadence
+  remains 15 min, healthy streak 0; no landing approval requested, no PR
+  merged/deployed, Blood 0.0.26 preserved.
+- **#23 schemaops slices 1–2 independent exact-head review `ddcf8896`
+  COMPLETE — APPROVE with non-blocking findings** (`6dcc26fa`, report
+  `/tmp/opencode/schemaops-review-20270101/review.md`): fresh independent gate
+  `picked=153 executed=153 passed=153 failed=0 skipped=0 refused=0` on own
+  fresh DBs `instant_blood_gate_schemaopsreview_{test,mig_test}`, ports
+  8948/8949, `BLOOD_NO_VERDICT_CACHE=1`; native postgres slice test 1/1
+  refused=0, all 6 slice tests 6/6; live + restart integration ok;
+  same-tx/deletion matrix 17/17 incl. atomic-rollback receipts; scope
+  containment confirmed (no slices 3–8). Findings:
+  - **F1 (follow-up required, non-blocking)**: tombstoned-ident collisions
+    (`<uuid>_deleted$<name>`) surface as a PG storage error (400
+    `record-not-found` admin body) instead of `BadAttr` on PG-backed servers
+    because `Storage.load_app` filters `deletion_marked_at IS NULL`; model
+    check cannot see tombstone idents. Uniqueness never violated (PG pair
+    constraint, atomic, DB-verified 0 rows); control live-pair collision is
+    correct `BadAttr`. Follow-up owner: schemaops slice 3 writer `ed330cca`
+    (sole owner) making validation tombstone-aware (consult `idents` incl.
+    `_deleted$`) + PG test
+    `schema_ops_postgres_restore_attr_ident_collision_rolls_back`.
+  - **F2 (note)**: reviewer could not reproduce writer's gate binary
+    (`2d355eb9…`, 2,949,504 B) from committed tree (`f264ad29…`, 2,873,728 B)
+    across dev/opt2/opt3/lto; binary-fingerprint identity unverified, but
+    worktree clean at `6dcc26fa` (`git write-tree` `7d4576e0…`), reviewer's
+    fresh gate over committed tree green, writer gate log internally
+    consistent. Non-blocking toolchain variance.
+  - **F3 (minor cosmetic, pre-existing family)**: `attr_label` can leak
+    `<uuid>_deleted$<name>` into cursor-error messages; out of scope, polish.
+  - **F4 (minor)**: forward-identity equal to attr's own reverse pair caught
+    only by PG layer (same storage-failure surface as F1); same follow-up
+    bucket, implement at same validation layer if feasible.
+  - Reviewer teardown clean: own ports 8948/8949 freed, own DBs dropped,
+    evidence copies removed, worktree clean at `6dcc26fa`; other owners' DBs
+    untouched.
+- **Coordinator writer-vs-reviewer bootstrap comparison** resolved the live
+  permission question: pre-existing stale-`AppDb`-cache fixture artifact on
+  both `8c09e53b` and `6dcc26fa`; **retained as existing parity gap** (first
+  ws touch caches empty app; POST `/admin/transact` does not refresh stale
+  cached `AppDb`).
+- **Rooms/presence slice 2 writer `aff714a9` COMPLETE** at
+  `27b613fe7d7792e16855ef8a759a81e976814419` on `feat/blood-rooms-fanout`
+  (pushed to origin; no PR opened). Diff base `bdf382d8`→head 9 files
+  +1904/−25 (core `b3094942` 4 files +564/−14; tests/integration/spec
+  `27b613fe` 5 files +1340/−11). Gate exit 0:
+  `picked=126 executed=44 passed=126 failed=0 skipped=0 refused=0 cached=82`
+  (44 fresh + 82 cached; baseline 121 + 5 new); integrations live, tls,
+  restart, scaling phases 1/2/2.5/3/3b all ok (phase 2 RSS peak 14 MB, growth
+  0 MB, fds 24→12; phase 2.5 rooms join/broadcast/disconnect crossed servers
+  via notify tick; phase 3b unset channel keeps room presence and broadcasts
+  isolated). Binary `/tmp/opencode/instant-blood-roomsfan-27b613fe`
+  2,487,616 B sha256
+  `4d654f5eb0a87dc1145135cc419b8ba2061f0d8ae7a87822220db351f6359eb66`
+  (server sources identical between `b3094942` and `27b613fe`; test/docs-only
+  delta). Hermetic-only vm rerun 82/82 + 7 refused (baseline host-effect
+  refuses); scoped native postgres 4/4. Teardown: own `roomsfan` DBs dropped
+  (0 rows), port 8924/8925 free, no own PIDs; stray URL-shaped debris
+  directory removed. Limitations retained: channel/reconnect semantics and
+  missed-leave divergence + shadow-cleanup limits per
+  `specs/phase3-rooms-fanout.md`.
+- **Org-schema/authz writer `6847130f` COMPLETE and published** at
+  `252701870157fa4d963f94ec6b214f9ced5062ad` on `feat/blood-org-schema`
+  (pushed to origin; no PR opened). Base `a0b6671d` (= merge of authz core
+  `43c9379c` onto `66360a5f`); diff 8 files +1104/−13 (`orgs.blood` +400,
+  `storage_schema.blood` +179, `orgs_tests.blood` +236, `authz_tests.blood`
+  +68, `restore.blood` +69, `restore_tests.blood` +50, migrations compat
+  +55, PROGRESS +60; stat aggregates 1104 insertions / 13 deletions); commits `60f77513` impl + `25270187` progress.
+  Gate exit 0 (uncached): `picked=154 executed=154 passed=154 failed=0
+  skipped=0 refused=0` (baseline 149 + 5 new; restore validation extended for
+  creator/org exclusivity), live + restart integration ok, release binary
+  sha256
+  `68c9cbaa61d76b7b9f1fd0c2a26397cfd40cae7742a1aef428e949fe84111108`.
+  Five focused native postgres cases all passed (schema shape, storage
+  round-trip, authz org grounding, org-owned restore with null creator,
+  migrated-schema org compat) in `native-*.log`. Bootstrap verified fresh
+  (BOOTSTRAP_OK + idempotent second run), upstream-migrated 124-mig DB
+  (early return, second run identical), pre-org upgrade in place. Upstream
+  `79_add_orgs`/`80_org-invites` mirrored (audit 79/80) with explicit
+  deferrals recorded (incl. `17_add_teams`, deferred last-owner triggers,
+  `app_members`/`subscriptions`/restore-job FK parity); restore
+  accepts exactly-one creator/org and null creator/org_id job. Evidence
+  `/tmp/opencode/orgschema-gate-20270101/`; teardown clean (all
+  `instant_blood_gate_orgschema*` DBs dropped, ports 8950/8951 free, own PIDs
+  gone, other owners' DBs untouched). Owner gate does **not** establish
+  deferred last-owner triggers, creator/org constraint parity, app_members,
+  subscriptions, restore-job FK parity, or dashboard routes.
+- **Four disjoint owners/tasks launched** (all active in registry, status
+  `running`, provider opencode / `aistack/coding-go`; none completed at
+  18:50 UTC):
+  1. **Rooms slice 2 independent review** `83d03fa7-4930-4c8a-ae6c-6d77336fe33f`
+     (`review-rooms-27b613fe`), worktree
+     `/home/ashutosh/.worktrees/ashutoshpw/instant-db/review/rooms-27b613fe`
+     detached at `27b613fe`; evidence `/tmp/opencode/rooms-review-20270101/`;
+     owns port 8950 + DBs `instant_blood_gate_roomsreview_{test,mig_test}`;
+     must verify 126/126 gate with verdict cache disabled, phase 2.5/3b
+     integration, binary sha `4d654f5e…`, retained channel/reconnect and
+     missed-leave limitations, teardown. In progress (diff patches written
+     18:50; no verdict yet); port 8950 currently not listening.
+  2. **Org-schema independent review** `ff356c6e-c782-413c-bbc8-1e7d207520e2`
+     (`review-orgschema-25270187`), worktree
+     `/home/ashutosh/.worktrees/ashutoshpw/instant-db/review/orgschema-25270187`
+     detached at `25270187`; evidence `/tmp/opencode/orgreview-20270101/`;
+     owns port 8952 + DBs `instant_blood_gate_orgreview_*`; must audit 79/80
+     mirror + deferrals, authz grounding, restore exactly-one creator/org +
+     NULL creator/org_id job, fresh/upgrade/restore preservation, 154/154
+     gate, 5 native cases, teardown. In progress (diffstat + storage_schema
+     diff written 18:50; no verdict yet); port 8952 not listening.
+  3. **Schemaops slice 3 + F1 writer** `ed330cca-1ed5-4a55-afd7-edd54f795d95`,
+     worktree `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-schema-ops-slice3`
+     branch `feat/blood-schema-ops-slice3` from `6dcc26fa`; owns port 8954 +
+     DBs `instant_blood_gate_slice3_{test,mig_test}`; evidence
+     `/tmp/opencode/schemaops-slice3-20270101/`; scope = slice 3 restore-attr
+     + exact 4 tests + native PG collision test, F1 tombstone-aware validation
+     consulting `idents` incl. `_deleted$`, F4 at same validation layer if
+     feasible; must not implement slices 4–8; push branch, no PR.
+     Evidence dir empty at 18:50, branch local-only.
+  4. **First disjoint auth-lifecycle slice** `81285d20-c862-4ce3-92d7-1ab40101a1fb`,
+     worktree `/home/ashutosh/.worktrees/ashutoshpw/instant-db/feat/blood-auth-lifecycle`
+     branch `feat/blood-auth-lifecycle` from `66360a5f`; owns port 8956 +
+     DBs `instant_blood_gate_authslice_{test,mig_test}`; evidence
+     `/tmp/opencode/auth-lifecycle-slice1-20270101/`; scope = injectable
+     email-delivery interface/fake sender for magic-code send (auth spec §64),
+     code hash-only storage/no plaintext in responses or logs with redaction,
+     deterministic tests; **explicitly excludes #24 throttling (`1a93fcb4` NOT
+     in `66360a5f`), OAuth, and #24-dependent runtime routes**; push branch,
+     no PR. Evidence dir empty at 18:50, branch local-only.
+- **Auth dependency confirmed**: `1a93fcb4` (rate limit, #24) and `43c9379c`
+  (authz core, #27) are NOT ancestors of `66360a5f`; `5107f952`, `318cde48`,
+  `a2d074ee` are. Route throttling remains blocked on #24 integration;
+  magic-code send/verify runtime routes remain open until justified.
+- **Dashboard prerequisites remain open/unowned**: dashboard session token
+  issuance/acceptance (`Authorization: Bearer <instant_user_refresh_tokens id>`),
+  CLI ticket store (`/dash/cli/auth/register|check|claim|void`), then
+  disjoint `/dash` + `/superadmin` route slices.
+- **Worktrees verified clean/disjoint at 18:51 UTC**: review/rooms-27b613fe
+  `27b613fe` detached clean; review/orgschema-25270187 `25270187` detached
+  clean; feat/blood-schema-ops-slice3 `6dcc26fa` clean; feat/blood-auth-lifecycle
+  `66360a5f` clean; parent worktrees rooms `27b613fe`, org `25270187`,
+  schemaops `6dcc26fa`, compose `66360a5f` clean. No listeners in
+  `8940–8959` at 18:42/18:51 UTC; no `instant-blood` owner PIDs.
