@@ -1,6 +1,6 @@
 namespace instant_blood
 
-pub fn main() needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
+pub fn main() needs { std.sys.Host, std.os.Libc, MagicCodeMail } fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
     let port = parse_port()?
     serve(port)?
 }

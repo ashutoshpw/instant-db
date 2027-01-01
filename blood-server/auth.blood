@@ -316,10 +316,11 @@ pub fn create_magic_code(mut storage: Storage, app_id: str, email: str) -> Optio
 }
 
 // Atomic find-by-(email, codeHash), delete, and expiry check (upstream
-// app-user-magic-code-model/consume! plus expired?): the code rows are
-// removed on an attempt and only unexpired codes match. Blood's apps table
-// has no magic_code_expiry_minutes column yet, so the upstream default of
-// 1440 minutes applies.
+// app-user-magic-code-model/consume!): the matched code entity is deleted on
+// the attempt BEFORE the expiry decision, so expired codes are rejected even
+// though they are consumed, and a wrong code burns nothing. Blood's apps
+// table has no magic_code_expiry_minutes column yet, so the upstream default
+// of 1440 minutes applies.
 pub fn consume_magic_code(mut storage: Storage, app_id: str, email: str, code: str) -> bool needs { std.sys.Net, std.sys.Poll } {
     let aid = match auth_uuid_param(app_id) {
         .Some(value) => value,
@@ -341,7 +342,10 @@ pub fn consume_magic_code(mut storage: Storage, app_id: str, email: str, code: s
     } else {
         "now() - ('${MAGIC_CODE_EXPIRY_MINUTES} minutes')::interval".clone()
     }
-    let sql = "WITH m AS (SELECT e.entity_id FROM triples e JOIN triples h ON h.app_id=e.app_id AND h.entity_id=e.entity_id AND h.attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND h.value=to_jsonb($2::text)${h_del} WHERE e.app_id=$1::uuid AND e.attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND e.value=to_jsonb($3::text)${e_del} AND e.created_at > ${expiry_floor}) DELETE FROM triples t USING m WHERE t.app_id=$1::uuid AND t.entity_id=m.entity_id${t_del} RETURNING t.entity_id"
+    // One row iff (email, codeHash) matched; the matched entity is deleted in
+    // the same statement and the row's value reports whether the deleted code
+    // was still unexpired. LIMIT 1 mirrors upstream get-entity-where.
+    let sql = "WITH m AS (SELECT e.entity_id, e.created_at FROM triples e JOIN triples h ON h.app_id=e.app_id AND h.entity_id=e.entity_id AND h.attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND h.value=to_jsonb($2::text)${h_del} WHERE e.app_id=$1::uuid AND e.attr_id='${SYSTEM_MAGIC_CODES_EMAIL_ATTR}'::uuid AND e.value=to_jsonb($3::text)${e_del} LIMIT 1), del AS (DELETE FROM triples t USING m WHERE t.app_id=$1::uuid AND t.entity_id=m.entity_id${t_del} RETURNING t.entity_id) SELECT ((SELECT count(*) FROM del) > 0 AND (m.created_at > ${expiry_floor})) FROM m"
     let res = storage.conn.query(
         sql,
         [pg.Param.uuid(aid), pg.Param.text(hashed), pg.Param.text(email)],
@@ -350,7 +354,10 @@ pub fn consume_magic_code(mut storage: Storage, app_id: str, email: str, code: s
     ) catch {
         _ => return false,
     }
-    res.rows.len() > 0
+    for row in res.rows {
+        return auth_row_text(row, 0) == Option.Some("t".clone())
+    }
+    false
 }
 
 // Finds the app user for an email (upstream app-user-model/get-by-email).
@@ -484,4 +491,182 @@ pub fn user_with_refresh_json(user: User, refresh_token: str) -> str {
     out.push_str(json_str(refresh_token))
     out.push_byte(0x7d)
     out.to_str() ?? "{}"
+}
+
+// ---------------------------------------------------------------------------
+// Magic-code email delivery seam (specs/auth.md: "Email delivery ... must be
+// injectable interfaces; tests can use deterministic fakes").
+//
+// One outbound magic-code email, shaped like upstream magic-code-email. The
+// plaintext six-digit code appears ONLY inside `subject`/`body_html` — exactly
+// as it would be mailed to the recipient. Nothing else may carry it: not HTTP
+// responses of send routes, not logs, not error messages. The struct therefore
+// derives no Show/Json.
+pub struct MagicCodeEmail {
+    pub app_id: str,
+    pub to: str,
+    pub from_email: str,
+    pub from_name: str,
+    pub subject: str,
+    pub body_html: str,
+}
+
+fn magic_code_email_clone(email: MagicCodeEmail) -> MagicCodeEmail {
+    MagicCodeEmail {
+        app_id: email.app_id.clone(),
+        to: email.to.clone(),
+        from_email: email.from_email.clone(),
+        from_name: email.from_name.clone(),
+        subject: email.subject.clone(),
+        body_html: email.body_html.clone(),
+    }
+}
+
+fn magic_code_email_vec_clone(xs: [MagicCodeEmail]) -> Vec<MagicCodeEmail> {
+    let out: Vec<MagicCodeEmail> = []
+    for x in xs {
+        out.push(magic_code_email_clone(x))
+    }
+    out
+}
+
+// Injectable email delivery. The production default is MagicCodeMail.LogOnly:
+// it performs no network I/O, emits a redacted notice (no recipient, no code),
+// and reports the send as failed so callers never report a delivery that did
+// not happen. Tests provide MagicCodeMail.Memory instead; a real provider
+// (SMTP/Postmark client) is a future layer of this same service.
+pub service MagicCodeMail default MagicCodeMail.LogOnly {
+    // Delivers one rendered email. true = accepted by the delivery layer,
+    // false = rejected or not configured.
+    fn send(email: MagicCodeEmail) -> bool
+}
+
+// Deterministic in-memory capture for tests. State lives only inside the
+// provide frame and is never persisted, logged, or sent anywhere.
+pub service MagicCodeMail.MemoryControl {
+    // Snapshot of every captured delivery in arrival order.
+    fn captured() -> Vec<MagicCodeEmail>
+    // Forget all captured deliveries.
+    fn clear()
+}
+
+pub layer MagicCodeMail.LogOnly: MagicCodeMail needs { std.sys.Stdio } {
+    fn send(email: MagicCodeEmail) -> bool {
+        // Redacted by construction: neither the recipient nor the code may
+        // reach the log line.
+        let _ = email
+        std.sys.Stdio.write_err_bytes("magic-code email delivery is not configured; no email was sent (recipient and code withheld)\n") catch {
+            _ => return false,
+        }
+        false
+    }
+}
+
+pub layer MagicCodeMail.Memory: MagicCodeMail, MagicCodeMail.MemoryControl {
+    let captured_log: std.sync.Shared<std.sync.Mutex<Vec<MagicCodeEmail>>> = std.sync.Shared.new_mutex(Vec.new<MagicCodeEmail>())
+    fn send(email: MagicCodeEmail) -> bool {
+        let copy = magic_code_email_clone(email)
+        std.sync.Shared.with_mutex(captured_log, { mut xs => { xs.push(copy) } })
+        true
+    }
+    fn captured() -> Vec<MagicCodeEmail> {
+        std.sync.Shared.with_mutex(captured_log, { xs => magic_code_email_vec_clone(xs.view_of()) })
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex(captured_log, { mut xs => xs.clear() })
+    }
+}
+
+// Sender identity for the rendered default email (upstream
+// config/app-email-sender). Explicit constants until a provider layer brings
+// its own configuration; the LogOnly default sends nothing.
+pub const MAGIC_CODE_DEFAULT_SENDER_EMAIL: str = "noreply@instantdb.com"
+pub const MAGIC_CODE_DEFAULT_SENDER_NAME: str = "Instant"
+
+// App title for the rendered email (upstream app-model/get-by-id :title);
+// missing rows fall back to the sender name so the email stays well-formed.
+fn find_app_title(mut storage: Storage, app_id: str) -> str needs { std.sys.Net, std.sys.Poll } {
+    let aid = match auth_uuid_param(app_id) {
+        .Some(value) => value,
+        .None => return MAGIC_CODE_DEFAULT_SENDER_NAME.clone(),
+    }
+    let rows = storage.conn.query(
+        "SELECT title FROM apps WHERE id=$1::uuid",
+        [pg.Param.uuid(aid)],
+        647,
+        .Auto,
+    ) catch {
+        _ => return MAGIC_CODE_DEFAULT_SENDER_NAME.clone(),
+    }
+    for row in rows.rows {
+        return match auth_row_text(row, 0) {
+            .Some(title) => title,
+            .None => MAGIC_CODE_DEFAULT_SENDER_NAME.clone(),
+        }
+    }
+    MAGIC_CODE_DEFAULT_SENDER_NAME.clone()
+}
+
+// Minimal HTML escaping for interpolated app titles (upstream escapes
+// template params through hiccup before substitution).
+fn html_escape_text(value: str) -> str {
+    let raw = std.bytes.of_str(value)
+    let out = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 0x26u8 {
+            out.push_str("&amp;")
+        } else if b == 0x3cu8 {
+            out.push_str("&lt;")
+        } else if b == 0x3eu8 {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? value.clone()
+}
+
+// Renders the default magic-code email (upstream default-email-params +
+// default-body): code in the subject and centered in an HTML body, with the
+// friendly expiry derived from MAGIC_CODE_EXPIRY_MINUTES (the same setting
+// consume_magic_code enforces; 1440 minutes reads as "24 hours").
+fn render_magic_code_email(app_id: str, to: str, code: str, app_title: str) -> MagicCodeEmail {
+    let safe_title = html_escape_text(app_title)
+    let minutes = MAGIC_CODE_EXPIRY_MINUTES
+    let expiration = if minutes >= 60 {
+        let hours = minutes / 60
+        if hours > 1 { "${hours} hours".clone() } else { "1 hour".clone() }
+    } else {
+        if minutes > 1 { "${minutes} minutes".clone() } else { "1 minute".clone() }
+    }
+    let subject = "${code} is your verification code for ${app_title}"
+    let body = "<p>You asked to join ${safe_title}. To complete your registration, use this verification code:</p><h2 style=\"text-align: center\"><strong>${code}</strong></h2><p>This code will expire in ${expiration}, and can only be used once. If you didn't request this code, please reply to this email.</p>"
+    MagicCodeEmail {
+        app_id: app_id.clone(),
+        to: to.clone(),
+        from_email: MAGIC_CODE_DEFAULT_SENDER_EMAIL.clone(),
+        from_name: MAGIC_CODE_DEFAULT_SENDER_NAME.clone(),
+        subject,
+        body_html: body,
+    }
+}
+
+// Send-side magic-code lifecycle (upstream magic-code-auth/send! minus the
+// rate-limit check: throttling is blocked on the rate-limit integration and
+// intentionally not implemented here). Creates the one-time hashed code, then
+// hands the rendered email to the injectable MagicCodeMail service.
+//
+// The plaintext code exists only in memory: inside the rendered email handed
+// to the delivery layer. It is never logged, never returned over HTTP, and
+// only its SHA-256 hash reaches storage. A failed delivery leaves the stored
+// code in place (matching upstream, where send! throws after create!) and
+// returns false so callers report the failure explicitly.
+pub fn send_magic_code(mut storage: Storage, app_id: str, email_addr: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, MagicCodeMail } {
+    let code = match create_magic_code(mut storage, app_id.clone(), email_addr.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let title = find_app_title(mut storage, app_id.clone())
+    let email = render_magic_code_email(app_id.clone(), email_addr.clone(), code, title)
+    MagicCodeMail.send(email)
 }

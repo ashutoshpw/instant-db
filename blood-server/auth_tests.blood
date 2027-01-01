@@ -214,7 +214,7 @@ test "postgres create helpers reject invalid ids and tokens without writing" {
 
 @tag("postgres")
 test "postgres admin magic code routes create verify and reject bad input" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, MagicCodeMail.LogOnly } {
         let storage = auth_t_open_storage()?
         defer Storage.close(move storage)
         let app_id = auth_t_new_uuid()?
@@ -408,5 +408,258 @@ test "postgres admin magic code routes create verify and reject bad input" {
             .Some(u) => assert u.id == guest_id,
             .None => fail StorageError.Codec { message: "guest refresh token should still resolve" },
         }
+    }
+}
+
+// App + admin-token fixture shared by the magic-code send tests.
+fn auth_t_create_app_with_admin_token(mut storage: Storage, app_id: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { StorageError, std.os.Errno } {
+    auth_t_create_app(mut storage, app_id)?
+    let admin_token = auth_t_new_uuid()?
+    let app_uuid = try { pg.decode_uuid(app_id)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let token_uuid = try { pg.decode_uuid(admin_token)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let _ = auth_t_exec(mut storage, "INSERT INTO app_admin_tokens(token,app_id) VALUES($1,$2)", [pg.Param.uuid(token_uuid), pg.Param.uuid(app_uuid)], 617)?
+    admin_token
+}
+
+@tag("postgres")
+test "postgres send route delivers via injected fake and round trips verify without leaking the code" {
+    provide { std.sys.Host, MagicCodeMail.Memory } {
+        let storage = auth_t_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_id.clone())
+        let admin_token = auth_t_create_app_with_admin_token(mut storage, app_id.clone())?
+        let app_uuid = pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+
+        // A second app proves the code is app-scoped on verify.
+        let app_b = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_b.clone())
+        let admin_token_b = auth_t_create_app_with_admin_token(mut storage, app_b.clone())?
+
+        let email = "send-user@example.com"
+
+        // Send through the injected fake: the response is the upstream
+        // runtime send shape and carries no code.
+        let sent = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/send_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"${email}\"}".clone())
+        assert sent.status == 200
+        assert sent.body == "{\"sent\":true}"
+
+        // The fake captured exactly one delivery, addressed to the recipient,
+        // from the explicit default sender, with the code rendered into the
+        // subject and body (the only place the plaintext code may live).
+        let deliveries = MagicCodeMail.MemoryControl.captured()
+        assert deliveries.len() == 1
+        let code = match deliveries.get_view(0) {
+            .Some(d) => {
+                assert d.to == email
+                assert d.app_id == app_id
+                assert d.from_email == MAGIC_CODE_DEFAULT_SENDER_EMAIL
+                d.subject[0..6].clone()
+            },
+            .None => fail StorageError.Codec { message: "no delivery captured" },
+        }
+        assert code.len() == 6
+        let digits_only = true
+        for c in code.chars() {
+            if c < 0x30 || c > 0x39 { assert false }
+            let _ = c
+        }
+        let _ = digits_only
+        match deliveries.get_view(0) {
+            .Some(d) => assert d.body_html.contains(code.clone()),
+            .None => assert false,
+        }
+
+        // Hash-at-rest: only the upstream-compatible hash is stored, never
+        // the plaintext code from the delivery.
+        let stored = auth_t_q_text(mut storage, "SELECT value #>> '{}' FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_uuid)], 630)?
+        let expected_hash = match hash_magic_code(code.clone()) {
+            .Some(h) => h,
+            .None => fail StorageError.Codec { message: "failed to hash magic code" },
+        }
+        assert stored == expected_hash
+        let raw_count = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND value=to_jsonb($2::text)", [pg.Param.uuid(app_uuid), pg.Param.text(code.clone())], 631)?
+        assert raw_count == "0"
+
+        // The send response, error messages aside, must never carry the code.
+        assert !sent.body.contains(code.clone())
+
+        // Valid verify consumes the code and creates the user.
+        let ok_body = "{\"email\":\"${email}\",\"code\":\"${code}\"}"
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, ok_body.clone())
+        assert verified.status == 200
+        let parsed_verify = std.json.Value.parse(verified.body.clone()) catch { _ => fail StorageError.Codec { message: "verify response was not JSON" } }
+        assert json_bool_field(parsed_verify.clone(), "created", false)
+        let user_val = match json_get(parsed_verify, "user") {
+            .Some(u) => u,
+            .None => fail StorageError.Codec { message: "verify response missing user" },
+        }
+        let refresh = match json_str_field(user_val.clone(), "refresh_token") {
+            .Some(t) => t,
+            .None => fail StorageError.Codec { message: "verify response missing refresh_token" },
+        }
+        match resolve_refresh_token(mut storage, app_id.clone(), refresh.clone()) {
+            .Some(u) => assert u.email == Option.Some(email.clone()),
+            .None => fail StorageError.Codec { message: "returned refresh token did not resolve" },
+        }
+
+        // Replay fails: codes are one-time.
+        let replay = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, ok_body.clone())
+        assert replay.status == 400
+        assert MagicCodeMail.MemoryControl.captured().len() == 1
+
+        // A second send round: a code sent to one email cannot be verified
+        // against another, and the failed attempt does not burn the code.
+        let other_email = "other-user@example.com"
+        let sent2 = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/send_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"${other_email}\"}".clone())
+        assert sent2.status == 200
+        assert MagicCodeMail.MemoryControl.captured().len() == 2
+        let code2 = match MagicCodeMail.MemoryControl.captured().get_view(1) {
+            .Some(d) => d.subject[0..6].clone(),
+            .None => fail StorageError.Codec { message: "second delivery missing" },
+        }
+        let wrong_email_body = "{\"email\":\"${email}\",\"code\":\"${code2}\"}"
+        let wrong_email = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, wrong_email_body.clone())
+        assert wrong_email.status == 400
+        assert !wrong_email.body.contains(code2.clone())
+        let still_stored = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_uuid)], 632)?
+        assert still_stored == "1"
+
+        // A code sent under app B cannot be verified in app A; it still
+        // verifies in app B afterwards.
+        let sent_b = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/send_magic_code".clone(), Option.Some("Bearer ${admin_token_b}".clone()), Option.Some(app_b.clone()), Option.None<str>, "{\"email\":\"${other_email}\"}".clone())
+        assert sent_b.status == 200
+        assert MagicCodeMail.MemoryControl.captured().len() == 3
+        let code3 = match MagicCodeMail.MemoryControl.captured().get_view(2) {
+            .Some(d) => {
+                assert d.app_id == app_b
+                d.subject[0..6].clone()
+            },
+            .None => fail StorageError.Codec { message: "third delivery missing" },
+        }
+        let cross_body = "{\"email\":\"${other_email}\",\"code\":\"${code3}\"}"
+        let cross = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, cross_body.clone())
+        assert cross.status == 400
+        let app_b_uuid = pg.decode_uuid(app_b.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let kept_in_b = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_b_uuid)], 633)?
+        assert kept_in_b == "1"
+        let verified_b = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token_b}".clone()), Option.Some(app_b.clone()), Option.None<str>, cross_body.clone())
+        assert verified_b.status == 200
+        assert json_bool_field(std.json.Value.parse(verified_b.body.clone()) catch { _ => fail StorageError.Codec { message: "app b verify response was not JSON" } }, "created", true)
+
+        // The second email's code still verifies in app A (the wrong-email and
+        // cross-app attempts above burned nothing).
+        let ok2_body = "{\"email\":\"${other_email}\",\"code\":\"${code2}\"}"
+        let verified2 = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, ok2_body.clone())
+        assert verified2.status == 200
+        assert json_bool_field(std.json.Value.parse(verified2.body.clone()) catch { _ => fail StorageError.Codec { message: "second verify response was not JSON" } }, "created", true)
+    }
+}
+
+@tag("postgres")
+test "postgres expired magic code is rejected consumed once and deletes on attempt" {
+    provide { std.sys.Host, MagicCodeMail.Memory } {
+        let storage = auth_t_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = auth_t_new_uuid()?
+        defer auth_t_cleanup_app(mut storage, app_id.clone())
+        let admin_token = auth_t_create_app_with_admin_token(mut storage, app_id.clone())?
+        let app_uuid = pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let email = "expiry-user@example.com"
+
+        // The admin issuance path returns the code once (upstream admin
+        // magic-code-post) without sending any email.
+        let created = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"${email}\"}".clone())
+        assert created.status == 200
+        let parsed_create = std.json.Value.parse(created.body.clone()) catch { _ => fail StorageError.Codec { message: "create response was not JSON" } }
+        let code = match json_str_field(parsed_create, "code") {
+            .Some(c) => c,
+            .None => fail StorageError.Codec { message: "create response missing code" },
+        }
+        assert MagicCodeMail.MemoryControl.captured().len() == 0
+
+        // Backdate the code entity (email and hash triples) past
+        // MAGIC_CODE_EXPIRY_MINUTES with whichever created_at representation
+        // the deployment uses.
+        let backdate_sql = if auth_triples_created_at_ms(mut storage) {
+            "UPDATE triples SET created_at=(extract(epoch from now())*1000 - 48*3600*1000)::bigint WHERE app_id=$1::uuid AND entity_id IN (SELECT entity_id FROM triples WHERE app_id=$1::uuid AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid)".clone()
+        } else {
+            "UPDATE triples SET created_at=now() - interval '48 hours' WHERE app_id=$1::uuid AND entity_id IN (SELECT entity_id FROM triples WHERE app_id=$1::uuid AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid)".clone()
+        }
+        let _ = auth_t_exec(mut storage, backdate_sql, [pg.Param.uuid(app_uuid)], 634)?
+
+        // Expired verification is a 400 with a static message and deletes the
+        // code rows on the attempt (upstream delete-on-attempt).
+        let expired_body = "{\"email\":\"${email}\",\"code\":\"${code}\"}"
+        let rejected = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, expired_body.clone())
+        assert rejected.status == 400
+        assert rejected.body.contains("invalid or expired magic code")
+        let gone = auth_t_q_text(mut storage, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND attr_id='${SYSTEM_MAGIC_CODES_CODE_HASH_ATTR}'::uuid AND NOT deletion", [pg.Param.uuid(app_uuid)], 635)?
+        assert gone == "0"
+
+        // A freshly issued code still verifies after the expired attempt.
+        let created2 = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, "{\"email\":\"${email}\"}".clone())
+        assert created2.status == 200
+        let code2 = match json_str_field(std.json.Value.parse(created2.body.clone()) catch { _ => fail StorageError.Codec { message: "second create response was not JSON" } }, "code") {
+            .Some(c) => c,
+            .None => fail StorageError.Codec { message: "second create response missing code" },
+        }
+        let ok_body = "{\"email\":\"${email}\",\"code\":\"${code2}\"}"
+        let verified = handle_http_route_with_storage(mut storage, "POST".clone(), "/admin/verify_magic_code".clone(), Option.Some("Bearer ${admin_token}".clone()), Option.Some(app_id.clone()), Option.None<str>, ok_body.clone())
+        assert verified.status == 200
+        assert json_bool_field(std.json.Value.parse(verified.body.clone()) catch { _ => fail StorageError.Codec { message: "verify response was not JSON" } }, "created", true)
+    }
+}
+
+test "magic code mail layers are deterministic and redact logs" {
+    // LogOnly (production default): performs no delivery, reports failure, and
+    // its stderr notice carries neither the code nor the recipient.
+    provide { std.sys.Stdio.Capture, MagicCodeMail.LogOnly } {
+        let probe = render_magic_code_email("11111111-1111-2222-3333-444444444444".clone(), "secret-user@example.com".clone(), "654321".clone(), "Probe App".clone())
+        assert !MagicCodeMail.send(probe)
+        let err_text = try { std.sys.Stdio.CaptureControl.stderr_text()? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        assert !err_text.contains("654321")
+        assert !err_text.contains("secret-user@example.com")
+        assert err_text.contains("not configured")
+    }
+
+    // The default email rendering is deterministic: code in subject and body,
+    // raw title in the subject (upstream escapes body params only), escaped
+    // title in the HTML body, and the friendly expiry from
+    // MAGIC_CODE_EXPIRY_MINUTES (1440 minutes reads as 24 hours).
+    let rendered = render_magic_code_email("11111111-1111-2222-3333-444444444444".clone(), "a@example.com".clone(), "123456".clone(), "Title <One>".clone())
+    assert rendered.subject == "123456 is your verification code for Title <One>"
+    assert rendered.body_html.contains("<strong>123456</strong>")
+    assert rendered.body_html.contains("Title &lt;One&gt;")
+    assert rendered.body_html.contains("24 hours")
+    assert rendered.to == "a@example.com"
+    assert rendered.from_email == MAGIC_CODE_DEFAULT_SENDER_EMAIL
+    assert rendered.from_name == MAGIC_CODE_DEFAULT_SENDER_NAME
+
+    // Memory fake: fresh state per provide, arrival-order capture, clear().
+    provide { MagicCodeMail.Memory } {
+        assert MagicCodeMail.MemoryControl.captured().len() == 0
+        let e1 = render_magic_code_email("11111111-1111-2222-3333-444444444444".clone(), "a@example.com".clone(), "111111".clone(), "App".clone())
+        assert MagicCodeMail.send(e1)
+        let e2 = render_magic_code_email("11111111-1111-2222-3333-444444444444".clone(), "b@example.com".clone(), "222222".clone(), "App".clone())
+        assert MagicCodeMail.send(e2)
+        let xs = MagicCodeMail.MemoryControl.captured()
+        assert xs.len() == 2
+        match xs.get_view(0) {
+            .Some(d) => {
+                assert d.to == "a@example.com"
+                assert d.subject.contains("111111")
+            },
+            .None => assert false,
+        }
+        match xs.get_view(1) {
+            .Some(d) => {
+                assert d.to == "b@example.com"
+                assert d.subject.contains("222222")
+            },
+            .None => assert false,
+        }
+        MagicCodeMail.MemoryControl.clear()
+        assert MagicCodeMail.MemoryControl.captured().len() == 0
     }
 }
