@@ -71,3 +71,60 @@ translation is pending).
 - Stock admin impersonation contract captured: headers `as-email` (400 unknown
   user), `as-token` (400 unresolved), `as-guest` (403 fail-closed for query),
   `debugQuery` for guest returns 200 with `checkResults`.
+
+## Upstream stock lane (2026-01-01, informational)
+
+The same asserted harness ran against an isolated upstream InstantDB lane for a
+drift reference; baseline is the Blood #13 `0032b9e8` run at 10:21 UTC above.
+
+- Server image `ghcr.io/instantdb/server@sha256:214bd0859834fd18242b9440f81969b81c9a6596a13c9af9036de16209563bc2`
+  (image ID `sha256:d688614f877201ef0daa1088996b109c965c55e197c45fef60b3e4a042d0e849`;
+  no OCI revision label on the image; extracted `instant-standalone.jar` zip
+  entry timestamps read `11-05-2026 06:29`). Disposable Compose project
+  `blood-upstream-compare` in `/tmp/opencode/upstream-lane` (not committed):
+  server `127.0.0.1:8961`, postgres
+  `ghcr.io/instantdb/postgresql@sha256:45916a14c2312decb54881a054b346f3a088c5a0ade13089716c970da70572a5`
+  `:8962`, s3 `:8963/:8964` — MinIO images unavailable on this host, so
+  `adobe/s3mock@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92`
+  served the bucket (initial bucket `instant-bucket` via env). Host ports bound
+  to 127.0.0.1, outside the 8940–8959 band; same fixture app/token as the Blood
+  lane.
+- Fixture seeding: server bootstrap seeds users (incl. `testuser@instantdb.com`,
+  user id `f487bef2-59f7-4176-9ad2-9f05c0c5db26`); the fixture app and admin
+  token were then inserted by direct SQL (`INSERT INTO apps ...`,
+  `INSERT INTO app_admin_tokens ...`) via `docker exec psql` — no dashboard/CLI.
+- Run (10:48 UTC): `INSTANT_BLOOD_API_URI=http://127.0.0.1:8961
+  INSTANT_BLOOD_LANE=upstream INSTANT_BLOOD_RESULT_FILE=/tmp/opencode/stock-compare-upstream.json
+  node compare.mjs` → exit 1, `failed:true` on two unexpected rows (below).
+
+| Harness step | Upstream stock (10:48 UTC) | Blood #13 `0032b9e8` (10:21 UTC) | Verdict |
+| --- | --- | --- | --- |
+| `/health` | 200, empty body | 200, body `ok` | body drift |
+| GET `/admin/schema` | 200, blobs present | 200, blobs present | same |
+| `/admin/query` (`db.query`) | 200 `{goals:[]}` | 200 `{goals:[]}` | same |
+| transact `$attrs` update (add-attr) | 400 `validation-failed` `$ is reserved for system tables` | 400 `param-missing` `unsupported tx op` | both fail; stock validates the attr, Blood lacks the op |
+| transact create + query | 200 `["stock-title"]` | 400 `unsupported tx op` | Blood gap (stock works) |
+| transact delete / link | 200 `tx-id` 4 / 5 | 400 `unsupported tx op` | Blood gap (stock works) |
+| as-guest `query` | 200 `{goals:[]}` | 403 fail-closed `permission-denied` | drift; harness asserts 403 |
+| as-email unknown | 400 `record-not-found` `Record not found: app-user` | 400 `param-missing` `impersonation target could not be resolved…` | both 400; type/message drift |
+| as-token invalid UUID | 400 `record-not-found` (non-UUID header → 400 `param-malformed`) | 400 `param-missing` | both 400; type/message drift |
+| as-guest `debugQuery` | 200 with `checkResults` | 200 with `checkResults` | same |
+| no-adminToken | stock client-side throw | stock client-side throw | same |
+
+Extra curl probes on the upstream lane (not asserted by the harness):
+POST `/admin/schema` → 200 empty body (Blood: 404 `not found`);
+POST `/admin/magic_code` and POST `/admin/send_magic_code` → 200
+`{"code":"<6 digits>"}` (Blood: 404); unmatched routes (`/nope`, `/admin/nope`,
+and POST `/admin/schema`) → HTTP 200 empty body with no server-side exception
+logged; GET `/health/system` → 200 `{"wal":"ok"}`; `as-token` set to a
+well-formed but unknown UUID → 400 `record-not-found` `Record not found:
+app-user`.
+
+Reading: the stock admin client works end-to-end against upstream
+(create/delete/link/query), so Blood's remaining gaps are user-op translation
+and two semantic differences — upstream serves impersonated guest queries with
+200 (Blood fail-closes with 403 until CEL composition) and upstream rejects
+`$attrs` writes with validation (the harness asserted success, so this row is
+`unexpected`, a stock-behavior finding, not a harness bug). Result files:
+`/tmp/opencode/stock-compare-upstream.json`, `/tmp/opencode/stock-compare-upstream.out`.
+Lane torn down after capture (`docker compose -p blood-upstream-compare down -v`).
