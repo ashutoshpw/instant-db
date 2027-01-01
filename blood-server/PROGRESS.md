@@ -469,8 +469,141 @@ limit, and upload staging under `TMPDIR`.
   upstream-migrated test databases using environment overrides. Main's baseline
   is 54/54 tests plus live and restart integration against a fresh database.
 
+## Org schema slice (done in 60f77513, 2027-01-01)
+
+- `storage_schema.blood` mirrors upstream `79_add_orgs` / `80_org-invites` in
+  both bootstrap paths: fresh DDL creates `orgs`, `org_members`,
+  `org_member_invites` (after `instant_users`, before `apps`), makes
+  `apps.creator_id` nullable, adds `apps.org_id uuid REFERENCES orgs(id)` with
+  `apps_org_id_idx`, and creates `update_updated_at_trigger` on
+  `orgs`/`org_members`; the fill branch adds the same relations idempotently to
+  pre-org Blood databases. A new `orgs_ready` readiness flag (separate from
+  `base_ready`, so pre-org databases upgrade in place instead of being
+  refused) checks table shapes: orgs tolerates the extra upstream 82 billing
+  columns (required-column presence, not exact count); org_members and
+  org_member_invites use exact column counts, plus pk/unique/FK-cascade/
+  trigger/index checks and nullable `apps.creator_id`. Incompatible existing
+  org relations refuse the bootstrap like other relations.
+- Deferred on purpose (documented in `storage_schema.blood`): 82
+  subscriptions/billing (Blood has no `instant_subscriptions` and none is
+  invented), 86 last-owner triggers, 89 `requires_creator_or_org` check
+  (exclusivity enforced in restore/org-app helpers), 123 `app_restore_jobs`
+  org FK, and 17 `app_members`/`app_member_invites` (teams; the org/authz
+  slice resolves app roles via `apps.creator_id` + `org_members` only).
+- `orgs.blood` adds the storage layer: create/get/rename/delete orgs, member
+  CRUD with role validation (`owner`/`admin`/`member`/`collaborator`,
+  duplicate membership → Constraint), invite upsert by
+  `(org_id, invitee_email)` keeping the invite id and resetting
+  `status='pending'`/`sent_at`/role (mirrors upstream `member_invites.clj`),
+  `create_org_app` (NULL creator, org pre-checked, NotFound when missing),
+  `get_app_owner`, and `get_memberships_for_user` feeding
+  `authz.Membership`. `delete_org` relies on member/invite cascades; the
+  database refuses deleting an org that still has apps (upstream 79: "No
+  cascade on apps when the org is deleted").
+- `restore.blood` drops the obsolete `UnsupportedOrg` guard: exactly one of
+  `creator_id`/`org_id` with upstream messages ("Provide either a creator-id
+  or an org-id, not both."), org restores require an existing org, insert the
+  app with NULL creator + `org_id`, and `app_restore_jobs` rows carry the
+  given `org_id` with NULL creator (upstream dash parity).
+- Tests: `orgs_tests.blood` (fresh-bootstrap schema shape incl. FK cascades,
+  uniques, triggers, `apps_org_id_idx`, nullable `apps.creator_id`; storage
+  round-trip incl. title bounds, rename `updated_at` bump, duplicate member,
+  invite upsert, org-with-app delete refusal); `authz_tests.blood` grounds
+  `resolve_app_role` on real `org_members` rows (owner/admin rank 2 allows
+  org-app delete, member rank 0 denied, collaborator rank 1);
+  `migrations_compat_tests.blood` verifies the same storage works on the
+  fully upstream-migrated schema (89 check satisfied with NULL creator, 86
+  triggers tolerated); `restore_tests.blood` covers org-owned restore and
+  job persistence.
+- Verification: full gate `picked=154 executed=154 passed=154 failed=0
+  skipped=0 refused=0` plus release build, live integration and
+  restart-persistence integration (port 8950, gate DBs
+  `instant_blood_gate_orgschema_*`); the five new `@tag("postgres")` tests
+  also pass `--engine native`. Gate DBs are torn down after the run.
+- Cold-fill wording correction (review finding 2): on a clean cold
+  pure-replay database the **first** bootstrap run fills the missing Blood
+  relations non-destructively (org tables, nullable `apps.creator_id`,
+  `apps.org_id`, blob/rule tables); only **subsequent** runs hit the
+  `orgs_ready` fast path and return silently. Earlier notes saying the
+  migrated-DB bootstrap "early-returns silently" described only the second
+  and later runs, and the fill NOTICEs on a first run are the fill branch
+  working, not a stray debug table. Related nit fixed here: `validate_restore`
+  now says "Provide an app-id for the restored app." when `app_id` is
+  missing (was "app and creator are required"), and its test asserts on
+  "app-id".
+
+## Org bootstrap deadlock fix (2027-01-01)
+
+Review finding 1: concurrent cold opens of a pre-org (or upstream-migrated)
+database deadlocked with SQLSTATE 40P01. Mechanism: each bootstrapper's
+readiness probes read `apps` before queuing on the bootstrap advisory lock
+(`pg_advisory_xact_lock(742019385113)`), so every waiter already held
+`AccessShareLock` on `apps`; the fill branch then held the advisory lock and
+requested `AccessExclusiveLock` on `apps` for two unconditional
+`ALTER TABLE apps` statements (`ADD COLUMN IF NOT EXISTS org_id`,
+`creator_id DROP NOT NULL`) — PostgreSQL takes `AccessExclusiveLock` even
+for a no-op `IF NOT EXISTS`/already-nullable ALTER — closing a cycle with
+every queued waiter (40P01, "deadlock detected").
+
+Fix in `storage_schema.blood`, both halves needed:
+
+1. Both `catalog_ready` computations (the pre-lock fast-path twin and the
+   under-lock re-check twin) are now gated on `base_ready AND orgs_ready`.
+   While org relations are missing — exactly when the fill branch still
+   needs the ALTERs — a bootstrapper reads only catalogs before queueing on
+   the advisory lock and holds no user-table locks; once `orgs_ready` holds,
+   no ALTER is ever needed again (see 2), so the readiness data-reads cannot
+   participate in a cycle. Cycle-freedom: pre-lock data reads now happen
+   only when the guards below make the ALTERs no-ops.
+2. The two `ALTER TABLE apps` statements are catalog-guarded
+   (`information_schema.columns` checks for `org_id` presence and
+   `creator_id` nullability), so already-shaped databases (upstream
+   migration 79 replayed, or a previous fill) never re-request
+   `AccessExclusiveLock` on `apps` at all. The real upgrades still run, at
+   most once, under the advisory lock while every other bootstrapper queues
+   lock-free.
+
+The refusal checks for incompatible org relations run unchanged before the
+fill branch, so the guards cannot bypass them.
+
+Regression coverage in `migrations_compat_tests.blood` (both
+`@tag("postgres")`, deterministic, self-cleaning — per-run disposable
+fixture databases dropped `WITH (FORCE)`, temp SQL removed at scope exit):
+six concurrent cold bootstrappers per test run the real `BOOTSTRAP_SQL`
+through `psql` children (`std.sys.run_batch`) — the exact statement
+`Storage.open` sends — against (a) an already-shaped org database whose fill
+branch still runs (`blood_file_blobs` dropped after seeding; guarded ALTERs
+would be no-ops) and (b) a genuinely pre-org database (org relations
+stripped, `apps.creator_id` restored to `NOT NULL`, so both ALTERs are
+genuinely needed under the race). Every child must exit 0 with no 40P01 in
+its stderr, and SQL probes must show the fill/upgrade completed with the
+system catalog app and its creator preserved. Old head
+`252701870157fa4d963f94ec6b214f9ced5062ad` fails both tests (raw-`psql`
+reproduction there: 5/6 and 3/4 concurrent children die with
+`ERROR: 40P01: deadlock detected`, serial runs pass — matches the review's
+attribution matrix); the fixed head passes both.
+
+Verification of the fix (all uncached, `BLOOD_NO_VERDICT_CACHE=1`, port
+8950, gate DBs `instant_blood_gate_orgfix_{test,mig_test}`): full gate
+`picked=156 executed=156 passed=156 failed=0 skipped=0 refused=0` (154
+prior + the 2 new tests) with live and restart integration ok; repo-wide
+native postgres sweep `picked=71 executed=71 passed=71 failed=0`; the two
+new tests pass 4 repeat storm runs plus a `BLOOD_JOBS=1` serial control
+(2/2 each; every execution spawns 6 concurrent cold bootstrappers); release
+binary 2,879,424 bytes, sha256 `9c761fd9429981a121904f692f004ed6534d6728c
+2244f15d2a5cd5dcfc23a93`. Gate DBs and fixture databases are dropped
+`WITH (FORCE)` after the runs.
+
 ## Queued follow-up pieces
 
+- **Org dashboard routes** (unblocked by the org schema slice): build the
+  dashboard org routes on `orgs.blood` — org CRUD behind `decide_*` authz,
+  member listing/add/remove, invite create/accept, and org-scoped app
+  create/list/delete using `create_org_app`/`get_app_owner` +
+  `get_memberships_for_user`. Open items inherited from the deferrals: no
+  last-owner protection in Blood-bootstrapped databases (86 triggers only
+  exist on upstream-migrated ones), no `requires_creator_or_org` DB check
+  (helpers must keep creator/org exclusivity), and no subscriptions/billing.
 - [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch
   `blood-server/transact.blood`. On `main`, a client lookup-ref create fails with
   `storage error: StorageError.Codec { message: invalid uuid length }`, and a

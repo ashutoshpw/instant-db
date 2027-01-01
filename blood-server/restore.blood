@@ -12,7 +12,6 @@ pub enum RestoreError {
     MalformedEntity { message: str },
     MissingCreator,
     MissingFile { id: str },
-    UnsupportedOrg,
     Database { message: str },
     Internal { message: str },
 }
@@ -42,10 +41,19 @@ pub struct RestoreSchema {
 }
 
 pub fn validate_restore(config: RestoreConfig, existing: bool) fails { RestoreError } {
-    if config.org_id is .Some(_) { fail .UnsupportedOrg }
+    // Upstream parity (server/src/instant/restore.clj validate-restore-params!
+    // plus dash/routes.clj): exactly one of creator_id / org_id. Restoring
+    // into an org leaves creator_id NULL ("the restored app is owned by the
+    // admin running the restore, unless an org is given").
+    if config.org_id is .Some(_) && config.creator_id.len() > 0 {
+        fail .InvalidConfig { message: "Provide either a creator-id or an org-id, not both." }
+    }
+    if config.org_id is .None && config.creator_id.len() == 0 {
+        fail .InvalidConfig { message: "Provide a creator-id or an org-id for the restored app." }
+    }
     if existing { fail .ExistingDestination }
-    if config.app_id.len() == 0 || config.creator_id.len() == 0 {
-        fail .InvalidConfig { message: "app and creator are required" }
+    if config.app_id.len() == 0 {
+        fail .InvalidConfig { message: "Provide an app-id for the restored app." }
     }
 }
 
@@ -444,7 +452,16 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
     let parsed = parse_restore_schema(req.config_json.clone())?
     let schema = rst_normalize_system_catalog(move parsed)
     let aid = pg.decode_uuid(req.config.app_id.clone()) catch { e => fail .InvalidConfig { message: "invalid app_id: ${std.text.show(e)}" } }
-    let cid = pg.decode_uuid(req.config.creator_id.clone()) catch { e => fail .InvalidConfig { message: "invalid creator_id: ${std.text.show(e)}" } }
+    // Org restores leave creator NULL; personal restores carry no org.
+    let org_uuid: Option<std.Uuid> = match req.config.org_id.clone() {
+        .Some(o) => .Some(pg.decode_uuid(o) catch { e => fail .InvalidConfig { message: "invalid org_id: ${std.text.show(e)}" } }),
+        .None => .None,
+    }
+    let creator_uuid: Option<std.Uuid> = if req.config.creator_id.len() > 0 {
+        .Some(pg.decode_uuid(req.config.creator_id.clone()) catch { e => fail .InvalidConfig { message: "invalid creator_id: ${std.text.show(e)}" } })
+    } else {
+        .None
+    }
 
     let existing = storage.conn.query("SELECT count(*)::text FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 601, .Auto) catch { e => fail rst_sql_error(e) }
     let existing_count = "0"
@@ -453,12 +470,30 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
     }
     validate_restore(req.config.clone(), existing_count != "0")?
 
-    let creators = storage.conn.query("SELECT count(*)::text FROM instant_users WHERE id=$1", [pg.Param.uuid(cid)], 602, .Auto) catch { e => fail rst_sql_error(e) }
-    let creator_count = "0"
-    for row in creators.rows {
-        creator_count = rst_row_text(row, 0)?
+    match creator_uuid {
+        .Some(cu) => {
+            let creators = storage.conn.query("SELECT count(*)::text FROM instant_users WHERE id=$1", [pg.Param.uuid(cu)], 602, .Auto) catch { e => fail rst_sql_error(e) }
+            let creator_count = "0"
+            for row in creators.rows {
+                creator_count = rst_row_text(row, 0)?
+            }
+            if creator_count == "0" { fail .MissingCreator }
+        }
+        .None => {}
     }
-    if creator_count == "0" { fail .MissingCreator }
+    match org_uuid {
+        .Some(ou) => {
+            // Upstream validate-restore-params! refuses restores into an org
+            // that does not exist.
+            let orgs = storage.conn.query("SELECT count(*)::text FROM orgs WHERE id=$1", [pg.Param.uuid(ou)], 603, .Auto) catch { e => fail rst_sql_error(e) }
+            let org_count = "0"
+            for row in orgs.rows {
+                org_count = rst_row_text(row, 0)?
+            }
+            if org_count == "0" { fail .InvalidConfig { message: "org not found" } }
+        }
+        .None => {}
+    }
 
     let attr_ids: Map<str, str> = Map.new()
     let many_attr_keys: Map<str, bool> = Map.new()
@@ -519,7 +554,21 @@ pub fn restore_app(mut storage: Storage, req: RestoreRequest) -> RestoreSummary 
 
     let outcome: Result<RestoreSummary, pg.Error> = try {
         let summary = storage.conn.tx(|mut c: pg.Conn| -> RestoreSummary {
-            let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3)", [pg.Param.uuid(aid), pg.Param.uuid(cid), pg.Param.text(req.config.title.clone())], 610, .Auto)?
+            match org_uuid {
+                .Some(ou) => {
+                    // Org restore: creator NULL, app owned by the org
+                    // (upstream dash/routes.clj: creator-id = nil when
+                    // org-id is given).
+                    let _ = c.exec("INSERT INTO apps(id,creator_id,title,org_id) VALUES($1,$2,$3,$4)", [pg.Param.uuid(aid), pg.Param.ext(pg.UUID, false, .None), pg.Param.text(req.config.title.clone()), pg.Param.uuid(ou)], 610, .Auto)?
+                }
+                .None => {
+                    let cu = match creator_uuid {
+                        .Some(cc) => cc,
+                        .None => fail pg.Error.Protocol("restore requires a creator or an org"),
+                    }
+                    let _ = c.exec("INSERT INTO apps(id,creator_id,title) VALUES($1,$2,$3)", [pg.Param.uuid(aid), pg.Param.uuid(cu), pg.Param.text(req.config.title.clone())], 610, .Auto)?
+                }
+            }
             for attr in schema.attrs {
                 if is_system_catalog_attr_id(attr.id.clone()) { continue }
                 let au = pg.decode_uuid(attr.id.clone())?

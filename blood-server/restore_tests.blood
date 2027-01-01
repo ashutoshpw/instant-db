@@ -149,12 +149,62 @@ test "restore validation rejects existing destination and missing identifiers" {
     assert existing
 
     let no_app = RestoreConfig { app_id: "".clone(), title: "t".clone(), creator_id: "creator-1".clone(), org_id: .None }
-    let bad1 = try { validate_restore(no_app, false)?; false } catch { e => match e { .InvalidConfig { message } => std.text.contains(message, "required"), _ => false } }
+    let bad1 = try { validate_restore(no_app, false)?; false } catch { e => match e { .InvalidConfig { message } => std.text.contains(message, "app-id"), _ => false } }
     assert bad1
 
     let no_creator = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "".clone(), org_id: .None }
     let bad2 = try { validate_restore(no_creator, false)?; false } catch { e => match e { .InvalidConfig { .. } => true, _ => false } }
     assert bad2
+
+    // Exactly one of creator_id / org_id (upstream parity).
+    let both = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "creator-1".clone(), org_id: .Some("org-1".clone()) }
+    let bad3 = try { validate_restore(both, false)?; false } catch { e => match e { .InvalidConfig { message } => std.text.contains(message, "not both"), _ => false } }
+    assert bad3
+
+    let org_only = RestoreConfig { app_id: "app-1".clone(), title: "t".clone(), creator_id: "".clone(), org_id: .Some("org-1".clone()) }
+    validate_restore(org_only, false)?
+}
+
+fn rst_cleanup_org(mut storage: Storage, org_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let oid = pg.decode_uuid(org_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM orgs WHERE id=$1", [pg.Param.uuid(oid)], 671, .Auto)?; true } catch { _ => false }
+}
+
+@tag("postgres")
+test "postgres restore accepts an org-owned destination with null creator" {
+    provide { std.sys.Host } {
+        let storage = rst_open_storage()?
+        defer Storage.close(move storage)
+        let org = create_org(mut storage, NewOrg { title: "org-restore".clone() })?
+        defer rst_cleanup_org(mut storage, org.id.clone())
+        let app_id = rst_new_uuid()?
+        defer rst_cleanup_app(mut storage, app_id.clone())
+        let job_id = rst_new_uuid()?
+        defer rst_delete_restore_job(mut storage, job_id.clone())
+        let item_id = rst_new_uuid()?
+        let line = "{\"entity\":{\"id\":\"${item_id}\",\"meta\":[\"x\"],\"tags\":[]},\"createdAt\":1000}"
+        let req = RestoreRequest {
+            config: RestoreConfig { app_id: app_id.clone(), title: "org-restored".clone(), creator_id: "".clone(), org_id: .Some(org.id.clone()) },
+            config_json: RST_ARRAY_BLOB_CONFIG.clone(),
+            entity_files: [RestoreEntityFile { etype: "item".clone(), lines: [line] }],
+            file_ids: [],
+        }
+        let summary = restore_app(mut storage, req)?
+        assert summary.entity_count == 1
+
+        // Org restore: creator NULL, org set on the apps row.
+        let owner = get_app_owner(mut storage, app_id.clone())? ?? fail RestoreError.Internal { message: "restored app missing" }
+        assert owner.creator_id.is_none()
+        assert owner.org_id == .Some(org.id.clone())
+
+        // app_restore_jobs persists the org restore shape too.
+        let job = create_restore_job(mut storage, NewRestoreJob { id: job_id.clone(), app_id: app_id.clone(), creator_id: .None, org_id: .Some(org.id.clone()), title: .Some("org-restored".clone()), zip_path: "restores/${job_id}.zip".clone() })?
+        assert job.creator_id.is_none()
+        assert job.org_id == .Some(org.id.clone())
+        let fetched = get_restore_job(mut storage, job_id.clone())? ?? fail RestoreError.Internal { message: "job missing" }
+        assert fetched.org_id == .Some(org.id.clone())
+        assert fetched.creator_id.is_none()
+    }
 }
 
 

@@ -308,3 +308,247 @@ test "postgres migrated bigint created_at verifies fresh and rejects expired mag
         assert !consume_magic_code(mut storage, app_id.clone(), email.clone(), stale_code.clone())
     }
 }
+
+fn mct_cleanup_org(mut storage: Storage, org_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let oid = pg.decode_uuid(org_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM orgs WHERE id=$1", [pg.Param.uuid(oid)], 820, .Auto)?; true } catch { _ => false }
+}
+
+fn mct_cleanup_user(mut storage: Storage, user_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let uid = pg.decode_uuid(user_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1", [pg.Param.uuid(uid)], 821, .Auto)?; true } catch { _ => false }
+}
+
+// The bootstrap must accept the upstream-migrated schema (org relations come
+// from migrations 79/80/82/86, including the extra billing columns and the
+// requires_creator_or_org check) and org storage must work against it.
+@tag("postgres")
+test "postgres migrated schema supports org relations and org-owned apps" {
+    provide { std.sys.Host } {
+        let storage = mct_open_storage()?
+        defer Storage.close(move storage)
+
+        let org = create_org(mut storage, NewOrg { title: "mct-org".clone() })?
+        defer mct_cleanup_org(mut storage, org.id.clone())
+        let app_id = mct_new_uuid()?
+        defer mct_cleanup_app(mut storage, app_id.clone())
+        let user_id = mct_new_uuid()?
+        defer mct_cleanup_user(mut storage, user_id.clone())
+        let uid = try { pg.decode_uuid(user_id.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = mct_exec(mut storage, "INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(uid), pg.Param.text("mct-org-${user_id}@test.invalid")], 822)?
+
+        // Org-owned app insert satisfies the upstream 89 requires_creator_or_org
+        // check with a NULL creator.
+        create_org_app(mut storage, app_id.clone(), org.id.clone(), "mct-org-app")?
+        let owner_row = get_app_owner(mut storage, app_id.clone())? ?? fail StorageError.Codec { message: "org app missing" }
+        assert owner_row.creator_id.is_none()
+        assert owner_row.org_id == .Some(org.id.clone())
+
+        let m = add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: user_id.clone(), role: ORG_ROLE_ADMIN.clone() })?
+        assert m.role == ORG_ROLE_ADMIN
+
+        let invite = create_org_invite(mut storage, NewOrgInvite { org_id: org.id.clone(), inviter_id: user_id.clone(), invitee_email: "mct-invitee@test.invalid".clone(), invitee_role: ORG_ROLE_MEMBER.clone() })?
+        assert invite.status == "pending"
+        let again = create_org_invite(mut storage, NewOrgInvite { org_id: org.id.clone(), inviter_id: user_id.clone(), invitee_email: "mct-invitee@test.invalid".clone(), invitee_role: ORG_ROLE_COLLABORATOR.clone() })?
+        assert again.id == invite.id
+        assert again.invitee_role == ORG_ROLE_COLLABORATOR
+        let accepted = set_org_invite_status(mut storage, invite.id.clone(), "accepted")?
+        assert accepted.status == "accepted"
+
+        let memberships = get_memberships_for_user(mut storage, user_id.clone())?
+        assert memberships.len() == 1
+        assert memberships[0].org_id == org.id
+        assert memberships[0].role == ORG_ROLE_ADMIN
+        let role = resolve_app_role(azt_session_caller(user_id.clone()), azt_app(app_id.clone(), "".clone(), .Some(org.id.clone())), memberships)
+        assert app_role_rank(role) == 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel cold-open regression (review Finding 1: 40P01 bootstrap deadlock).
+//
+// The org-schema fill branch used to run two unconditional `ALTER TABLE apps`
+// statements while holding the bootstrap advisory lock (742019385113).
+// Concurrent cold bootstrappers queued on that advisory lock while already
+// holding AccessShareLock on `apps` from the readiness data-reads, so the
+// ALTER's AccessExclusiveLock request formed a lock cycle and every waiter
+// failed with SQLSTATE 40P01. The bootstrap now (1) gates those readiness
+// data-reads on orgs_ready -- a queued bootstrapper holds no user-table locks
+// exactly when the fill still needs the ALTERs -- and (2) catalog-guards the
+// ALTERs themselves so already-shaped databases never re-request
+// AccessExclusiveLock for a no-op.
+//
+// Each test below launches concurrent cold bootstrappers (children run the
+// real BOOTSTRAP_SQL through psql, the exact statement Storage.open sends) on
+// a disposable per-run fixture database shaped like:
+//   (a) an already-migrated database: org relations in place (guarded ALTERs
+//       are no-ops) but the fill branch still runs (blood_file_blobs missing,
+//       the Blood-owned addition absent from a pure upstream replay), and
+//   (b) a genuinely pre-org Blood database: org relations stripped and
+//       apps.creator_id restored to NOT NULL, so the fill must execute both
+//       ALTERs under concurrent cold open.
+// Any child failure (deadlock included) fails the test; the end state must
+// show the fill branch completed under the race. Fixtures are dropped WITH
+// (FORCE) and temp files removed at scope exit.
+// ---------------------------------------------------------------------------
+
+fn orgfix_fixture_name(kind: str) -> str needs { std.sys.Random } fails { StorageError } {
+    let token = mct_new_uuid() catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+    let flat = std.text.replace(token, "-", "")
+    "instant_blood_orgfix_${kind}_${flat}"
+}
+
+fn orgfix_fixture_url(name: str) -> str needs { std.sys.Env } fails { StorageError } {
+    let url = mct_database_url()
+    let pair = std.text.rsplit_once(url, "/") catch { e => fail StorageError.Config { message: "migrated db url has no database segment: ${url}" } }
+    "${pair.before}/${name}?sslmode=disable"
+}
+
+fn orgfix_sql_path(token: str) -> str needs { std.sys.Env } {
+    let tmpdir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    "${tmpdir}/orgfix_bootstrap_${token}.sql"
+}
+
+fn orgfix_admin_sql(target_url: str, sql: str) needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    let parsed = pg.Config.from_url(target_url) catch { e => fail StorageError.Config { message: std.text.show(e) } }
+    let conn = pg.connect(parsed) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+    let _ = conn.simple_query(sql) catch { e => { pg.Conn.close(move conn); fail StorageError.Database { message: std.text.show(e) } } }
+    pg.Conn.close(move conn)
+}
+
+fn orgfix_scalar(fixture_url: str, sql: str) -> str needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    let parsed = pg.Config.from_url(fixture_url) catch { e => fail StorageError.Config { message: std.text.show(e) } }
+    let conn = pg.connect(parsed) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+    let res = conn.query(sql, [], 940, .Auto) catch { e => { pg.Conn.close(move conn); fail StorageError.Database { message: std.text.show(e) } } }
+    let out = ""
+    for row in res.rows {
+        out = mct_row_text(row, 0) catch { e => { pg.Conn.close(move conn); fail e } }
+    }
+    pg.Conn.close(move conn)
+    out
+}
+
+fn orgfix_cleanup_fixture(name: str, sql_path: str) needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    let _ = try { orgfix_admin_sql(mct_database_url(), "DROP DATABASE IF EXISTS \"${name}\" WITH (FORCE)")?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.remove(sql_path)?; true } catch { _ => false }
+}
+
+fn orgfix_storm_bootstrap(fixture_url: str, sql_path: str, width: u64) -> Vec<std.sys.Output> needs { std.sys.Process } fails { StorageError } {
+    let cmds: Vec<std.sys.Command> = []
+    let i: u64 = 0
+    while i < width {
+        cmds.push(std.sys.Command {
+            program: "psql",
+            args: ["-X", "-v", "ON_ERROR_STOP=1", "-q", "-f", sql_path.clone(), fixture_url.clone()],
+            cwd: ".",
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 120_000_000_000,
+        })
+        i += 1
+    }
+    std.sys.run_batch(cmds, width) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+}
+
+fn orgfix_assert_children_clean(outs: Vec<std.sys.Output>, fixture: str) fails { StorageError } {
+    let i: u64 = 0
+    for out in outs {
+        let ok = match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        if !ok {
+            fail StorageError.Database { message: "orgfix ${fixture} cold bootstrapper #${i} failed: ${out.stderr}" }
+        }
+        if std.text.contains(out.stderr, "40P01") || std.text.contains(out.stderr, "deadlock") {
+            fail StorageError.Database { message: "orgfix ${fixture} cold bootstrapper #${i} reported a deadlock: ${out.stderr}" }
+        }
+        i += 1
+    }
+}
+
+// Case (a): already-shaped database whose fill branch still runs (mirrors a
+// cold upstream-migrated database, where the blob tables are Blood-owned
+// additions absent from a pure migration replay and the guarded ALTERs are
+// no-ops because migration 79 already shaped `apps`).
+@tag("postgres")
+test "postgres parallel cold bootstrap on already-shaped org database does not deadlock" {
+    provide { std.sys.Host } {
+        let name = orgfix_fixture_name("mig")?
+        let url = orgfix_fixture_url(name.clone())?
+        let sql_path = orgfix_sql_path(std.text.replace(mct_new_uuid()?, "-", ""))
+        defer orgfix_cleanup_fixture(name.clone(), sql_path.clone())
+        std.sys.Fs.write(sql_path.clone(), std.bytes.of_str(BOOTSTRAP_SQL)) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+        orgfix_admin_sql(mct_database_url(), "DROP DATABASE IF EXISTS \"${name}\" WITH (FORCE)")?
+        orgfix_admin_sql(mct_database_url(), "CREATE DATABASE \"${name}\"")?
+
+        // Serial seed: one bootstrapper fills the empty database completely.
+        let seed = Storage.open(StorageConfig { url: url.clone() })?
+        Storage.close(move seed)
+        let seeded = orgfix_scalar(url.clone(), "SELECT (to_regclass('orgs') IS NOT NULL AND to_regclass('blood_file_blobs') IS NOT NULL)::text")?
+        assert seeded == "true"
+
+        // Remove the Blood-owned blob table so the fill branch runs again while
+        // org relations are already in place (orgs_ready holds, guarded ALTERs
+        // would be no-ops). This is the already-shaped migrated shape.
+        orgfix_admin_sql(url.clone(), "DROP TABLE blood_file_blobs")?
+        let stripped = orgfix_scalar(url.clone(), "SELECT (to_regclass('blood_file_blobs') IS NULL)::text")?
+        assert stripped == "true"
+
+        // Concurrent cold bootstrappers: all must succeed without a 40P01.
+        let outs = orgfix_storm_bootstrap(url.clone(), sql_path.clone(), 6)?
+        orgfix_assert_children_clean(outs, name.clone())?
+
+        // The racing bootstrappers must have completed the fill: blob table is
+        // back and a real Storage.open succeeds.
+        let after = Storage.open(StorageConfig { url: url.clone() })?
+        defer Storage.close(move after)
+        let refilled = orgfix_scalar(url.clone(), "SELECT (to_regclass('blood_file_blobs') IS NOT NULL)::text")?
+        assert refilled == "true"
+    }
+}
+
+// Case (b): genuinely pre-org database (old Blood shape: no org relations,
+// apps.creator_id NOT NULL). Here the fill branch must execute both
+// `ALTER TABLE apps` upgrades while other cold bootstrappers are queued on
+// the advisory lock -- the exact scenario that deadlocked before the fix.
+@tag("postgres")
+test "postgres parallel cold bootstrap on pre-org database upgrades without deadlock" {
+    provide { std.sys.Host } {
+        let name = orgfix_fixture_name("old")?
+        let url = orgfix_fixture_url(name.clone())?
+        let sql_path = orgfix_sql_path(std.text.replace(mct_new_uuid()?, "-", ""))
+        defer orgfix_cleanup_fixture(name.clone(), sql_path.clone())
+        std.sys.Fs.write(sql_path.clone(), std.bytes.of_str(BOOTSTRAP_SQL)) catch { e => fail StorageError.Database { message: std.text.show(e) } }
+        orgfix_admin_sql(mct_database_url(), "DROP DATABASE IF EXISTS \"${name}\" WITH (FORCE)")?
+        orgfix_admin_sql(mct_database_url(), "CREATE DATABASE \"${name}\"")?
+
+        // Serial seed with the current bootstrap, then strip org relations to
+        // reconstruct the pre-org Blood shape the old bootstrap produced.
+        let seed = Storage.open(StorageConfig { url: url.clone() })?
+        Storage.close(move seed)
+        orgfix_admin_sql(url.clone(), "DROP INDEX IF EXISTS apps_org_id_idx")?
+        orgfix_admin_sql(url.clone(), "ALTER TABLE apps DROP COLUMN IF EXISTS org_id")?
+        orgfix_admin_sql(url.clone(), "ALTER TABLE apps ALTER COLUMN creator_id SET NOT NULL")?
+        orgfix_admin_sql(url.clone(), "DROP TABLE IF EXISTS org_member_invites")?
+        orgfix_admin_sql(url.clone(), "DROP TABLE IF EXISTS org_members")?
+        orgfix_admin_sql(url.clone(), "DROP TABLE IF EXISTS orgs")?
+        let old_shape = orgfix_scalar(url.clone(), "SELECT (to_regclass('orgs') IS NULL AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='creator_id' AND is_nullable='NO'))::text")?
+        assert old_shape == "true"
+
+        // Concurrent cold bootstrappers: the ALTERs are genuinely needed, and
+        // every queued bootstrapper must survive them (no 40P01).
+        let outs = orgfix_storm_bootstrap(url.clone(), sql_path.clone(), 6)?
+        orgfix_assert_children_clean(outs, name.clone())?
+
+        // The race must have upgraded the database in place and preserved the
+        // system catalog app with its creator.
+        let after = Storage.open(StorageConfig { url: url.clone() })?
+        defer Storage.close(move after)
+        let upgraded = orgfix_scalar(url.clone(), "SELECT (to_regclass('orgs') IS NOT NULL AND to_regclass('org_members') IS NOT NULL AND to_regclass('org_member_invites') IS NOT NULL AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='org_id' AND udt_name='uuid') AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='creator_id' AND is_nullable='NO'))::text")?
+        assert upgraded == "true"
+        let sys_app = orgfix_scalar(url.clone(), "SELECT count(*)::text FROM apps WHERE id='a1111111-1111-1111-1111-111111111ca7' AND creator_id='e1111111-1111-1111-1111-111111111ca7'")?
+        assert sys_app == "1"
+    }
+}
