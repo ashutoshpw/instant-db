@@ -1220,7 +1220,10 @@ pub fn handle_resync_table(mut store: Store, session: Session, msg: std.json.Val
             }
             // A client watermark older than the oldest retained log entry can
             // no longer be replayed faithfully: the client must start-sync.
-            if client_tx >= 0 && client_tx < sub.earliest_retained_tx {
+            // Once entries have been trimmed (earliest > 0), an absent or
+            // unparsable tx-id (-1) is no longer answerable faithfully either;
+            // an untrimmed log (earliest == 0) still replays everything.
+            if sub.earliest_retained_tx > 0 && client_tx < sub.earliest_retained_tx {
                 return HandleResult {
                     replies: [error_json(event_id, "resync-table", "resync required: the requested tx is no longer in the subscription log; run start-sync again.")],
                     refresh_app: Option.None<str>,

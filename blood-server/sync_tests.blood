@@ -790,6 +790,7 @@ test "postgres remove-sync lifecycle, distinct error matrix, and empty-table syn
 // tx logs stay bounded with earliest-retained tracking, resync-table answers
 // resync-required for trimmed watermarks, and same-app pushes stay isolated
 // to each subscribing session.
+@tag("postgres")
 test "postgres sync limits: per-session sub cap, bounded tx log, resync-required, cross-session push isolation" {
     provide { std.sys.Host } {
         let opt = Option.Some(sync_test_open_storage()?)
@@ -954,5 +955,13 @@ test "postgres sync limits: per-session sub cap, bounded tx log, resync-required
         let rr_txes = json_get(rr.clone(), "txes") ?? std.json.Value.Null
         assert rr_txes.is_array()
         assert rr_txes.len() == 1
+
+        // (8) once the log has been trimmed, an absent tx-id can no longer be
+        // answered faithfully: it must return resync-required as well.
+        let no_tx_resync = "{\"op\":\"resync-table\",\"client-event-id\":\"sl-resync-absent\",\"subscription-id\":\"${sub_a}\",\"token\":\"${token_a}\"}"
+        let r_no_tx = handle_message_with_storage(mut store, mut c_admin, no_tx_resync, 9, mut opt)
+        assert r_no_tx.replies.len() == 1
+        assert r_no_tx.replies[0].contains("\"op\":\"error\"")
+        assert r_no_tx.replies[0].contains("resync required")
     }
 }
