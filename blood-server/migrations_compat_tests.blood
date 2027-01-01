@@ -126,6 +126,8 @@ test "postgres upstream migrations schema supports commit_plan and restore_app w
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let value = std.json.Value.parse("\"compat\"") ?? std.json.Value.Null
         let triple = Triple { e: entity_id.clone(), a: attr_id.clone(), v: value, t: 7 }

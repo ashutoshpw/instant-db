@@ -112,6 +112,8 @@ test "postgres server init loads persisted attrs and triples into fresh store" {
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let value = std.json.Value.parse("\"Persisted title\"") ?? std.json.Value.Null
         let plan = TransactionPlan {
@@ -292,5 +294,45 @@ test "in-memory server protocol still transacts without storage" {
         }
         assert db.tx_id == 1
         assert db.triples.len() == 2
+    }
+}
+
+@tag("postgres")
+test "postgres persisted cascade delete with on-delete attr columns" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(srv_open_storage()?)
+        defer srv_close_opt(move opt)
+        let aid = srv_new_uuid()?
+        defer srv_cleanup_app(mut opt, aid)?
+
+        let store = Store.new()
+        let session = Session.new("srv-sess-cascade")
+        let init_msg = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"e1\"}"
+        let init_res = handle_message_with_storage(mut store, mut session, init_msg, 1, mut opt)
+        assert init_res.replies[0].contains("init-ok")
+
+        let p = srv_new_uuid()?
+        let t = srv_new_uuid()?
+        let pname = srv_new_uuid()?
+        let tname = srv_new_uuid()?
+        let ref_attr = srv_new_uuid()?
+        let fi1 = srv_new_uuid()?
+        let fi2 = srv_new_uuid()?
+        let fi3 = srv_new_uuid()?
+        let ri3 = srv_new_uuid()?
+        let tx_msg = "{\"op\":\"transact\",\"client-event-id\":\"e2\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${pname}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${fi1}\",\"projects\",\"name\"],\"unique?\":false,\"index?\":false}],[\"add-attr\",{\"id\":\"${tname}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${fi2}\",\"tasks\",\"name\"],\"unique?\":false,\"index?\":false}],[\"add-attr\",{\"id\":\"${ref_attr}\",\"value-type\":\"ref\",\"cardinality\":\"one\",\"forward-identity\":[\"${fi3}\",\"tasks\",\"project\"],\"reverse-identity\":[\"${ri3}\",\"projects\",\"tasks\"],\"unique?\":false,\"index?\":false,\"on-delete\":\"cascade\"}],[\"add-triple\",\"${p}\",\"${pname}\",\"Project\"],[\"add-triple\",\"${t}\",\"${tname}\",\"Task\"],[\"add-triple\",\"${t}\",\"${ref_attr}\",\"${p}\"]]}"
+        let tx_res = handle_message_with_storage(mut store, mut session, tx_msg, 2, mut opt)
+        assert tx_res.replies[0].contains("transact-ok")
+
+        let aid_u = try { pg.decode_uuid(aid.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let stored_policy = srv_query_text(mut opt, "SELECT on_delete::text FROM attrs WHERE app_id=$1 AND id=$2", [pg.Param.uuid(aid_u), pg.Param.uuid(try { pg.decode_uuid(ref_attr.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } })], 430)?
+        assert stored_policy == "cascade"
+
+        let del_msg = "{\"op\":\"transact\",\"client-event-id\":\"e3\",\"tx-steps\":[[\"delete-entity\",\"${p}\",\"projects\"]]}"
+        let del_res = handle_message_with_storage(mut store, mut session, del_msg, 3, mut opt)
+        assert del_res.replies[0].contains("transact-ok")
+
+        let remaining = srv_query_text(mut opt, "SELECT count(*)::text FROM triples WHERE app_id=$1 AND (entity_id=$2 OR entity_id=$3)", [pg.Param.uuid(aid_u), pg.Param.uuid(try { pg.decode_uuid(p.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } }), pg.Param.uuid(try { pg.decode_uuid(t.clone())? } catch { e => fail StorageError.Codec { message: std.text.show(e) } })], 431)?
+        assert remaining == "0"
     }
 }

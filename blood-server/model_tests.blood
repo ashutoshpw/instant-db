@@ -11,6 +11,8 @@ fn sample_id_attr() -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
 }
 
@@ -25,6 +27,8 @@ fn sample_title_attr() -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
 }
 
@@ -39,6 +43,8 @@ fn sample_email_attr() -> Attr {
         index: true,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
 }
 
@@ -53,6 +59,8 @@ fn sample_tags_attr() -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
 }
 
@@ -131,6 +139,8 @@ test "delete entity removes outbound triples and inbound refs" {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     })
     db.add_triple("g1", "attr-id", json_str_val("g1"), 1)?
     db.add_triple("g1", "attr-owner", json_str_val("u1"), 2)?
@@ -170,6 +180,8 @@ fn catalog_test_attr(id: str, etype: str, label: str, ident_id: str) -> Attr {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
 }
 
@@ -275,4 +287,45 @@ test "triples_json hides refresh token triples and keeps normal triples" {
     assert out.contains("ship")
     assert !out.contains("secret-hash")
     assert !out.contains(SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone())
+}
+
+test "parse_attr accepts cascade delete policies and rejects unknown values" {
+    let raw = r#"{
+        "id": "a1",
+        "value-type": "ref",
+        "cardinality": "one",
+        "forward-identity": ["i1", "tasks", "project"],
+        "reverse-identity": ["i2", "projects", "tasks"],
+        "unique?": false,
+        "index?": false,
+        "on-delete": "cascade",
+        "on-delete-reverse": "cascade"
+    }"#
+    let attr = parse_attr(std.json.Value.parse(raw)?)?
+    assert attr.on_delete is .Some("cascade")
+    assert attr.on_delete_reverse is .Some("cascade")
+    let rendered = attr_to_json(attr)
+    assert rendered.contains("\"on-delete\":\"cascade\"")
+    assert rendered.contains("\"on-delete-reverse\":\"cascade\"")
+
+    let bad = r#"{
+        "id": "a2",
+        "value-type": "ref",
+        "cardinality": "one",
+        "forward-identity": ["i3", "tasks", "owner"],
+        "unique?": false,
+        "index?": false,
+        "on-delete": "restrict"
+    }"#
+    let bad_v = std.json.Value.parse(bad)?
+    let err: Result<Attr, ModelError> = try {
+        .Ok(parse_attr(bad_v)?)
+    } catch { e => .Err(e) }
+    match err {
+        .Ok(_) => assert false
+        .Err(e) => match e {
+            .BadAttr { message } => assert message.contains("on-delete")
+            _ => assert false
+        }
+    }
 }

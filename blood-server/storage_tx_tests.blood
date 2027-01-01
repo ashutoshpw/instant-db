@@ -67,6 +67,8 @@ test "postgres first commit persists attrs idents triples atomically and durable
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let a_tags = Attr {
             id: attr_tags.clone(),
@@ -78,6 +80,8 @@ test "postgres first commit persists attrs idents triples atomically and durable
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let stopa = test_json_str("\"Stopa\"")
         let tag1 = test_json_str("\"t1\"")
@@ -145,6 +149,8 @@ test "postgres incremental plan deletes upserts and keeps unchanged triple" {
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let tags_attr = Attr {
             id: attr_tags.clone(),
@@ -156,6 +162,8 @@ test "postgres incremental plan deletes upserts and keeps unchanged triple" {
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let stopa = test_json_str("\"Stopa\"")
         let joe = test_json_str("\"Joe\"")
@@ -181,6 +189,8 @@ test "postgres incremental plan deletes upserts and keeps unchanged triple" {
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let after_db = AppDb.new(aid.clone())
         after_db.attrs.insert(title_attr2.id.clone(), title_attr2.clone())
@@ -246,6 +256,8 @@ test "postgres failed plan rolls back all writes and maps constraint error" {
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let stopa = test_json_str("\"Stopa\"")
         let initial = TransactionPlan {
@@ -267,6 +279,8 @@ test "postgres failed plan rolls back all writes and maps constraint error" {
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let bad_attr_id = new_uuid()?
         let bad_attr = Attr {
@@ -279,6 +293,8 @@ test "postgres failed plan rolls back all writes and maps constraint error" {
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let bad_plan = TransactionPlan {
             app_id: aid.clone(),
@@ -343,6 +359,8 @@ test "postgres load_app round-trips attrs idents triples and durable tx id" {
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let a_tags = Attr {
             id: attr_tags.clone(),
@@ -354,6 +372,8 @@ test "postgres load_app round-trips attrs idents triples and durable tx id" {
             index: false,
             required: true,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let stopa = test_json_str("\"Stopa\"")
         let t_title = Triple { e: entity.clone(), a: attr_title.clone(), v: stopa.clone(), t: 777777 }
@@ -463,6 +483,8 @@ test "postgres load_app includes system catalog attrs and app triples on them" {
                 index: false,
                 required: false,
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
             }],
             attrs_delete: [],
             triples_upsert: [Triple { e: entity_own.clone(), a: attr_own.clone(), v: test_json_str("\"Own\""), t: 3 }],
@@ -555,6 +577,8 @@ test "postgres load_app returns none for unknown app and isolates apps" {
                 index: false,
                 required: false,
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
             }],
             attrs_delete: [],
             triples_upsert: [Triple { e: entity_a.clone(), a: attr_a.clone(), v: test_json_str("\"A\""), t: 1 }],
@@ -577,6 +601,8 @@ test "postgres load_app returns none for unknown app and isolates apps" {
                 index: true,
                 required: false,
                 inferred_types: [],
+                on_delete: Option.None<str>,
+                on_delete_reverse: Option.None<str>,
             }],
             attrs_delete: [],
             triples_upsert: [Triple { e: entity_b.clone(), a: attr_b.clone(), v: test_json_str("\"B\""), t: 5 }],

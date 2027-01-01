@@ -52,6 +52,8 @@ test "backup export streams sorted entities and config schema" {
         index: true,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
     let a_title = Attr {
         id: "attr-title".clone(),
@@ -63,6 +65,8 @@ test "backup export streams sorted entities and config schema" {
         index: true,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
     let a_tags = Attr {
         id: "attr-tags".clone(),
@@ -74,6 +78,8 @@ test "backup export streams sorted entities and config schema" {
         index: false,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
     let a_score = Attr {
         id: "attr-score".clone(),
@@ -85,6 +91,8 @@ test "backup export streams sorted entities and config schema" {
         index: false,
         required: true,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
 
     let snapshot = AppSnapshot {
@@ -198,6 +206,8 @@ test "backup export includes auth triples and excludes other app triples" {
         index: true,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
     let a_hashed_token = Attr {
         id: SYSTEM_USER_REFRESH_TOKENS_HASHED_TOKEN_ATTR.clone(),
@@ -209,6 +219,8 @@ test "backup export includes auth triples and excludes other app triples" {
         index: true,
         required: false,
         inferred_types: [],
+        on_delete: Option.None<str>,
+        on_delete_reverse: Option.None<str>,
     }
 
     let snapshot = AppSnapshot {
@@ -294,6 +306,8 @@ test "postgres backup export loads app emits config and matches schema columns" 
             index: true,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let a_tags = Attr {
             id: attr_tags.clone(),
@@ -305,6 +319,8 @@ test "postgres backup export loads app emits config and matches schema columns" 
             index: false,
             required: false,
             inferred_types: [],
+            on_delete: Option.None<str>,
+            on_delete_reverse: Option.None<str>,
         }
         let plan = TransactionPlan {
             app_id: aid.clone(),
