@@ -2171,3 +2171,79 @@ migrations + seeded app/token, port 8940):
   auth-delivery verifier `7ecb134b` (port 8958), composition verifier
   `3355c7a8`. `daec073c` stays excluded; `25270187` NO-GO; no PR merged or
   deployed, Blood 0.0.26 preserved, no schedule action.
+
+### 20:26 UTC — Auth-delivery follow-up verifier `7ecb134b` COMPLETE at `3b1c327e`: PASS (daec073c compatibility gap resolved)
+
+- Task `7ecb134b-01b2-413d-b153-b3410db6613f` COMPLETE (review/verification,
+  target `opencode/aistack/coding-go`). Report
+  `/tmp/opencode/verify-authdelivery-3b1c327e/summary.md`, evidence same dir
+  (`diff-daec073c-3b1c327e.patch`, `stock-3b1c327e.json`,
+  `stock-compare-vs-ref.txt`, `iso-results.json`, `iso-compare.txt`,
+  `memory-report.json`, `binary-sha.txt`, `delivered-message.eml`,
+  `stored-triples.txt`, `failure-*`, `teardown-db-count.txt`, plus preserved
+  contended first-attempt receipts `iso-run-console.log` /
+  `iso-results-contended-first-attempt.json`). Detached worktree
+  `review/authdelivery-3b1c327e` clean at
+  `3b1c327e9746ead30b32777b39e0e7f4325070b2`; one commit on approved
+  `daec073c`, 4 files +228/−11; own release binary 2,890,176 B sha256
+  `932e4ef30271b0901eb5642d054c52cdb4395f7f75a83bd00862c2a43597324c`
+  matches writer claim. `daec073c` remains untouched and out of the
+  compatibility candidate; lineage `3b1c327e` is the eligible candidate.
+- **All 10 dispatched checks PASS**: static/diff audit (Spool default, atomic
+  write, static 500 on failed write with stored code kept, LogOnly opt-out
+  and Memory unchanged, redaction, TMPDIR fallback, docs consistent);
+  focused auth_tests 11/11 uncached; full `scripts/test.sh` 152/152 + live +
+  restart on 8958 (fresh `_gate`/`_mig`); postgres/native sweep 66/66 with
+  owned live server; Suite 1 stock harness (unmodified, sha256 verified
+  `310c3103…`) exit 0, `failed:false`, 30/30 rows, `ok:false` 12 == ref,
+  **29/30 normalized-identical, sole delta 0-based index 13** (14th row,
+  `send_magic_code sendMagicCode via SDK`) `ok:true` both with
+  `value.hasCode` false vs true (Blood returns `{"sent":true}`; stock SDK
+  reads `.code`) — the daec073c row-13 HTTP 500 blocker is resolved without
+  touching harness or reference; Suite 2 isolation **68/68**, 0
+  cross-tenant, magic-code 10/10, cap-framing 4/4, txCount 762 == anchor,
+  check-ID+verdict set identical to reference artifact
+  `2027-01-01T19-37-11-results.json`, RSS peak/end 5.0 MiB (5,246,976 B);
+  Suite 3 memory steady state 480 updates/40 rounds, RSS slope 0.0 KB/round
+  (4676→4676 KB), PG conns max 1 settled 1 (documented `memory-verify.mjs`
+  insertion-only copy; unmodified copy reproduces known task-F staleness);
+  deterministic local delivery (POST `/admin/send_magic_code` 200
+  `{"sent":true}` → exactly one `.eml` in `/tmp/instant-magic-mail-outbox`,
+  filename 12-hex == sha256(recipient)[0:12], no recipient/code; code →
+  `/admin/verify_magic_code` 200 `created:true`; stored hash == sha256(code),
+  0 plaintext at rest, 0 code/recipient in logs; failure path with blocked
+  outbox → static 500 `{"message":"failed to send magic code"}`, stored code
+  kept, default outbox unchanged, redacted notice); teardown clean.
+- **Isolation contention note (per 20:19 guidance)**: first attempt exited 1
+  at 58 pass / 1 fail / 59 checks (`iso-results-contended-first-attempt.json`
+  byte-identical to fixture artifact `2027-01-01T20-17-15-results.json`,
+  preserved): all security/isolation surfaces green with 0 cross-tenant
+  violations; only load throughput floors missed and a post-load admin fetch
+  threw under machine load — contention signature, not a code delta (commit
+  touches magic-code delivery only). Existing verifier's retry1 finished
+  exit 0, 68/68, tracked server PID `1923737`, fixture self-teardown ok;
+  did not reproduce; compared against anchor on equivalent fixture (identical
+  check IDs/verdicts, txCount 762). No duplicate auth owner launched.
+- **Kill discipline addendum**: no name-wide kill ever run; exact-PID kills
+  only against recorded PIDs (`1822266`, `1845001`) plus fixture tracked-PID
+  teardown (`1871182`, `1923737`); one path-scoped `pkill -f` matched only
+  verifier's own wrapper shell; zero `instant-blood` host-wide at that
+  moment. All `instant_blood_gate_authdelivery_*` DBs dropped (count 0),
+  port 8958 free, `/tmp/instant-magic-mail-outbox` removed; other lanes'
+  DBs/artifacts untouched.
+- **Non-blocking findings (2 + 1 note)**: constant-UUID fallback in
+  `magic_mail_filename` on degenerate RNG failure (theoretical same-ns name
+  reuse); delivered messages have no RFC-5322 `Date` header (documented,
+  ordering via `X-Instant-Delivered-At-Ns` + mtime); isolation fixture
+  load-throughput floors are machine-contention-sensitive. None
+  gate-affecting. Open follow-ups remain: production/external SMTP transport
+  dependency (local spool is the configured default), LogOnly has no runtime
+  env seam by design, runtime `/runtime/auth/*` parity, guest signup, OAuth,
+  wrong/expired code mapping, per-`(app-id,email)` throttling, F2 sender
+  constants.
+- **Composition implication**: `3b1c327e` lineage is now eligible to join the
+  compatibility candidate alongside composed org+sops `527c8d98`. Merge-tree
+  `527c8d98` + `3b1c327e` → tree `74474da7` with expected modify/modify
+  conflict on `blood-server/PROGRESS.md` only (both append near EOF; trivial
+  resolution). Inclusion deferred to next composition/ownership pass; no
+  merge or PR created.
