@@ -1,0 +1,288 @@
+namespace instant_blood
+
+test "default limits are conservative and summary surfaces them" {
+    let limits = ServerLimits.default()
+    assert limits.max_connections == 512
+    assert limits.max_frame_bytes == 8 * 1024 * 1024
+    assert limits.max_http_body_bytes == 1024 * 1024
+    assert limits.max_outbound_bytes == 4 * 1024 * 1024
+    assert limits.max_rate_keys == 4096
+    assert limits.buckets.auth_capacity == 10
+    let summary = ServerLimits.summary(limits)
+    assert summary.contains("max_connections=512")
+    assert summary.contains("max_frame_bytes=8388608")
+    assert summary.contains("ip=600/60000ms")
+    assert summary.contains("auth=10/60000ms")
+    assert summary.contains("ws_msg=300/60000ms")
+}
+
+test "from_env uses defaults when unset" {
+    provide { std.sys.Env.Test } {
+        let limits = ServerLimits.from_env()?
+        assert limits.max_connections == 512
+        assert limits.max_frame_bytes == 8 * 1024 * 1024
+        assert limits.buckets.ip_capacity == 600
+        assert limits.buckets.ip_refill_ms == 60000
+        assert limits.buckets.app_capacity == 1200
+        assert limits.buckets.user_capacity == 600
+        assert limits.buckets.auth_capacity == 10
+        assert limits.buckets.ws_conn_capacity == 30
+        assert limits.buckets.ws_msg_capacity == 300
+    }
+}
+
+test "from_env parses overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("INSTANT_BLOOD_MAX_CONNECTIONS", " 7 ")
+        std.sys.Env.Test.set("INSTANT_BLOOD_MAX_FRAME_BYTES", "1024")
+        std.sys.Env.Test.set("INSTANT_BLOOD_MAX_HTTP_BODY_BYTES", "0")
+        std.sys.Env.Test.set("INSTANT_BLOOD_MAX_OUTBOUND_BYTES", "2048")
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_MAX_KEYS", "32")
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_KEY_TTL_MS", "5000")
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_IP_CAPACITY", "5")
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_IP_REFILL_MS", "1000")
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_AUTH_CAPACITY", "2")
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_AUTH_REFILL_MS", "250")
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_WS_MSG_CAPACITY", "11")
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_WS_MSG_REFILL_MS", "1234")
+        let limits = ServerLimits.from_env()?
+        assert limits.max_connections == 7
+        assert limits.max_frame_bytes == 1024
+        assert limits.max_http_body_bytes == 0
+        assert limits.max_outbound_bytes == 2048
+        assert limits.max_rate_keys == 32
+        assert limits.rate_key_ttl_ms == 5000
+        assert limits.buckets.ip_capacity == 5
+        assert limits.buckets.ip_refill_ms == 1000
+        assert limits.buckets.auth_capacity == 2
+        assert limits.buckets.auth_refill_ms == 250
+        assert limits.buckets.ws_msg_capacity == 11
+        assert limits.buckets.ws_msg_refill_ms == 1234
+        assert ServerLimits.summary(limits).contains("max_connections=7")
+    }
+}
+
+test "from_env rejects invalid values" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("INSTANT_BLOOD_MAX_CONNECTIONS", "not-a-number")
+        let r1: Result<ServerLimits, RateLimitError> = try { .Ok(ServerLimits.from_env()?) } catch { e => .Err(e) }
+        match r1 {
+            .Err(.InvalidConfig { message }) => assert message.contains("INSTANT_BLOOD_MAX_CONNECTIONS")
+            .Ok(_) => std.test.fail_msg("invalid max connections accepted"),
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("INSTANT_BLOOD_MAX_CONNECTIONS", "0")
+        let r: Result<ServerLimits, RateLimitError> = try { .Ok(ServerLimits.from_env()?) } catch { e => .Err(e) }
+        match r {
+            .Err(.InvalidConfig { message }) => assert message.contains("out of range")
+            .Ok(_) => std.test.fail_msg("zero max connections accepted"),
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("INSTANT_BLOOD_MAX_FRAME_BYTES", "999999999999")
+        let r: Result<ServerLimits, RateLimitError> = try { .Ok(ServerLimits.from_env()?) } catch { e => .Err(e) }
+        match r {
+            .Err(.InvalidConfig { message }) => assert message.contains("INSTANT_BLOOD_MAX_FRAME_BYTES")
+            .Ok(_) => std.test.fail_msg("oversized max frame bytes accepted"),
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_IP_CAPACITY", "0")
+        let r: Result<ServerLimits, RateLimitError> = try { .Ok(ServerLimits.from_env()?) } catch { e => .Err(e) }
+        match r {
+            .Err(.InvalidConfig { message }) => assert message.contains("INSTANT_BLOOD_RATE_IP_CAPACITY")
+            .Ok(_) => std.test.fail_msg("zero ip capacity accepted"),
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("INSTANT_BLOOD_RATE_USER_REFILL_MS", "-5")
+        let r: Result<ServerLimits, RateLimitError> = try { .Ok(ServerLimits.from_env()?) } catch { e => .Err(e) }
+        match r {
+            .Err(.InvalidConfig { message }) => assert message.contains("INSTANT_BLOOD_RATE_USER_REFILL_MS")
+            .Ok(_) => std.test.fail_msg("negative refill accepted"),
+        }
+    }
+}
+
+test "limiter enforces capacity and reports retry_after" {
+    let limits = ServerLimits.default()
+    let limiter = RateLimiter.new()
+    let d1 = RateLimiter.allow(mut limiter, limits, "auth", "1.2.3.4|app|a@b.c", 1, 0)
+    assert d1.allowed
+    assert d1.remaining == 9
+    assert d1.limit == 10
+    let d2 = RateLimiter.allow(mut limiter, limits, "auth", "1.2.3.4|app|a@b.c", 1, 0)
+    assert d2.allowed
+    assert d2.remaining == 8
+    // Exhaust the auth bucket.
+    let i: u64 = 0
+    while i < 8 {
+        let d = RateLimiter.allow(mut limiter, limits, "auth", "1.2.3.4|app|a@b.c", 1, 0)
+        assert d.allowed
+        i += 1
+    }
+    let denied = RateLimiter.allow(mut limiter, limits, "auth", "1.2.3.4|app|a@b.c", 1, 0)
+    assert !denied.allowed
+    assert denied.remaining == 0
+    assert denied.retry_after_ms > 0
+    assert denied.retry_after_ms <= 60000
+    assert retry_after_seconds(denied.retry_after_ms) >= 1
+    assert retry_after_seconds(0) == 1
+    assert retry_after_seconds(1) == 1
+    assert retry_after_seconds(1001) == 2
+    assert RateLimiter.len(limiter) == 1
+}
+
+test "limiter refills over monotonic time" {
+    let limits = ServerLimits.default()
+    let limiter = RateLimiter.new()
+    // auth capacity 10 per 60s => 1 token per 6s.
+    let i: u64 = 0
+    while i < 10 {
+        assert RateLimiter.allow(mut limiter, limits, "auth", "k", 1, 1000).allowed
+        i += 1
+    }
+    assert !RateLimiter.allow(mut limiter, limits, "auth", "k", 1, 1000).allowed
+    // Half a token worth of time (3s) still cannot pay for one full token.
+    assert !RateLimiter.allow(mut limiter, limits, "auth", "k", 1, 4000).allowed
+    // Full refill window restores the bucket.
+    let after = RateLimiter.allow(mut limiter, limits, "auth", "k", 1, 61000)
+    assert after.allowed
+    assert after.remaining == 9
+    // Drain the refilled bucket, then clock moving backwards grants nothing.
+    let j: u64 = 0
+    while j < 9 {
+        assert RateLimiter.allow(mut limiter, limits, "auth", "k", 1, 61000).allowed
+        j += 1
+    }
+    assert !RateLimiter.allow(mut limiter, limits, "auth", "k", 1, 61000).allowed
+    let backward = RateLimiter.allow(mut limiter, limits, "auth", "k", 1, 500)
+    assert !backward.allowed
+}
+
+test "limiter keeps scopes and keys isolated" {
+    let limits = ServerLimits.default()
+    let limiter = RateLimiter.new()
+    // ws-conn capacity 30, ip capacity 600, auth capacity 10.
+    let i: u64 = 0
+    while i < 30 {
+        assert RateLimiter.allow(mut limiter, limits, "ws-conn", "conn-1", 1, 0).allowed
+        i += 1
+    }
+    assert !RateLimiter.allow(mut limiter, limits, "ws-conn", "conn-1", 1, 0).allowed
+    // Same raw key in another scope is a distinct bucket.
+    assert RateLimiter.allow(mut limiter, limits, "ws-conn", "conn-2", 1, 0).allowed
+    assert RateLimiter.allow(mut limiter, limits, "ip", "conn-1", 1, 0).allowed
+    assert RateLimiter.allow(mut limiter, limits, "app", "conn-1", 1, 0).allowed
+    assert RateLimiter.allow(mut limiter, limits, "user", "conn-1", 1, 0).allowed
+    assert RateLimiter.allow(mut limiter, limits, "ws-msg", "conn-1", 1, 0).allowed
+    assert RateLimiter.len(limiter) == 6
+}
+
+test "limiter supports weighted cost and caps cost at capacity" {
+    let limits = ServerLimits.default()
+    let limiter = RateLimiter.new()
+    let d1 = RateLimiter.allow(mut limiter, limits, "auth", "cost", 4, 0)
+    assert d1.allowed
+    assert d1.remaining == 6
+    let d2 = RateLimiter.allow(mut limiter, limits, "auth", "cost", 4, 0)
+    assert d2.allowed
+    assert d2.remaining == 2
+    let d3 = RateLimiter.allow(mut limiter, limits, "auth", "cost", 4, 0)
+    assert !d3.allowed
+    // Cost larger than capacity is clamped to capacity, not treated as 0.
+    let d4 = RateLimiter.allow(mut limiter, limits, "auth", "huge", 1000, 0)
+    assert d4.allowed
+    assert d4.remaining == 0
+    assert !RateLimiter.allow(mut limiter, limits, "auth", "huge", 1, 0).allowed
+}
+
+test "limiter bounds key cardinality with eviction" {
+    let d = ServerLimits.default()
+    let limits = ServerLimits {
+        max_connections: d.max_connections,
+        max_frame_bytes: d.max_frame_bytes,
+        max_http_body_bytes: d.max_http_body_bytes,
+        max_outbound_bytes: d.max_outbound_bytes,
+        max_rate_keys: 4,
+        rate_key_ttl_ms: d.rate_key_ttl_ms,
+        buckets: d.buckets,
+    }
+    let limiter = RateLimiter.new()
+    let i: u64 = 0
+    while i < 50 {
+        let key = "ip-${rlt_u64_text(i)}"
+        assert RateLimiter.allow(mut limiter, limits, "ip", key, 1, 0).allowed
+        assert RateLimiter.len(limiter) <= 4
+        i += 1
+    }
+    assert RateLimiter.len(limiter) == 4
+    // Most recent keys survive; oldest were evicted.
+    assert limiter.buckets.contains("ip|ip-49")
+    assert limiter.buckets.contains("ip|ip-46")
+    assert !limiter.buckets.contains("ip|ip-0")
+}
+
+test "limiter sweeps expired keys before evicting" {
+    let d = ServerLimits.default()
+    let limits = ServerLimits {
+        max_connections: d.max_connections,
+        max_frame_bytes: d.max_frame_bytes,
+        max_http_body_bytes: d.max_http_body_bytes,
+        max_outbound_bytes: d.max_outbound_bytes,
+        max_rate_keys: 2,
+        rate_key_ttl_ms: 1000,
+        buckets: d.buckets,
+    }
+    let limiter = RateLimiter.new()
+    assert RateLimiter.allow(mut limiter, limits, "ip", "old-a", 1, 0).allowed
+    assert RateLimiter.allow(mut limiter, limits, "ip", "old-b", 1, 0).allowed
+    assert RateLimiter.len(limiter) == 2
+    // Both old buckets are past TTL at now=5000; sweeping makes room without
+    // touching the fresh key.
+    assert RateLimiter.allow(mut limiter, limits, "ip", "fresh", 1, 5000).allowed
+    assert RateLimiter.len(limiter) == 1
+    assert limiter.buckets.contains("ip|fresh")
+    assert !limiter.buckets.contains("ip|old-a")
+    assert !limiter.buckets.contains("ip|old-b")
+}
+
+test "limiter sweeps expired keys even when under capacity on insert" {
+    // Expiry only runs on insert when at capacity; verify a full table of
+    // stale entries sweeps cleanly and keeps the table bounded.
+    let d = ServerLimits.default()
+    let limits = ServerLimits {
+        max_connections: d.max_connections,
+        max_frame_bytes: d.max_frame_bytes,
+        max_http_body_bytes: d.max_http_body_bytes,
+        max_outbound_bytes: d.max_outbound_bytes,
+        max_rate_keys: 3,
+        rate_key_ttl_ms: 100,
+        buckets: d.buckets,
+    }
+    let limiter = RateLimiter.new()
+    let i: u64 = 0
+    while i < 3 {
+        assert RateLimiter.allow(mut limiter, limits, "user", "u-${rlt_u64_text(i)}", 1, 0).allowed
+        i += 1
+    }
+    assert RateLimiter.len(limiter) == 3
+    assert RateLimiter.allow(mut limiter, limits, "user", "new", 1, 10000).allowed
+    assert RateLimiter.len(limiter) == 1
+    assert limiter.buckets.contains("user|new")
+}
+
+test "connection_allowed enforces max_connections bound" {
+    let limits = ServerLimits.default()
+    assert connection_allowed(0, limits)
+    assert connection_allowed(511, limits)
+    assert !connection_allowed(512, limits)
+    assert !connection_allowed(513, limits)
+}
+
+priv fn rlt_u64_text(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s
+}

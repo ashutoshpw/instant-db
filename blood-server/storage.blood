@@ -56,6 +56,16 @@ pub fn Storage.close(move storage: Storage) needs { std.sys.Net, std.sys.Poll } 
     pg.Conn.close(move conn)
 }
 
+// Readiness probe: prove the connection can execute a trivial query against
+// the bootstrapped schema without assuming any app rows exist.
+pub fn Storage.ping(mut storage: Storage) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let ok = storage.conn.query("SELECT 1 FROM apps LIMIT 1", [], 109, .Auto) catch {
+        _ => return false
+    }
+    let _ = ok
+    true
+}
+
 priv fn row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
     match row[i] {
         .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail .Codec { message: std.text.show(e) } },

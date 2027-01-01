@@ -1,0 +1,363 @@
+namespace instant_blood
+
+// Bounded, in-process token-bucket rate limiter and server limit config.
+// Single-threaded poll loop makes each allow() atomic within the process.
+// Keys are kept only in memory (never persisted or logged); bounded key
+// cardinality plus TTL prevents unbounded per-email/per-IP state growth.
+
+pub const RATE_SCALE: i64 = 1000
+pub const WS_CLOSE_RATE_LIMITED: u16 = 4429
+
+pub enum RateLimitError {
+    InvalidConfig { message: str },
+}
+
+pub struct BucketLimits {
+    pub ip_capacity: u64,
+    pub ip_refill_ms: u64,
+    pub app_capacity: u64,
+    pub app_refill_ms: u64,
+    pub user_capacity: u64,
+    pub user_refill_ms: u64,
+    pub auth_capacity: u64,
+    pub auth_refill_ms: u64,
+    pub ws_conn_capacity: u64,
+    pub ws_conn_refill_ms: u64,
+    pub ws_msg_capacity: u64,
+    pub ws_msg_refill_ms: u64,
+}
+
+pub struct ServerLimits {
+    pub max_connections: u64,
+    pub max_frame_bytes: u64,
+    pub max_http_body_bytes: u64,
+    pub max_outbound_bytes: u64,
+    pub max_rate_keys: u64,
+    pub rate_key_ttl_ms: u64,
+    pub buckets: BucketLimits,
+}
+
+pub struct Bucket {
+    pub tokens: i64,
+    pub last_ms: i64,
+    pub seen_ms: i64,
+}
+
+pub struct RateLimiter {
+    pub buckets: Map<str, Bucket>,
+    pub order: Vec<str>,
+    pub head: u64,
+}
+
+pub struct RateDecision {
+    pub allowed: bool,
+    pub retry_after_ms: u64,
+    pub remaining: u64,
+    pub limit: u64,
+}
+
+pub fn ServerLimits.default() -> ServerLimits {
+    ServerLimits {
+        max_connections: 512,
+        max_frame_bytes: 8 * 1024 * 1024,
+        max_http_body_bytes: 1024 * 1024,
+        max_outbound_bytes: 4 * 1024 * 1024,
+        max_rate_keys: 4096,
+        rate_key_ttl_ms: 600000,
+        buckets: BucketLimits {
+            ip_capacity: 600,
+            ip_refill_ms: 60000,
+            app_capacity: 1200,
+            app_refill_ms: 60000,
+            user_capacity: 600,
+            user_refill_ms: 60000,
+            auth_capacity: 10,
+            auth_refill_ms: 60000,
+            ws_conn_capacity: 30,
+            ws_conn_refill_ms: 60000,
+            ws_msg_capacity: 300,
+            ws_msg_refill_ms: 60000,
+        },
+    }
+}
+
+priv fn rl_env_u64(name: str, default: u64, min: u64, max: u64) -> u64 needs { std.sys.Env } fails { RateLimitError } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let parsed = std.num.parse_u64(std.text.trim(raw)) catch {
+                _ => fail .InvalidConfig { message: "invalid ${name}: expected integer" }
+            }
+            if parsed < min || parsed > max {
+                fail .InvalidConfig { message: "invalid ${name}: out of range" }
+            }
+            parsed
+        }
+        .None => default,
+    }
+}
+
+priv fn rl_env_bucket(prefix: str, def_cap: u64, def_ms: u64) -> (u64, u64) needs { std.sys.Env } fails { RateLimitError } {
+    let cap_name = "INSTANT_BLOOD_RATE_${prefix}_CAPACITY"
+    let ms_name = "INSTANT_BLOOD_RATE_${prefix}_REFILL_MS"
+    let cap = rl_env_u64(cap_name, def_cap, 1, 1000000)?
+    let ms = rl_env_u64(ms_name, def_ms, 1, 86400000)?
+    (cap, ms)
+}
+
+pub fn ServerLimits.from_env() -> ServerLimits needs { std.sys.Env } fails { RateLimitError } {
+    let d = ServerLimits.default()
+    let ip = rl_env_bucket("IP", d.buckets.ip_capacity, d.buckets.ip_refill_ms)?
+    let app = rl_env_bucket("APP", d.buckets.app_capacity, d.buckets.app_refill_ms)?
+    let user = rl_env_bucket("USER", d.buckets.user_capacity, d.buckets.user_refill_ms)?
+    let auth = rl_env_bucket("AUTH", d.buckets.auth_capacity, d.buckets.auth_refill_ms)?
+    let ws_conn = rl_env_bucket("WS_CONN", d.buckets.ws_conn_capacity, d.buckets.ws_conn_refill_ms)?
+    let ws_msg = rl_env_bucket("WS_MSG", d.buckets.ws_msg_capacity, d.buckets.ws_msg_refill_ms)?
+    ServerLimits {
+        max_connections: rl_env_u64("INSTANT_BLOOD_MAX_CONNECTIONS", d.max_connections, 1, 1000000)?
+        max_frame_bytes: rl_env_u64("INSTANT_BLOOD_MAX_FRAME_BYTES", d.max_frame_bytes, 1, 1073741824)?
+        max_http_body_bytes: rl_env_u64("INSTANT_BLOOD_MAX_HTTP_BODY_BYTES", d.max_http_body_bytes, 0, 1073741824)?
+        max_outbound_bytes: rl_env_u64("INSTANT_BLOOD_MAX_OUTBOUND_BYTES", d.max_outbound_bytes, 1024, 1073741824)?
+        max_rate_keys: rl_env_u64("INSTANT_BLOOD_RATE_MAX_KEYS", d.max_rate_keys, 1, 1000000)?
+        rate_key_ttl_ms: rl_env_u64("INSTANT_BLOOD_RATE_KEY_TTL_MS", d.rate_key_ttl_ms, 1, 86400000)?
+        buckets: BucketLimits {
+            ip_capacity: ip.0,
+            ip_refill_ms: ip.1,
+            app_capacity: app.0,
+            app_refill_ms: app.1,
+            user_capacity: user.0,
+            user_refill_ms: user.1,
+            auth_capacity: auth.0,
+            auth_refill_ms: auth.1,
+            ws_conn_capacity: ws_conn.0,
+            ws_conn_refill_ms: ws_conn.1,
+            ws_msg_capacity: ws_msg.0,
+            ws_msg_refill_ms: ws_msg.1,
+        },
+    }
+}
+
+pub fn ServerLimits.summary(limits: ServerLimits) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("instant-blood limits: max_connections=")
+    out.push_str(rl_u64_text(limits.max_connections))
+    out.push_str(" max_frame_bytes=")
+    out.push_str(rl_u64_text(limits.max_frame_bytes))
+    out.push_str(" max_http_body_bytes=")
+    out.push_str(rl_u64_text(limits.max_http_body_bytes))
+    out.push_str(" max_outbound_bytes=")
+    out.push_str(rl_u64_text(limits.max_outbound_bytes))
+    out.push_str(" rate_keys=")
+    out.push_str(rl_u64_text(limits.max_rate_keys))
+    out.push_str(" ttl_ms=")
+    out.push_str(rl_u64_text(limits.rate_key_ttl_ms))
+    out.push_str(" ip=")
+    out.push_str(rl_u64_text(limits.buckets.ip_capacity))
+    out.push_str("/")
+    out.push_str(rl_u64_text(limits.buckets.ip_refill_ms))
+    out.push_str("ms app=")
+    out.push_str(rl_u64_text(limits.buckets.app_capacity))
+    out.push_str("/")
+    out.push_str(rl_u64_text(limits.buckets.app_refill_ms))
+    out.push_str("ms user=")
+    out.push_str(rl_u64_text(limits.buckets.user_capacity))
+    out.push_str("/")
+    out.push_str(rl_u64_text(limits.buckets.user_refill_ms))
+    out.push_str("ms auth=")
+    out.push_str(rl_u64_text(limits.buckets.auth_capacity))
+    out.push_str("/")
+    out.push_str(rl_u64_text(limits.buckets.auth_refill_ms))
+    out.push_str("ms ws_conn=")
+    out.push_str(rl_u64_text(limits.buckets.ws_conn_capacity))
+    out.push_str("/")
+    out.push_str(rl_u64_text(limits.buckets.ws_conn_refill_ms))
+    out.push_str("ms ws_msg=")
+    out.push_str(rl_u64_text(limits.buckets.ws_msg_capacity))
+    out.push_str("/")
+    out.push_str(rl_u64_text(limits.buckets.ws_msg_refill_ms))
+    out.push_str("ms")
+    out.to_str() ?? ""
+}
+
+pub fn RateLimiter.new() -> RateLimiter {
+    RateLimiter { buckets: Map.new(), order: [], head: 0 }
+}
+
+pub fn RateLimiter.len(limiter: RateLimiter) -> u64 {
+    limiter.buckets.len()
+}
+
+priv fn rl_scope_spec(limits: ServerLimits, scope: str) -> (u64, u64) {
+    let b = limits.buckets
+    if scope == "ip" { (b.ip_capacity, b.ip_refill_ms) }
+    else if scope == "app" { (b.app_capacity, b.app_refill_ms) }
+    else if scope == "user" { (b.user_capacity, b.user_refill_ms) }
+    else if scope == "auth" { (b.auth_capacity, b.auth_refill_ms) }
+    else if scope == "ws-conn" { (b.ws_conn_capacity, b.ws_conn_refill_ms) }
+    else if scope == "ws-msg" { (b.ws_msg_capacity, b.ws_msg_refill_ms) }
+    else { (limits.buckets.ip_capacity, limits.buckets.ip_refill_ms) }
+}
+
+priv fn rl_compact(mut limiter: RateLimiter) {
+    // Rebuild insertion order when the consumed prefix grows large so the
+    // tracking vector stays bounded alongside the bucket map.
+    if limiter.head > 1024 && limiter.head * 2 > limiter.order.len() {
+        limiter.order = limiter.buckets.keys()
+        limiter.head = 0
+    }
+}
+
+priv fn rl_sweep_expired(mut limiter: RateLimiter, ttl_ms: u64, now_ms: i64) {
+    let keys = limiter.buckets.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        match limiter.buckets.get_cloned(key.clone()) {
+            .Some(b) => {
+                if now_ms >= b.seen_ms && (now_ms - b.seen_ms).to_u64() > ttl_ms {
+                    let _ = limiter.buckets.remove(key)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+priv fn rl_evict_one(mut limiter: RateLimiter) {
+    let n = limiter.order.len()
+    while limiter.head < n {
+        let key = limiter.order[limiter.head].clone()
+        limiter.head += 1
+        let removed = limiter.buckets.remove(key)
+        match removed {
+            .Some(_) => {
+                rl_compact(mut limiter)
+                return
+            }
+            .None => {}
+        }
+    }
+    rl_compact(mut limiter)
+}
+
+pub fn RateLimiter.allow(mut limiter: RateLimiter, limits: ServerLimits, scope: str, key: str, cost: u64, now_ms: i64) -> RateDecision {
+    let spec = rl_scope_spec(limits, scope)
+    let capacity = if spec.0 < 1 { 1 } else if spec.0 > 1000000 { 1000000 } else { spec.0 }
+    let refill_ms = if spec.1 < 1 { 1 } else { spec.1 }
+    let cap_scaled = capacity.to_i64() * RATE_SCALE
+    let cost_units = if cost < 1 { 1 } else if cost > capacity { capacity } else { cost }
+    let cost_scaled = cost_units.to_i64() * RATE_SCALE
+    let full_key = "${scope}|${key}"
+    let existing = limiter.buckets.get_cloned(full_key.clone())
+    if existing.is_none() {
+        if limiter.buckets.len() >= limits.max_rate_keys {
+            rl_sweep_expired(mut limiter, limits.rate_key_ttl_ms, now_ms)
+        }
+        while limiter.buckets.len() >= limits.max_rate_keys {
+            let before = limiter.buckets.len()
+            rl_evict_one(mut limiter)
+            if limiter.buckets.len() >= before {
+                // No order entries left to evict; drop an arbitrary key so
+                // the bound still holds.
+                let keys = limiter.buckets.keys()
+                if keys.len() > 0 {
+                    let _ = limiter.buckets.remove(keys[0].clone())
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let initial = match existing {
+        .Some(b) => b,
+        .None => Bucket { tokens: cap_scaled, last_ms: now_ms, seen_ms: now_ms },
+    }
+    let elapsed_raw = if now_ms > initial.last_ms { now_ms - initial.last_ms } else { 0 }
+    let elapsed = if elapsed_raw > refill_ms.to_i64() { refill_ms.to_i64() } else { elapsed_raw }
+    let gain = elapsed * cap_scaled / refill_ms.to_i64()
+    let tokens = initial.tokens + gain
+    if tokens > cap_scaled { tokens = cap_scaled }
+    let decision = if tokens >= cost_scaled {
+        RateDecision {
+            allowed: true,
+            retry_after_ms: 0,
+            remaining: ((tokens - cost_scaled) / RATE_SCALE).to_u64(),
+            limit: capacity,
+        }
+    } else {
+        let deficit = cost_scaled - tokens
+        let per_ms = cap_scaled / refill_ms.to_i64()
+        let wait_ms: i64 = if per_ms > 0 { (deficit + per_ms - 1) / per_ms } else { refill_ms.to_i64() }
+        if wait_ms < 1 { wait_ms = 1 }
+        RateDecision {
+            allowed: false,
+            retry_after_ms: wait_ms.to_u64(),
+            remaining: 0,
+            limit: capacity,
+        }
+    }
+    let next_tokens = if decision.allowed { tokens - cost_scaled } else { tokens }
+    let bucket = Bucket { tokens: next_tokens, last_ms: now_ms, seen_ms: now_ms }
+    if existing.is_none() {
+        limiter.buckets.insert(full_key.clone(), bucket)
+        limiter.order.push(full_key)
+        rl_compact(mut limiter)
+    } else {
+        limiter.buckets.insert(full_key, bucket)
+    }
+    decision
+}
+
+pub fn retry_after_seconds(retry_after_ms: u64) -> u64 {
+    if retry_after_ms == 0 { return 1 }
+    let s = (retry_after_ms + 999) / 1000
+    if s < 1 { 1 } else { s }
+}
+
+pub fn connection_allowed(active: u64, limits: ServerLimits) -> bool {
+    active < limits.max_connections
+}
+
+priv fn rl_u64_text(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+// Per-connection limiter bookkeeping threaded through the poll loop.
+pub struct LimitState {
+    pub limits: ServerLimits,
+    pub limiter: RateLimiter,
+}
+
+pub fn LimitState.new(limits: ServerLimits) -> LimitState {
+    LimitState { limits: limits.clone(), limiter: RateLimiter.new() }
+}
+
+pub fn LimitState.allow(mut state: LimitState, scope: str, key: str, cost: u64, now_ms: i64) -> RateDecision {
+    RateLimiter.allow(mut state.limiter, state.limits, scope, key, cost, now_ms)
+}
+
+// Stable 429 body shared by HTTP responses and WebSocket rate-limit errors.
+pub fn rate_limit_json(retry_after_ms: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"error\",\"message\":\"rate limited\",\"code\":\"RATE_LIMITED\",\"retry-after-ms\":")
+    out.push_u64(retry_after_ms)
+    out.push_str("}")
+    out.to_str() ?? "{\"op\":\"error\",\"message\":\"rate limited\"}"
+}
+
+// Readiness body; ready=false carries a fixed non-sensitive reason.
+pub fn ready_json(ready: bool, reason: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ready\":")
+    out.push_str(if ready { "true" } else { "false" })
+    if !ready && reason.len() > 0 {
+        out.push_str(",\"reason\":")
+        out.push_str(std.json.encode(std.json.Value.Str(reason.clone())))
+    }
+    out.push_str("}")
+    out.to_str() ?? "{\"ready\":false}"
+}
+
+pub const WS_CLOSE_PAYLOAD: [u8; 2] = [17, 74]
