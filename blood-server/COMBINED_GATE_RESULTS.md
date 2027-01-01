@@ -16,7 +16,7 @@ in `LOAD_EVIDENCE.md`; this file holds combined-head and cross-client evidence.
 | #25 | `1a5d47ef` | `feat/blood-scaling` | `scripts/test.sh` full | pass 120/120, integration + TLS + restart ok (independent) | `instant_blood_scaling_test`/`_mig_test` (dropped + recreated), 8913 |
 | #26 | `41b80367` | `feat/blood-streams` | `scripts/test.sh` full | pass 127/127, integration + restart ok (independent; first run had 1 unrelated pre-existing flake passing in isolation); re-review in flight | `instant_blood_streams_test`/`_mig_test` (dropped + recreated), 8916 |
 | #27 | `43c9379c` | `feat/blood-dash-authz` | `scripts/test.sh` full | pass 118/118, integration + restart ok (independent) | `instant_blood_dashauthz_test`/`_mig_test` (dropped + recreated), 8915 |
-| #24 | `1a93fcb4` | `feat/blood-rate-limit` | `scripts/test.sh` full | pass 129/129, live + restart integration ok (independent); re-review in flight | `instant_blood_rate_limit_test`/`_mig_test` (dropped + recreated), 8917 |
+| #24 | `1a93fcb4` | `feat/blood-rate-limit` | `scripts/test.sh` full | pass 129/129, live + restart integration ok (independent); re-review APPROVE (0 blockers) | `instant_blood_rate_limit_test`/`_mig_test` (dropped + recreated), 8917 |
 
 #13 `0032b9e8` is not the final fix head: remaining bounded admin body cap,
 non-empty POST `/admin/schema`, and stock admin tx step translation are in
@@ -118,8 +118,14 @@ reconnect (new backend pid regression) or `None` -> 503. Owner reports
 8917. Independent exact-head gate passed **129/129**, exit 0, on fresh
 dropped/recreated DBs (`instant_blood_rate_limit_test`/`_mig_test`, port 8917),
 startup limits line present, live + restart integration green; evidence comment
-posted on PR #24; independent re-review delegate `62c7e5ad` pinned to `1a93fcb4`
-launched.
+posted on PR #24; independent re-review delegate `62c7e5ad` returned
+**APPROVE** at `1a93fcb4` (0 blockers; all four blockers verified fixed —
+identity buckets enforced at WS message seam with 4429 close on retry, unknown
+peer no-op not forgeable, malformed/negative Content-Length → 400 JSON and
+pre-parse head cap + 64 KiB → 413, Storage.ping reconnect with new-pid
+regression; 5 files vs main; rate_keys cap with TTL + FIFO eviction). Verdict
+comment posted on PR #24. Non-blocking nits: 413 body is text/plain vs JSON
+400/429; no direct unit tests for the two new seam helpers.
 
 #25 stack-base reconciliation (2026-01-01): PR #25 base retargeted from `main`
 to `feat/blood-tls` because `feat/blood-scaling` head includes the #16 TLS
