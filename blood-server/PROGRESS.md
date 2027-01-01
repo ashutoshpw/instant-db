@@ -469,6 +469,14 @@ limit, and upload staging under `TMPDIR`.
   upstream-migrated test databases using environment overrides. Main's baseline
   is 54/54 tests plus live and restart integration against a fresh database.
 
+### Auth slice 1 — magic-code email seam, redaction, consume parity (done, `feat/blood-auth-lifecycle`)
+
+- `auth.blood` adds the injectable `MagicCodeMail` email-delivery service (specs/auth.md §2): production default `MagicCodeMail.LogOnly` (no network I/O, redacted notice, failed send), deterministic in-memory `MagicCodeMail.Memory` fake with `MagicCodeMail.MemoryControl` for tests. `send_magic_code` renders the upstream default email (explicit default sender constants, app title, friendly expiry from `MAGIC_CODE_EXPIRY_MINUTES`) and delivers through the service.
+- `/admin/send_magic_code` now creates + delivers and returns the upstream runtime send shape `{"sent":true}` — deliberately deviating from upstream admin `{:code code}` so codes never leave the server over HTTP; failures keep the stored code and return a static 500. `/admin/magic_code` keeps upstream admin parity (`{"code": ...}`).
+- `consume_magic_code` fixed to upstream delete-on-attempt order (previously the expiry filter sat inside the match, so expired codes were never deleted); expired codes are rejected and consumed in one statement, wrong codes/emails burn nothing.
+- Tests (`auth_tests.blood`): send→fake→verify round trip with response/Log redaction assertions, wrong-email and cross-app attempts burning nothing, expired-code rejection/consumption, hash-only at rest, and pure layer determinism/redaction tests.
+- Not implemented (blocked): per-`(app-id,email)` send/verify throttling needs the rate-limit integration prerequisite (`1a93fcb4`, #24); runtime `/runtime/auth/*` route parity, guest signup, and OAuth remain pending.
+
 ## Queued follow-up pieces
 
 - [x] **Lookup-ref transactions** (done: PR #8 merged at `2fa81c23`; spec `blood-server/specs/lookup-ref-tx.md`) — queued after PR #6 merges because both touch
