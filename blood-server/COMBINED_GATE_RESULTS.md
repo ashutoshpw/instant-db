@@ -14,7 +14,9 @@ in `LOAD_EVIDENCE.md`; this file holds combined-head and cross-client evidence.
 | #14 | `542a8086` | `feat/blood-file-storage` | focused file + live 413 check | pass 5/5 focused; live `PUT` over-cap CL → 413 | `instant_blood_storage_gate`/`_mig`, 8923 |
 | #14 | `1fd7a330` | `feat/blood-file-storage` | `scripts/test.sh` full | pass 122/122, integration + restart ok (owner + independent) | `instant_blood_gate14`/`_mig` (dropped + recreated), 8923 |
 | #25 | `1a5d47ef` | `feat/blood-scaling` | `scripts/test.sh` full | pass 120/120, integration + TLS + restart ok (independent) | `instant_blood_scaling_test`/`_mig_test` (dropped + recreated), 8913 |
-| #26 | `ff6a169a` | `feat/blood-streams` | `scripts/test.sh` full | pass 126/126, integration + restart ok (independent) | `instant_blood_streams_test`/`_mig_test` (dropped + recreated), 8916 |
+| #26 | `ff6a169a` | `feat/blood-streams` | `scripts/test.sh` full | pass 126/126, integration + restart ok (independent); review REQUEST_CHANGES (1 blocker, fix in flight) | `instant_blood_streams_test`/`_mig_test` (dropped + recreated), 8916 |
+| #27 | `43c9379c` | `feat/blood-dash-authz` | `scripts/test.sh` full | pass 118/118, integration + restart ok (independent) | `instant_blood_dashauthz_test`/`_mig_test` (dropped + recreated), 8915 |
+| #24 | `1a93fcb4` | `feat/blood-rate-limit` | `scripts/test.sh` full | pass 129/129, live + restart integration ok (owner); independent gate pending | `instant_blood_rate_limit_test`/`_mig_test`, 8917 |
 
 #13 `0032b9e8` is not the final fix head: remaining bounded admin body cap,
 non-empty POST `/admin/schema`, and stock admin tx step translation are in
@@ -66,7 +68,49 @@ server disconnect cleanup and periodic file persistence (`server.blood`), and a
 terminal delivery is sent exactly once. Independent exact-head full gate passed
 126/126, exit 0, on fresh dropped/recreated DBs (`instant_blood_streams_test`/
 `_mig_test`, port 8916); integration and restart blocks green. Evidence comment
-posted on PR #26; exact-head review delegate pinned to `ff6a169a` launched.
+posted on PR #26; exact-head review delegate `40b14891` returned
+**REQUEST_CHANGES** at `ff6a169a` with 1 blocker: `streams.blood:794-813`
+marks a reader `finished` on any batch carrying done/abort while `reader_batch`
+caps windows at 16 chunks, so a >16-chunk backlog at done time drops chunks
+17..N (untested; wire test used 3 chunks). Fix (mark finished only when the
+window is drained) + >16-chunk wire regression requested from owner `9a3e0ece`
+(run ordinal 3); corrected head + re-gate (8916) + re-review to follow.
+
+#27 dash-authz lane (2026-01-01): `43c9379c` on `feat/blood-dash-authz` adds
+`authz.blood` (+369: pure dashboard authz decision core — token kinds, role
+model owner/admin/collaborator/none, `resolve_app_role` grounded in
+`apps.creator_id`, contract s4 matrix decisions, scope gates, admin-token
+binding with `admin-token-mismatch` envelope) and `authz_tests.blood` (+272:
+pure matrix test + focused `@tag("postgres")` test). New files only; diff vs
+main is exactly the two files. Independent exact-head full gate passed 118/118,
+exit 0, on fresh dropped/recreated DBs (`instant_blood_dashauthz_test`/
+`_mig_test`, port 8915); integration + restart green. PR #27 opened + linked;
+evidence comment posted; exact-head review delegate `3ad24865` launched. Scope
+stays the assigned core slice; dashboard/superadmin routes and stock auth
+wiring remain outstanding.
+
+#24 ops lane (2026-01-01): corrected head `1a93fcb4` (parent `80df8065`) on
+`feat/blood-rate-limit` addresses the four request-changes blockers: identity
+buckets (`app`/`user` on WS ops, `auth` on `init`) wired at the WS message
+seam, `peer_ip == "unknown"` no-op for ip/ws-conn/ws-msg with real peers still
+limited, malformed/negative `Content-Length` -> 400 JSON and pre-parse head
+accumulation bounded at body limit + 64 KiB -> 413, and `Storage.ping`
+reconnect (new backend pid regression) or `None` -> 503. Owner reports
+`blood check` ok, focused reconnect test 1/1, full gate 129/129 exit 0 on port
+8917. Independent gate at exact head in flight; re-review pinned to corrected
+head follows.
+
+#25 stack-base reconciliation (2026-01-01): PR #25 base retargeted from `main`
+to `feat/blood-tls` because `feat/blood-scaling` head includes the #16 TLS
+commits (diff main..scaling = 12 files; diff TLS..scaling = exactly
+`scaling.blood`, `scaling_tests.blood`, `specs/phase3-scaling.md`). PR
+retitled/described as a **tested module slice (wiring pending)** — no
+production caller, no reconnect, no two-running-server proof yet. Explicit
+owner for live wiring + recovery + two-server gate assigned: new delegate
+`21d9cff5` on `feat/blood-scaling` (port 8913), scope = spec lines 136-186
+(live emit/drain in `server.blood`, reconnect with capped backoff,
+`integration/scaling.mjs` spawning two binaries on one Postgres DB). PR #25
+must not merge to `main` ahead of PR #16.
 
 ## Stock-client pre-check (2026-01-01, informational)
 
