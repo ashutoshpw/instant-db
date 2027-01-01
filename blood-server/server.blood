@@ -498,7 +498,7 @@ priv fn http_head_split(bytes: [u8]) -> Option<u64> {
 // PUT /storage/upload framing: the body is exactly Content-Length bytes after
 // the head. Short bodies keep buffering; oversized ones are rejected with 413
 // before more bytes are read, mirroring the max request body cap.
-priv fn handle_storage_upload(mut conns: Vec<Conn>, idx: u64, head: str, split: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn handle_storage_upload(mut conns: Vec<Conn>, idx: u64, head: str, split: u64, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let bytes = conns[idx].inbuf.view_of()
     let body_start = split + 4
     let content_length: u64 = match parse_content_length(head) {
@@ -573,7 +573,7 @@ priv fn handle_storage_download(mut conns: Vec<Conn>, idx: u64, head: str, targe
 // one of the path sources), so only wait for bytes when a valid
 // Content-Length is declared; oversized bodies are rejected with 413 before
 // more bytes are read.
-priv fn handle_storage_delete(mut conns: Vec<Conn>, idx: u64, head: str, split: u64, target: str, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn handle_storage_delete(mut conns: Vec<Conn>, idx: u64, head: str, split: u64, target: str, mut storage: Option<Storage>, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let bytes = conns[idx].inbuf.view_of()
     let body_start = split + 4
     let content_length: u64 = match parse_content_length(head) {
