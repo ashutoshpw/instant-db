@@ -85,6 +85,58 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
         try { Option.Some(Storage.open(StorageConfig { url })?) } catch { e => { std.sys.Stdio.write_err_bytes("unable to open Blood Postgres storage: ${std.text.show(e)}\n")?; std.os.exit(1); return } }
     }
     defer close_storage(move storage)
+    // Cross-process refresh fan-out (spec phase3-scaling): opt-in via
+    // INSTANT_BLOOD_PG_NOTIFY_CHANNEL. Unset/empty keeps byte-identical
+    // single-node behavior (R1): no listener conn, no NOTIFY, no output. An
+    // in-memory process cannot join fan-out (fails fast); the channel must be
+    // a plain identifier; the dedicated LISTEN conn opens before the loop in
+    // the storage-open failure style. Once running, a lost conn is non-fatal:
+    // scaling_notify_tick reconnects with capped backoff (R8).
+    let channel_env = std.sys.Env.var("INSTANT_BLOOD_PG_NOTIFY_CHANNEL")
+    let channel_configured = match channel_env {
+        .Some(ch) => ch.len() > 0,
+        .None => false,
+    }
+    if channel_configured && in_memory {
+        std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_PG_NOTIFY_CHANNEL requires Postgres storage (unset INSTANT_BLOOD_IN_MEMORY)\n")?
+        std.os.exit(1)
+        return
+    }
+    let scaling_env = scaling_resolve_env(channel_env, std.sys.Env.var("INSTANT_BLOOD_PROCESS_ID"), in_memory)?
+    let notify_url: str = match db_url {
+        .Some(u) => u,
+        .None => "".clone(),
+    }
+    let notify: Option<NotifyConn> = Option.None<NotifyConn>
+    match scaling_env {
+        .Some(env) => {
+            let ch = match env.channel {
+                .Some(c) => c,
+                .None => "".clone(),
+            }
+            if !scaling_channel_valid(ch.clone()) {
+                std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_PG_NOTIFY_CHANNEL must be a plain identifier (letters, digits, _ or $; max 63 bytes)\n")?
+                std.os.exit(1)
+                return
+            }
+            let opened: Result<NotifyConn, pg.Error> = try {
+                .Ok(NotifyConn.open(notify_url.clone(), ch.clone())?)
+            } catch { err => .Err(err) }
+            match move opened {
+                .Err(err) => {
+                    std.sys.Stdio.write_err_bytes("unable to open Blood notify listener: ${std.text.show(err)}\n")?
+                    std.os.exit(1)
+                    return
+                }
+                .Ok(nc) => { notify = Option.Some(nc) }
+            }
+            std.sys.Stdio.write_out("instant-blood notify channel ${ch} process ${env.process_id}\n")?
+        }
+        .None => {}
+    }
+    defer scaling_notify_close(move notify)
+    let notify_backoff_ms: u64 = SCALING_BACKOFF_INITIAL_MS
+    let notify_next_retry_ms: u64 = 0
     let listener = http.listen_on(http.ANY_ADDR, port)?
     defer std.os.close_quiet(move listener)
     std.os.set_nonblocking(listener)?
@@ -123,13 +175,17 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
             } else if ev.token.raw == TLS_LISTEN_TOKEN {
                 tls_accept_event(mut poller, tls_listener, tls_server, mut conns, mut sides, mut next_token)?
             } else {
-                handle_conn_event(mut poller, mut store, mut conns, mut sides, ev, mut storage)?
+                handle_conn_event(mut poller, mut store, mut conns, mut sides, ev, mut storage, mut notify, scaling_env)?
             }
             ei += 1
         }
         // Deadline sweep (R4): the loop wakes at least every 250 ms, so re-driving
         // pending handshakes enforces the 10 s timeout without socket activity.
-        tls_sweep(mut store, mut conns, mut sides, mut storage)?
+        tls_sweep(mut store, mut conns, mut sides, mut storage, mut notify, scaling_env)?
+        // Cross-process refresh sweep (spec phase3-scaling R4-R6, R8): bounded
+        // non-blocking drain beside tls_sweep; self/invalid drops; reload +
+        // replay for cross-origin refreshes; reconnect with capped backoff.
+        scaling_notify_tick(mut notify, scaling_env, notify_url.clone(), mut notify_backoff_ms, mut notify_next_retry_ms, mut store, mut conns, mut storage)?
         flush_and_reap(mut poller, mut store, mut conns, mut sides)?
     }
 }
@@ -385,15 +441,15 @@ priv fn tls_seed32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno }
     seed
 }
 
-priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, ev: std.sys.PollEvent, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, ev: std.sys.PollEvent, mut storage: Option<Storage>, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let idx = find_conn(conns, ev.token.raw)
     if idx >= conns.len() { return }
     if conns[idx].tls {
-        tls_ready(mut poller, mut store, mut conns, mut sides, idx, ev.readable || ev.hangup || ev.error, ev.writable, mut storage)?
+        tls_ready(mut poller, mut store, mut conns, mut sides, idx, ev.readable || ev.hangup || ev.error, ev.writable, mut storage, mut notify, scaling_env)?
         return
     }
     if ev.readable || ev.hangup || ev.error {
-        read_conn(mut store, mut conns, idx, mut storage)?
+        read_conn(mut store, mut conns, idx, mut storage, mut notify, scaling_env)?
     }
     if ev.writable {
         write_conn(mut conns, idx)?
@@ -404,7 +460,7 @@ priv fn handle_conn_event(mut poller: std.sys.Poller, mut store: Store, mut conn
 /// handshake until established (R4), pulls decrypted plaintext into the conn's
 /// inbuf for the shared HTTP/WS path (R3), flushes pending ciphertext, and
 /// tears down on any failure with no HTTP response.
-priv fn tls_ready(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64, readable: bool, writable: bool, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn tls_ready(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64, readable: bool, writable: bool, mut storage: Option<Storage>, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     if conns[idx].closed { return }
     let side = std.mem.replace(mut sides[idx], TlsSide.Off)
     match side {
@@ -435,7 +491,7 @@ priv fn tls_ready(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<C
                     // the Stream (Stream.alpn); HTTP/1.1 semantics hold (R5).
                     tls_put_side(mut sides, idx, TlsSide.Open { stream })
                     tls_pull_plaintext(mut conns, mut sides, idx)?
-                    tls_process_plaintext(mut store, mut conns, mut sides, idx, mut storage)?
+                    tls_process_plaintext(mut store, mut conns, mut sides, idx, mut storage, mut notify, scaling_env)?
                 }
             }
         }
@@ -443,7 +499,7 @@ priv fn tls_ready(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<C
             tls_put_side(mut sides, idx, TlsSide.Open { stream })
             if readable {
                 tls_pull_plaintext(mut conns, mut sides, idx)?
-                tls_process_plaintext(mut store, mut conns, mut sides, idx, mut storage)?
+                tls_process_plaintext(mut store, mut conns, mut sides, idx, mut storage, mut notify, scaling_env)?
             }
             if writable && !conns[idx].closed {
                 tls_flush_stream(mut conns, mut sides, idx)?
@@ -454,7 +510,7 @@ priv fn tls_ready(mut poller: std.sys.Poller, mut store: Store, mut conns: Vec<C
 
 /// Shared tail of the TLS read path: hand decrypted bytes to the same HTTP/WS
 /// handling the plain path uses (R3 — same routing, limits, WS upgrade).
-priv fn tls_process_plaintext(mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn tls_process_plaintext(mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, idx: u64, mut storage: Option<Storage>, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     if conns[idx].closed {
         return
     }
@@ -462,7 +518,7 @@ priv fn tls_process_plaintext(mut store: Store, mut conns: Vec<Conn>, mut sides:
         try_http(mut conns, idx)?
     }
     if conns[idx].upgraded && !conns[idx].closed {
-        drain_ws(mut store, mut conns, idx, mut storage)?
+        drain_ws(mut store, mut conns, idx, mut storage, mut notify, scaling_env)?
     }
     // R6: a peer half-close reaps like a plain-conn EOF once anything the
     // close_notify delivered has been answered.
@@ -602,7 +658,7 @@ priv fn tls_teardown_stream(move stream: tls.io.Stream) needs { std.sys.Net } {
 /// Deadline sweep: re-drive every pending handshake so the 10 s timeout fires
 /// even with no socket events (R4), and finish any handshake that completed
 /// here by pulling and processing what its final read already decrypted.
-priv fn tls_sweep(mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, mut storage: Option<Storage>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn tls_sweep(mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide>, mut storage: Option<Storage>, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let i: u64 = 0
     while i < conns.len() {
         if !conns[i].tls { i += 1; continue }
@@ -631,7 +687,7 @@ priv fn tls_sweep(mut store: Store, mut conns: Vec<Conn>, mut sides: Vec<TlsSide
                         // (R3/R4).
                         tls_put_side(mut sides, i, TlsSide.Open { stream })
                         tls_pull_plaintext(mut conns, mut sides, i)?
-                        tls_process_plaintext(mut store, mut conns, mut sides, i, mut storage)?
+                        tls_process_plaintext(mut store, mut conns, mut sides, i, mut storage, mut notify, scaling_env)?
                     }
                 }
             }
@@ -653,7 +709,7 @@ priv fn find_conn(conns: Vec<Conn>, token: u64) -> u64 {
     conns.len()
 }
 
-priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let fd = std.os.from_raw(conns[idx].raw)
     let n = try {
         std.sys.Net.recv(fd, mut conns[idx].inbuf)?
@@ -674,7 +730,7 @@ priv fn read_conn(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage:
         try_http(mut conns, idx)?
     }
     if conns[idx].upgraded {
-        drain_ws(mut store, mut conns, idx, mut storage)?
+        drain_ws(mut store, mut conns, idx, mut storage, mut notify, scaling_env)?
     }
 }
 
@@ -733,7 +789,7 @@ priv fn try_http(mut conns: Vec<Conn>, idx: u64) needs { std.sys.Clock } fails {
     conns[idx].closed = true
 }
 
-priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: Option<Storage>, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     loop {
         let decoded = http.ws_decode_frame(conns[idx].inbuf.view_of(), 8 * 1024 * 1024)
         match decoded {
@@ -758,7 +814,7 @@ priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: 
     }
 }
 
-priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: http.WsFrame, mut storage: Option<Storage>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: http.WsFrame, mut storage: Option<Storage>, mut notify: Option<NotifyConn>, scaling_env: Option<ScalingEnv>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     if frame.opcode == http.WS_OPCODE_CLOSE {
         let encoded = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None<[u8; 4]>)
         conns[idx].outbuf.push_bytes(encoded.view_of())
@@ -785,7 +841,12 @@ priv fn handle_frame(mut store: Store, mut conns: Vec<Conn>, idx: u64, frame: ht
         pi += 1
     }
     match result.refresh_app {
-        .Some(app_id) => broadcast_refresh(store, mut conns, app_id, idx)
+        .Some(app_id) => {
+            // In-process fan-out first; the cross-process NOTIFY (R2) is
+            // best-effort afterwards and can never delay the queued replies.
+            broadcast_refresh(store, mut conns, app_id.clone(), idx)
+            scaling_notify_emit(mut notify, scaling_env, app_id)
+        }
         .None => {}
     }
 }

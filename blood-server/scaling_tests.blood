@@ -194,9 +194,10 @@ test "postgres notify fan-out delivers cross-process refresh and suppresses self
 
         // B polls its own listener on the second connection until the frame lands.
         let got: Vec<str> = []
+        let drain_alive = true
         let tries: u64 = 0
         while tries < 150 {
-            got = NotifyConn.drain(mut nc_b, 16)
+            got = NotifyConn.drain(mut nc_b, 16, mut drain_alive)
             if got.len() > 0 { tries = 9999 } else {
                 std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
                 tries += 1
@@ -210,7 +211,8 @@ test "postgres notify fan-out delivers cross-process refresh and suppresses self
         assert delivered
 
         // A's own listener sees the raw frame but parsing suppresses self origin.
-        let self_got = NotifyConn.drain(mut nc_a, 16)
+        let self_alive = true
+        let self_got = NotifyConn.drain(mut nc_a, 16, mut self_alive)
         if self_got.len() > 0 {
             assert scal_is_some_str(scaling_parse_payload(self_got[0].clone(), origin_a.clone())) == false
         }
@@ -250,5 +252,138 @@ fn scal_is_some_env(opt: Option<ScalingEnv>) -> bool {
     match opt {
         .Some(_) => true,
         .None => false,
+    }
+}
+
+/// Focused live-path test (spec phase3-scaling, slice 2): a storage-backed
+/// commit emits through the real `scaling_notify_emit` hook, the receiver's
+/// `scaling_notify_tick` opens/LISTENs, drains, suppresses self-echo (R4),
+/// reloads the app from storage and replays the COMMITTED data to only that
+/// app's conns (R5/R6), and a force-closed listener recovers with re-LISTEN
+/// (R8). Ordering-only assertions; never tx-id adjacency.
+@tag("postgres")
+test "postgres notify tick live path emits reloads replays and reconnects" {
+    provide { std.sys.Host } {
+        let opt = Option.Some(scal_open_storage()?)
+        defer scal_close_opt(move opt)
+        let aid = scal_new_uuid()?
+        defer scal_cleanup_app(mut opt, aid.clone())?
+
+        scal_create_app(mut opt, aid.clone())?
+
+        let origin_a = scaling_random_process_id()?
+        let origin_b = scaling_random_process_id()?
+        let channel = "scal_live_${origin_a}"
+        let url = scal_database_url()
+        let env_a = Option.Some(ScalingEnv { channel: Option.Some(channel.clone()), process_id: origin_a.clone() })
+        let env_b = Option.Some(ScalingEnv { channel: Option.Some(channel.clone()), process_id: origin_b.clone() })
+
+        // Emitter conn opened directly; the receiver starts DOWN and is brought
+        // up by the tick's reconnect path (open + LISTEN on success).
+        let nc_a0 = NotifyConn.open(url.clone(), channel.clone())?
+        let notify_a: Option<NotifyConn> = Option.Some(nc_a0)
+        defer scaling_notify_close(move notify_a)
+        let notify_b: Option<NotifyConn> = Option.None<NotifyConn>
+        defer scaling_notify_close(move notify_b)
+        let backoff_b: u64 = SCALING_BACKOFF_INITIAL_MS
+        let next_retry_b: u64 = 0
+
+        // B caches its session BEFORE the commit, so its view is stale; two
+        // upgraded conns: one on the refreshed app, one on another app (R6).
+        let store_b = Store.new()
+        let sess_b = Session.new("scal-live-b")
+        let init_b = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"lb1\"}"
+        let _ = handle_message_with_storage(mut store_b, mut sess_b, init_b, 1, mut opt)
+        handle_message_with_storage(mut store_b, mut sess_b, "{\"op\":\"add-query\",\"client-event-id\":\"lb2\",\"q\":{\"goals\":{}}}", 2, mut opt)
+        let other_app = scal_new_uuid()?
+        let conns_b: Vec<Conn> = [
+            scal_conn_for(sess_b.clone(), 1),
+            scal_conn_for(Session { id: "scal-live-other".clone(), app_id: other_app.clone(), inited: true, queries: [], user: Option.None<User>, admin: false }, 2),
+        ]
+
+        // Bring B's listener up BEFORE the commit (in production the listener
+        // always LISTENs before traffic); NOTIFY is only seen while listening.
+        scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut opt)?
+
+        // A commits through storage and emits via the real hook (R2).
+        let store_a = Store.new()
+        let sess_a = Session.new("scal-live-a")
+        let init_a = "{\"op\":\"init\",\"app-id\":\"${aid}\",\"client-event-id\":\"la1\"}"
+        let _ = handle_message_with_storage(mut store_a, mut sess_a, init_a, 3, mut opt)
+        let gid = scal_new_uuid()?
+        let gtitle_id = scal_new_uuid()?
+        let i_id = scal_new_uuid()?
+        let i_title = scal_new_uuid()?
+        let e1 = scal_new_uuid()?
+        let tx = "{\"op\":\"transact\",\"client-event-id\":\"la2\",\"tx-steps\":[[\"add-attr\",{\"id\":\"${gid}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${i_id}\",\"goals\",\"id\"],\"unique?\":true,\"index?\":false}],[\"add-attr\",{\"id\":\"${gtitle_id}\",\"value-type\":\"blob\",\"cardinality\":\"one\",\"forward-identity\":[\"${i_title}\",\"goals\",\"title\"],\"unique?\":false,\"index?\":false}],[\"add-triple\",\"${e1}\",\"${gid}\",\"${e1}\"],[\"add-triple\",\"${e1}\",\"${gtitle_id}\",\"live\"]]}"
+        let res_a = handle_message_with_storage(mut store_a, mut sess_a, tx, 4, mut opt)
+        assert res_a.replies[0].contains("transact-ok")
+        let a_refreshed = match res_a.refresh_app {
+            .Some(a) => a == aid,
+            .None => false,
+        }
+        assert a_refreshed
+        scaling_notify_emit(mut notify_a, env_a.clone(), aid.clone())
+
+        // B's tick reconnects, drains, drops nothing here, reloads the app from
+        // storage and replays refresh-ok carrying the committed "live" triple.
+        let outbuf_has_live = false
+        let tries: u64 = 0
+        while tries < 150 {
+            scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut opt)?
+            if scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("refresh-ok"))
+                && scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("live")) {
+                outbuf_has_live = true
+                tries = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries += 1
+            }
+        }
+        assert outbuf_has_live
+        assert conns_b[1].outbuf.len() == 0
+
+        // Self-echo (R4): B emits with its own origin; the next tick drops it
+        // silently — no extra replay on either conn.
+        let before_self = conns_b[0].outbuf.len()
+        scaling_notify_emit(mut notify_b, env_b.clone(), aid.clone())
+        scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut opt)?
+        assert conns_b[0].outbuf.len() == before_self
+        assert conns_b[1].outbuf.len() == 0
+
+        // Recovery (R8): close B's listener conn outright; the tick must reopen
+        // it with re-LISTEN and deliver a fresh committed refresh.
+        let taken = std.mem.replace(mut notify_b, Option.None<NotifyConn>)
+        match move taken {
+            .None => {}
+            .Some(nc) => NotifyConn.close(move nc),
+        }
+        next_retry_b = 0
+        // Reopen + re-LISTEN immediately so the next commit is seen while
+        // listening (the forced close orphaned the previous conn).
+        scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut opt)?
+        let e2 = scal_new_uuid()?
+        let tx2 = "{\"op\":\"transact\",\"client-event-id\":\"la3\",\"tx-steps\":[[\"add-triple\",\"${e2}\",\"${gid}\",\"${e2}\"],[\"add-triple\",\"${e2}\",\"${gtitle_id}\",\"recovered\"]]}"
+        let res_a2 = handle_message_with_storage(mut store_a, mut sess_a, tx2, 5, mut opt)
+        assert res_a2.replies[0].contains("transact-ok")
+        let a2_refreshed = match res_a2.refresh_app {
+            .Some(a) => a == aid,
+            .None => false,
+        }
+        assert a2_refreshed
+        scaling_notify_emit(mut notify_a, env_a.clone(), aid.clone())
+        let outbuf_has_recovered = false
+        let tries2: u64 = 0
+        while tries2 < 150 {
+            scaling_notify_tick(mut notify_b, env_b.clone(), url.clone(), mut backoff_b, mut next_retry_b, mut store_b, mut conns_b, mut opt)?
+            if scal_outbuf_contains(conns_b[0].outbuf.view_of(), std.bytes.of_str("recovered")) {
+                outbuf_has_recovered = true
+                tries2 = 9999
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                tries2 += 1
+            }
+        }
+        assert outbuf_has_recovered
     }
 }

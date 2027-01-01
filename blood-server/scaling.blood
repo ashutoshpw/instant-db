@@ -156,8 +156,11 @@ pub fn NotifyConn.emit(mut nc: NotifyConn, payload: str) -> bool needs { std.sys
     true
 }
 
-/// Drains up to `limit` notifications from the listener; returns payloads.
-pub fn NotifyConn.drain(mut nc: NotifyConn, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll } {
+/// Drains up to `limit` notifications from the listener; returns payloads and
+/// sets `alive` to false when the listener conn errored mid-drain (the caller
+/// closes the conn and reconnects with capped backoff).
+pub fn NotifyConn.drain(mut nc: NotifyConn, limit: u64, mut alive: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll } {
+    alive = true
     let out: Vec<str> = []
     let i: u64 = 0
     while i < limit {
@@ -166,6 +169,7 @@ pub fn NotifyConn.drain(mut nc: NotifyConn, limit: u64) -> Vec<str> needs { std.
         } catch {
             e => {
                 let _ = e
+                alive = false
                 Option.None<pg.Notification>
             }
         }
@@ -210,5 +214,121 @@ pub fn scaling_reload_and_replay(mut store: Store, mut conns: Vec<Conn>, app_id:
             }
         }
         i += 1
+    }
+}
+
+/// Millisecond clock for backoff scheduling (u64 domain; no i64 casts).
+pub fn scaling_now_ms() -> u64 needs { std.sys.Clock } {
+    std.i64.unsigned_abs(std.sys.Clock.wall().ns / 1_000_000)
+}
+
+/// Reconnect budget (R3, R8): first retry after 100 ms, doubling up to a 5 s
+/// cap, so a lost Postgres never wedges the loop nor storms reconnects.
+pub const SCALING_BACKOFF_INITIAL_MS: u64 = 100
+pub const SCALING_BACKOFF_MAX_MS: u64 = 5000
+/// Notifications handled per tick so loop latency stays bounded (R8).
+pub const SCALING_DRAIN_LIMIT: u64 = 64
+
+/// Closes an optional notify conn slot (serve shutdown path, R8).
+pub fn scaling_notify_close(move slot: Option<NotifyConn>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .None => {}
+        .Some(nc) => NotifyConn.close(move nc),
+    }
+}
+
+/// Best-effort emit of the refresh envelope after a committed transact (R2/R3).
+/// Runs after the local reply is queued, so it can never delay or fail the
+/// request: on any failure the emitter conn is discarded and the next tick
+/// reopens it with capped backoff. Payload is identifiers only (R7).
+pub fn scaling_notify_emit(mut notify: Option<NotifyConn>, env: Option<ScalingEnv>, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let e = match env {
+        .None => return,
+        .Some(e) => e,
+    }
+    let payload = match scaling_encode_refresh(app_id, e.process_id.clone()) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let held = std.mem.replace(mut notify, Option.None<NotifyConn>)
+    let nc = match move held {
+        .None => return,
+        .Some(nc) => nc,
+    }
+    if NotifyConn.emit(mut nc, payload) {
+        let old = std.mem.replace(mut notify, Option.Some(move nc))
+        match move old {
+            .None => {}
+            .Some(stale) => NotifyConn.close(move stale),
+        }
+    } else {
+        NotifyConn.close(move nc)
+    }
+}
+
+/// Per-tick listener sweep (R4-R6, R8, R10). Reconnects the listener with
+/// capped backoff when down (re-LISTEN on success, one attempt per backoff
+/// window — no busy spin), then drains up to SCALING_DRAIN_LIMIT notifications
+/// non-blockingly: self-origin and invalid payloads are dropped silently,
+/// cross-origin refreshes reload the app from storage and replay to local
+/// conns exactly like broadcast_refresh. A storage reload failure only skips
+/// that replay (R10); pg errors never escape this function's data path.
+pub fn scaling_notify_tick(mut notify: Option<NotifyConn>, env: Option<ScalingEnv>, url: str, mut backoff_ms: u64, mut next_retry_ms: u64, mut store: Store, mut conns: Vec<Conn>, mut storage: Option<Storage>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let e = match env {
+        .None => return,
+        .Some(e) => e,
+    }
+    let channel = match e.channel {
+        .Some(c) => c,
+        .None => return,
+    }
+    if notify is .None {
+        let now = scaling_now_ms()
+        if now < next_retry_ms { return }
+        let opened: Result<NotifyConn, pg.Error> = try {
+            .Ok(NotifyConn.open(url, channel.clone())?)
+        } catch { err => .Err(err) }
+        match move opened {
+            .Err(_) => {
+                backoff_ms = backoff_ms * 2
+                if backoff_ms > SCALING_BACKOFF_MAX_MS { backoff_ms = SCALING_BACKOFF_MAX_MS }
+                next_retry_ms = now + backoff_ms
+                return
+            }
+            .Ok(nc) => {
+                let old = std.mem.replace(mut notify, Option.Some(move nc))
+                match move old {
+                    .None => {}
+                    .Some(stale) => NotifyConn.close(move stale),
+                }
+                backoff_ms = SCALING_BACKOFF_INITIAL_MS
+                next_retry_ms = 0
+            }
+        }
+    }
+    let held = std.mem.replace(mut notify, Option.None<NotifyConn>)
+    let nc = match move held {
+        .None => return,
+        .Some(nc) => nc,
+    }
+    let alive = true
+    let payloads = NotifyConn.drain(mut nc, SCALING_DRAIN_LIMIT, mut alive)
+    for payload in payloads {
+        match scaling_parse_payload(payload, e.process_id.clone()) {
+            .Some(r) => scaling_reload_and_replay(mut store, mut conns, r.app_id, mut storage)
+            .None => {},
+        }
+    }
+    if alive {
+        let old = std.mem.replace(mut notify, Option.Some(move nc))
+        match move old {
+            .None => {}
+            .Some(stale) => NotifyConn.close(move stale),
+        }
+    } else {
+        NotifyConn.close(move nc)
+        std.sys.Stdio.write_err_bytes("instant-blood notify listener lost; reconnecting with backoff\n")?
+        backoff_ms = SCALING_BACKOFF_INITIAL_MS
+        next_retry_ms = scaling_now_ms() + SCALING_BACKOFF_INITIAL_MS
     }
 }
