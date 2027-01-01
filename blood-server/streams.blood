@@ -1,0 +1,651 @@
+namespace instant_blood
+
+// Bounded, resumable append-log streams. Metadata and chunks are durable via a
+// selectable memory or file backend. Readers hold per-reader cursors rather
+// than copied chunk queues.
+
+pub const STREAM_MAX_CHUNKS: i64 = 4096
+pub const STREAM_MAX_CHUNK_BYTES: i64 = 1048576
+pub const STREAM_MAX_STREAMS: i64 = 4096
+pub const STREAM_READ_MAX_CHUNKS: i64 = 16
+
+pub enum StreamError {
+    MissingStream,
+    InvalidOffset,
+    DuplicateAppend,
+    OutOfOrderAppend,
+    AppendAfterDone,
+    ChunkTooLarge,
+    TooManyChunks,
+    TooManyStreams,
+    WriterConflict,
+    InvalidArgument,
+}
+
+pub fn stream_error_message(e: StreamError) -> str {
+    match e {
+        StreamError.MissingStream => "stream does not exist",
+        StreamError.InvalidOffset => "offset is invalid for this stream",
+        StreamError.DuplicateAppend => "duplicate append offset",
+        StreamError.OutOfOrderAppend => "append offset is out of order",
+        StreamError.AppendAfterDone => "stream is already done or aborted",
+        StreamError.ChunkTooLarge => "stream chunk is too large",
+        StreamError.TooManyChunks => "stream chunk limit reached",
+        StreamError.TooManyStreams => "too many streams",
+        StreamError.WriterConflict => "stream already has an active writer",
+        StreamError.InvalidArgument => "invalid stream argument",
+    }
+}
+
+pub struct StreamChunk {
+    pub offset: i64,
+    pub data: str,
+    pub done: bool,
+    pub abort_reason: str,
+    pub has_abort_reason: bool,
+}
+
+pub struct StreamMeta {
+    pub stream_id: str,
+    pub app_id: str,
+    pub client_id: str,
+    pub reconnect_token: str,
+    pub rule_params: str,
+    pub writer_session: str,
+    pub chunks: Vec<StreamChunk>,
+    pub total_offset: i64,
+    pub done: bool,
+    pub abort_reason: str,
+    pub has_abort_reason: bool,
+}
+
+pub struct StreamReader {
+    pub reader_id: str,
+    pub stream_id: str,
+    pub session_id: str,
+    pub cursor: i64,
+    pub event_id: str,
+    pub max_inflight: i64,
+    pub pending: i64,
+}
+
+pub struct StreamStore {
+    pub backend: str,
+    pub path: str,
+    pub streams: Map<str, StreamMeta>,
+    pub by_client: Map<str, str>,
+    pub readers: Map<str, StreamReader>,
+    pub next_reader: i64,
+}
+
+pub struct StreamStart {
+    pub stream_id: str,
+    pub offset: i64,
+    pub resumed: bool,
+}
+
+pub struct StreamReadBatch {
+    pub stream_id: str,
+    pub client_id: str,
+    pub chunks: Vec<StreamChunk>,
+    pub offset: i64,
+    pub done: bool,
+    pub abort_reason: str,
+    pub has_abort_reason: bool,
+}
+
+pub fn StreamStore.new(backend: str, path: str) -> StreamStore {
+    StreamStore {
+        backend: backend.clone(),
+        path: path.clone(),
+        streams: Map.new(),
+        by_client: Map.new(),
+        readers: Map.new(),
+        next_reader: 0,
+    }
+}
+
+fn streams_dir(path: str) -> str needs { std.sys.Env } {
+    if path.len() == 0 {
+        let base = std.sys.Env.var("INSTANT_BLOOD_STREAM_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
+        return std.path.join(base.clone(), "instant-blood-streams")
+    }
+    path.clone()
+}
+
+fn store_file(path: str) -> str {
+    std.path.join(path.clone(), "streams.json")
+}
+
+fn safe_component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x2d || b == 0x5f
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x5f)
+        }
+    }
+    out.to_str() ?? "stream"
+}
+
+fn chunk_file(path: str, stream_id: str, offset: i64) -> str {
+    let dir = std.path.join(path.clone(), safe_component(stream_id))
+    std.path.join(dir, "${offset}.chunk")
+}
+
+fn chunk_meta_json(c: StreamChunk) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"offset\":")
+    out.push_str(std.text.show(c.offset))
+    out.push_str(",\"size\":")
+    out.push_str(std.text.show(c.data.len().to_i64()))
+    out.push_str(",\"done\":")
+    out.push_str(if c.done { "true" } else { "false" })
+    out.push_str(",\"abort-reason\":")
+    if c.has_abort_reason {
+        out.push_str(json_str(c.abort_reason.clone()))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn StreamStore.meta_json(m: StreamMeta) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"stream-id\":")
+    out.push_str(json_str(m.stream_id.clone()))
+    out.push_str(",\"app-id\":")
+    out.push_str(json_str(m.app_id.clone()))
+    out.push_str(",\"client-id\":")
+    out.push_str(json_str(m.client_id.clone()))
+    out.push_str(",\"reconnect-token\":")
+    out.push_str(json_str(m.reconnect_token.clone()))
+    out.push_str(",\"rule-params\":")
+    out.push_str(json_str(m.rule_params.clone()))
+    out.push_str(",\"writer-session\":")
+    out.push_str(json_str(m.writer_session.clone()))
+    out.push_str(",\"total-offset\":")
+    out.push_str(std.text.show(m.total_offset))
+    out.push_str(",\"done\":")
+    out.push_str(if m.done { "true" } else { "false" })
+    out.push_str(",\"abort-reason\":")
+    if m.has_abort_reason {
+        out.push_str(json_str(m.abort_reason.clone()))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"chunks\":[")
+    let i: u64 = 0
+    while i < m.chunks.len() {
+        if i > 0 {
+            out.push_byte(0x2c)
+        }
+        out.push_str(chunk_meta_json(m.chunks[i].clone()))
+        i += 1
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+fn parse_chunk(v: std.json.Value, default_offset: i64) -> StreamChunk {
+    let offset = (json_get(v.clone(), "offset") ?? std.json.Value.Null).as_i64() ?? default_offset
+    let done = json_bool_field(v.clone(), "done", false)
+    let reason_v = json_get(v.clone(), "abort-reason") ?? std.json.Value.Null
+    let abort_reason = reason_v.as_str() ?? ""
+    StreamChunk {
+        offset: offset,
+        data: "",
+        done: done,
+        abort_reason: abort_reason,
+        has_abort_reason: !reason_v.is_null(),
+    }
+}
+
+fn parse_chunks(v: std.json.Value) -> Vec<StreamChunk> {
+    let chunks: Vec<StreamChunk> = []
+    if !v.is_array() {
+        return chunks
+    }
+    let i: u64 = 0
+    while i < v.len() {
+        let item = v.at(i) catch { _ => std.json.Value.Null }
+        chunks.push(parse_chunk(item, i.to_i64()))
+        i += 1
+    }
+    chunks
+}
+
+fn parse_meta(v: std.json.Value) -> StreamMeta {
+    let stream_id = json_str_field(v.clone(), "stream-id") ?? ""
+    let app_id = json_str_field(v.clone(), "app-id") ?? ""
+    let client_id = json_str_field(v.clone(), "client-id") ?? ""
+    let reconnect_token = json_str_field(v.clone(), "reconnect-token") ?? ""
+    let rule_params = json_str_field(v.clone(), "rule-params") ?? ""
+    let writer_session = json_str_field(v.clone(), "writer-session") ?? ""
+    let total_offset = (json_get(v.clone(), "total-offset") ?? std.json.Value.Null).as_i64() ?? 0
+    let done = json_bool_field(v.clone(), "done", false)
+    let reason_v = json_get(v.clone(), "abort-reason") ?? std.json.Value.Null
+    let abort_reason = reason_v.as_str() ?? ""
+    let chunks = parse_chunks(json_get(v, "chunks") ?? std.json.Value.Null)
+    StreamMeta {
+        stream_id: stream_id,
+        app_id: app_id,
+        client_id: client_id,
+        reconnect_token: reconnect_token,
+        rule_params: rule_params,
+        writer_session: writer_session,
+        chunks: chunks,
+        total_offset: total_offset,
+        done: done,
+        abort_reason: abort_reason,
+        has_abort_reason: !reason_v.is_null(),
+    }
+}
+
+pub fn StreamStore.save(s: StreamStore) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = streams_dir(s.path.clone())
+    if s.backend != "file" {
+        return
+    }
+    std.sys.Fs.make_dir_all(dir.clone())?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"streams\":[")
+    let keys = s.streams.keys()
+    let first = true
+    for key in keys {
+        let m = match s.streams.lookup(key) {
+            .Some(found) => found
+            .None => continue
+        }
+        if !first {
+            out.push_byte(0x2c)
+        }
+        first = false
+        out.push_str(StreamStore.meta_json(m.clone()))
+        let cdir = std.path.join(dir.clone(), safe_component(m.stream_id.clone()))
+        std.sys.Fs.make_dir_all(cdir)?
+        let i: u64 = 0
+        while i < m.chunks.len() {
+            let c = m.chunks[i].clone()
+            let p = chunk_file(dir.clone(), m.stream_id.clone(), c.offset)
+            std.sys.Fs.write_atomic(p, std.bytes.of_str(c.data.clone()))?
+            i += 1
+        }
+    }
+    out.push_str("]}")
+    std.sys.Fs.write_atomic(store_file(dir.clone()), std.bytes.of_str(out.to_str() ?? "{}"))?
+}
+
+pub fn StreamStore.load(backend: str, path: str) -> StreamStore needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let s = StreamStore.new(backend.clone(), path)
+    let dir = streams_dir(s.path.clone())
+    let file = store_file(dir.clone())
+    let exists = std.sys.Fs.exists(file.clone()) catch { _ => false }
+    if !exists {
+        return s
+    }
+    let text = std.sys.Fs.read_text(file) catch { _ => "" }
+    let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
+    let list = json_get(parsed, "streams") ?? std.json.Value.Null
+    if !list.is_array() {
+        return s
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        let item = list.at(i) catch { _ => std.json.Value.Null }
+        let meta = parse_meta(item)
+        if s.backend == "file" {
+            let chunks: Vec<StreamChunk> = []
+            let j: u64 = 0
+            while j < meta.chunks.len() {
+                let c = meta.chunks[j].clone()
+                let p = chunk_file(dir.clone(), meta.stream_id.clone(), c.offset)
+                let data = std.sys.Fs.read_text(p) catch { _ => "" }
+                chunks.push(StreamChunk {
+                    offset: c.offset,
+                    data: data,
+                    done: c.done,
+                    abort_reason: c.abort_reason.clone(),
+                    has_abort_reason: c.has_abort_reason,
+                })
+                j += 1
+            }
+            let loaded = StreamMeta {
+                stream_id: meta.stream_id.clone(),
+                app_id: meta.app_id.clone(),
+                client_id: meta.client_id.clone(),
+                reconnect_token: meta.reconnect_token.clone(),
+                rule_params: meta.rule_params.clone(),
+                writer_session: meta.writer_session.clone(),
+                chunks: chunks,
+                total_offset: meta.total_offset,
+                done: meta.done,
+                abort_reason: meta.abort_reason.clone(),
+                has_abort_reason: meta.has_abort_reason,
+            }
+            s.by_client.insert(loaded.client_id.clone(), loaded.stream_id.clone())
+            s.streams.insert(loaded.stream_id.clone(), loaded)
+        } else {
+            s.by_client.insert(meta.client_id.clone(), meta.stream_id.clone())
+            s.streams.insert(meta.stream_id.clone(), meta)
+        }
+        i += 1
+    }
+    s
+}
+
+priv fn stream_scoped_key(app_id: str, id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(app_id.len())
+    out.push_byte(0x3a)
+    out.push_str(app_id)
+    out.push_byte(0x3a)
+    out.push_u64(id.len())
+    out.push_byte(0x3a)
+    out.push_str(id)
+    out.to_str() ?? ""
+}
+
+pub fn StreamStore.start(mut s: StreamStore, app_id: str, client_id: str, reconnect_token: str, rule_params: str, session_id: str) -> StreamStart fails { StreamError } {
+    if app_id.len() == 0 || client_id.len() == 0 {
+        fail .InvalidArgument
+    }
+    let key = stream_scoped_key(app_id.clone(), client_id.clone())
+    match s.by_client.lookup(key.clone()) {
+        .Some(stream_id) => {
+            let meta = match s.streams.lookup(stream_id.clone()) {
+                .Some(found) => found
+                .None => fail .MissingStream
+            }
+            let token_ok = meta.reconnect_token.len() == 0 || reconnect_token.len() == 0 || meta.reconnect_token == reconnect_token
+            if !token_ok {
+                fail .InvalidArgument
+            }
+            if meta.done || meta.has_abort_reason {
+                fail .AppendAfterDone
+            }
+            let updated = StreamMeta {
+                stream_id: meta.stream_id.clone(),
+                app_id: meta.app_id.clone(),
+                client_id: meta.client_id.clone(),
+                reconnect_token: meta.reconnect_token.clone(),
+                rule_params: meta.rule_params.clone(),
+                writer_session: session_id.clone(),
+                chunks: meta.chunks.clone(),
+                total_offset: meta.total_offset,
+                done: meta.done,
+                abort_reason: meta.abort_reason.clone(),
+                has_abort_reason: meta.has_abort_reason,
+            }
+            let offset = updated.total_offset
+            s.streams.insert(stream_id.clone(), updated)
+            StreamStart { stream_id: stream_id, offset: offset, resumed: true }
+        }
+        .None => {
+            if s.streams.len().to_i64() >= STREAM_MAX_STREAMS {
+                fail .TooManyStreams
+            }
+            let stream_id = "st_${s.next_reader}"
+            s.next_reader += 1
+            let meta = StreamMeta {
+                stream_id: stream_id.clone(),
+                app_id: app_id.clone(),
+                client_id: client_id.clone(),
+                reconnect_token: reconnect_token.clone(),
+                rule_params: rule_params.clone(),
+                writer_session: session_id.clone(),
+                chunks: [],
+                total_offset: 0,
+                done: false,
+                abort_reason: "",
+                has_abort_reason: false,
+            }
+            s.by_client.insert(key, stream_id.clone())
+            s.streams.insert(stream_id.clone(), meta)
+            StreamStart { stream_id: stream_id, offset: 0, resumed: false }
+        }
+    }
+}
+
+pub fn StreamStore.append(mut s: StreamStore, app_id: str, stream_id: str, session_id: str, chunks: Vec<StreamChunk>, offset: i64, done: bool, abort_reason: Option<str>) -> StreamMeta fails { StreamError } {
+    let meta = match s.streams.lookup(stream_id.clone()) {
+        .Some(found) => found
+        .None => fail .MissingStream
+    }
+    if meta.app_id != app_id {
+        fail .MissingStream
+    }
+    if meta.has_abort_reason || meta.done {
+        fail .AppendAfterDone
+    }
+    if meta.writer_session.len() > 0 && meta.writer_session != session_id {
+        fail .WriterConflict
+    }
+    if offset < 0 || offset > meta.total_offset {
+        if offset == 0 || offset < meta.total_offset {
+            fail .DuplicateAppend
+        }
+        fail .InvalidOffset
+    }
+    if offset < meta.total_offset || offset == meta.total_offset && chunks.len() == 0 && !done {
+        if offset < meta.total_offset {
+            fail .OutOfOrderAppend
+        }
+    }
+    if meta.total_offset > 0 {
+        let last = meta.chunks[meta.chunks.len() - 1].clone()
+        if offset < 0 {
+            fail .InvalidOffset
+        }
+        if offset < last.offset + 1 {
+            fail .OutOfOrderAppend
+        }
+    }
+    let added = chunks.len().to_i64()
+    if meta.chunks.len().to_i64() + added > STREAM_MAX_CHUNKS {
+        fail .TooManyChunks
+    }
+    let new_chunks = meta.chunks.clone()
+    let cursor = if offset > 0 { offset } else { meta.total_offset }
+    let i: u64 = 0
+    while i < chunks.len() {
+        let c = chunks[i].clone()
+        if c.data.len().to_i64() > STREAM_MAX_CHUNK_BYTES {
+            fail .ChunkTooLarge
+        }
+        new_chunks.push(StreamChunk {
+            offset: cursor + i.to_i64(),
+            data: c.data.clone(),
+            done: false,
+            abort_reason: "",
+            has_abort_reason: false,
+        })
+        i += 1
+    }
+    let end_offset = cursor + added
+    let flagged = new_chunks.len() > 0
+    let final_chunks = if flagged {
+        let updated: Vec<StreamChunk> = []
+        let j: u64 = 0
+        while j < new_chunks.len() {
+            let c = new_chunks[j].clone()
+            let is_last = j == new_chunks.len() - 1
+            if is_last {
+                updated.push(StreamChunk {
+                    offset: c.offset,
+                    data: c.data.clone(),
+                    done: done,
+                    abort_reason: abort_reason.clone() ?? "",
+                    has_abort_reason: abort_reason.is_some(),
+                })
+            } else {
+                updated.push(c)
+            }
+            j += 1
+        }
+        updated
+    } else {
+        new_chunks
+    }
+    let updated = StreamMeta {
+        stream_id: meta.stream_id.clone(),
+        app_id: meta.app_id.clone(),
+        client_id: meta.client_id.clone(),
+        reconnect_token: meta.reconnect_token.clone(),
+        rule_params: meta.rule_params.clone(),
+        writer_session: session_id.clone(),
+        chunks: final_chunks,
+        total_offset: if done { end_offset } else { meta.total_offset + added },
+        done: done,
+        abort_reason: abort_reason.clone() ?? "",
+        has_abort_reason: abort_reason.is_some() || meta.has_abort_reason,
+    }
+    s.streams.insert(stream_id.clone(), updated.clone())
+    updated
+}
+
+pub fn StreamStore.close(mut s: StreamStore, app_id: str, stream_id: str, session_id: str, abort_reason: Option<str>) -> StreamMeta fails { StreamError } {
+    let meta = match s.streams.lookup(stream_id.clone()) {
+        .Some(found) => found
+        .None => fail .MissingStream
+    }
+    if meta.app_id != app_id {
+        fail .MissingStream
+    }
+    if meta.writer_session.len() > 0 && meta.writer_session != session_id {
+        fail .WriterConflict
+    }
+    if meta.done || meta.has_abort_reason {
+        return meta
+    }
+    let updated = StreamMeta {
+        stream_id: meta.stream_id.clone(),
+        app_id: meta.app_id.clone(),
+        client_id: meta.client_id.clone(),
+        reconnect_token: meta.reconnect_token.clone(),
+        rule_params: meta.rule_params.clone(),
+        writer_session: session_id.clone(),
+        chunks: meta.chunks.clone(),
+        total_offset: meta.total_offset,
+        done: true,
+        abort_reason: abort_reason.clone() ?? "",
+        has_abort_reason: abort_reason.is_some(),
+    }
+    s.streams.insert(stream_id.clone(), updated.clone())
+    updated
+}
+
+pub fn StreamStore.writer_disconnect(mut s: StreamStore, session_id: str) {
+    let keys = s.streams.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let meta = match s.streams.lookup(key.clone()) {
+            .Some(found) => found
+            .None => { i += 1; continue }
+        }
+        if meta.writer_session == session_id && !meta.done && !meta.has_abort_reason {
+            let updated = StreamMeta {
+                stream_id: meta.stream_id.clone(),
+                app_id: meta.app_id.clone(),
+                client_id: meta.client_id.clone(),
+                reconnect_token: meta.reconnect_token.clone(),
+                rule_params: meta.rule_params.clone(),
+                writer_session: "".clone(),
+                chunks: meta.chunks.clone(),
+                total_offset: meta.total_offset,
+                done: meta.done,
+                abort_reason: meta.abort_reason.clone(),
+                has_abort_reason: meta.has_abort_reason,
+            }
+            s.streams.insert(key, updated)
+        }
+        i += 1
+    }
+}
+
+pub fn StreamStore.subscribe(mut s: StreamStore, app_id: str, session_id: str, stream_id: str, client_id: str, offset: i64, event_id: str) -> StreamReader fails { StreamError } {
+    let resolved = if stream_id.len() > 0 {
+        stream_id
+    } else {
+        let key = stream_scoped_key(app_id.clone(), client_id.clone())
+        match s.by_client.lookup(key) {
+            .Some(found) => found
+            .None => fail .MissingStream
+        }
+    }
+    let meta = match s.streams.lookup(resolved.clone()) {
+        .Some(found) => found
+        .None => fail .MissingStream
+    }
+    if meta.app_id != app_id {
+        fail .MissingStream
+    }
+    let clamped = if offset < 0 { fail .InvalidOffset } else if offset > meta.total_offset { meta.total_offset } else { offset }
+    let rid = "rd_${s.next_reader}"
+    s.next_reader += 1
+    let reader = StreamReader {
+        reader_id: rid.clone(),
+        stream_id: resolved,
+        session_id: session_id.clone(),
+        cursor: clamped,
+        event_id: event_id.clone(),
+        max_inflight: STREAM_READ_MAX_CHUNKS,
+        pending: 0,
+    }
+    s.readers.insert(rid, reader.clone())
+    reader
+}
+
+pub fn StreamStore.unsubscribe(mut s: StreamStore, reader_id: str) -> bool {
+    match s.readers.remove(reader_id) {
+        .Some(_) => true
+        .None => false,
+    }
+}
+
+pub fn StreamStore.reader_batch(r: StreamReader, meta: StreamMeta) -> StreamReadBatch {
+    let cursor = r.cursor
+    let out: Vec<StreamChunk> = []
+    let i: u64 = 0
+    while i < meta.chunks.len() {
+        let c = meta.chunks[i].clone()
+        if c.offset >= cursor {
+            if out.len().to_i64() >= STREAM_READ_MAX_CHUNKS {
+                break
+            }
+            out.push(c)
+        }
+        i += 1
+    }
+    StreamReadBatch {
+        stream_id: meta.stream_id.clone(),
+        client_id: meta.client_id.clone(),
+        chunks: out,
+        offset: cursor,
+        done: meta.done,
+        abort_reason: meta.abort_reason.clone(),
+        has_abort_reason: meta.has_abort_reason,
+    }
+}
+
+pub fn StreamStore.disconnect(mut s: StreamStore, session_id: str) {
+    StreamStore.writer_disconnect(mut s, session_id.clone())
+    let keys = s.readers.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let remove = match s.readers.lookup(key.clone()) {
+            .Some(found) => found.session_id == session_id
+            .None => false,
+        }
+        if remove {
+            s.readers.remove(key)
+        }
+        i += 1
+    }
+}

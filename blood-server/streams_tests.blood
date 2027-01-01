@@ -1,0 +1,43 @@
+namespace instant_blood
+
+// Focused lifecycle coverage for StreamStore: create, append, close, and
+// bounded cleanup. Tagged postgres so it runs in the full gate alongside the
+// other persistence-backed tests.
+
+@tag("postgres")
+test "streams lifecycle create append close and bounded cleanup" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-1".clone(), "tok-1".clone(), "".clone(), "sess-w".clone())?
+        assert started.offset == 0
+        assert !started.resumed
+        let stream_id = started.stream_id.clone()
+
+        let first = StreamChunk { offset: 0, data: "hello".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let meta = StreamStore.append(mut store, "app-1".clone(), stream_id.clone(), "sess-w".clone(), [first], 0, false, Option.None<str>)?
+        assert meta.total_offset == 1
+        assert meta.chunks.len() == 1
+        assert meta.chunks[0].data == "hello"
+
+        let reader = StreamStore.subscribe(mut store, "app-1".clone(), "sess-r".clone(), stream_id.clone(), "".clone(), 0, "evt-1".clone())?
+        assert store.readers.len() == 1
+        let batch = StreamStore.reader_batch(reader.clone(), meta.clone())
+        assert batch.chunks.len() == 1
+        assert batch.offset == 0
+
+        let closed = StreamStore.close(mut store, "app-1".clone(), stream_id.clone(), "sess-w".clone(), Option.Some("aborted".clone()))?
+        assert closed.done
+        assert closed.has_abort_reason
+        assert closed.abort_reason == "aborted"
+
+        // Append after close is rejected.
+        let after = try { StreamStore.append(mut store, "app-1".clone(), stream_id.clone(), "sess-w".clone(), [], 1, false, Option.None<str>)?; false } catch { _ => true }
+        assert after
+
+        // Disconnect drops readers and writer binding within bounds.
+        StreamStore.disconnect(mut store, "sess-r".clone())
+        assert store.readers.len() == 0
+        StreamStore.writer_disconnect(mut store, "sess-w".clone())
+        assert store.streams.len() == 1
+    }
+}
