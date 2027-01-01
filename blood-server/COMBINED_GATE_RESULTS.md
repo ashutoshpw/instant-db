@@ -14,6 +14,7 @@ in `LOAD_EVIDENCE.md`; this file holds combined-head and cross-client evidence.
 | #14 | `542a8086` | `feat/blood-file-storage` | focused file + live 413 check | pass 5/5 focused; live `PUT` over-cap CL → 413 | `instant_blood_storage_gate`/`_mig`, 8923 |
 | #14 | `1fd7a330` | `feat/blood-file-storage` | `scripts/test.sh` full | pass 122/122, integration + restart ok (owner + independent) | `instant_blood_gate14`/`_mig` (dropped + recreated), 8923 |
 | #25 | `1a5d47ef` | `feat/blood-scaling` | `scripts/test.sh` full | pass 120/120, integration + TLS + restart ok (independent) | `instant_blood_scaling_test`/`_mig_test` (dropped + recreated), 8913 |
+| #25 | `bdf382d8` | `feat/blood-scaling` | `scripts/test.sh` full | pass 121/121, two-server scaling integration (phase 1/2/3) + TLS + restart ok (independent; re-review pending) | `instant_blood_scaling_test`/`_mig_test` (dropped + recreated), 8913 |
 | #26 | `41b80367` | `feat/blood-streams` | `scripts/test.sh` full | pass 127/127, integration + restart ok (independent; first run had 1 unrelated pre-existing flake passing in isolation); re-review APPROVE (0 blockers) | `instant_blood_streams_test`/`_mig_test` (dropped + recreated), 8916 |
 | #27 | `43c9379c` | `feat/blood-dash-authz` | `scripts/test.sh` full | pass 118/118, integration + restart ok (independent) | `instant_blood_dashauthz_test`/`_mig_test` (dropped + recreated), 8915 |
 | #24 | `1a93fcb4` | `feat/blood-rate-limit` | `scripts/test.sh` full | pass 129/129, live + restart integration ok (independent); re-review APPROVE (0 blockers) | `instant_blood_rate_limit_test`/`_mig_test` (dropped + recreated), 8917 |
@@ -260,3 +261,68 @@ and two semantic differences — upstream serves impersonated guest queries with
 `unexpected`, a stock-behavior finding, not a harness bug). Result files:
 `/tmp/opencode/stock-compare-upstream.json`, `/tmp/opencode/stock-compare-upstream.out`.
 Lane torn down after capture (`docker compose -p blood-upstream-compare down -v`).
+
+
+#25 wiring slice + #13/#14 CEL local composition (2026-01-01, afternoon)
+
+## #25 scaling wiring slice at `bdf382d8`
+
+Owner delegate `21d9cff5` pushed three commits on `feat/blood-scaling`
+(`ef379fb9` live emit/tick drain/recovery/reconnect with capped 100 ms..5 s
+backoff, `6cd99777` two-server integration gate + `scaling_notify_open_for_serve`
+helper, `bdf382d8` PROGRESS docs). Delta vs approved module head `1a5d47ef` =
+6 files (+789/-23): `PROGRESS.md`, `integration/scaling.mjs` (+419),
+`scaling.blood` (+155), `scaling_tests.blood` (+139), `scripts/test.sh` (+3),
+`server.blood` (+73). Independent full gate on fresh dropped/recreated DBs
+(`instant_blood_scaling_test`/`_mig_test`, port 8913): **executed=121 passed=121
+failed=0**, exit 0, log `/tmp/opencode/gate-scaling-bdf382d8.log`. Two-server
+integration output: `phase 1 ok: transact on A reached B via the notify
+channel`; `phase 2 ok: 12 readers + 8 rounds; rss peak 14MB, growth 0MB, fds
+24->12`; `phase 3 ok: unset channel keeps processes isolated (no cross-process
+refresh)`; `scaling integration ok`; restart integration ok. New focused
+`@tag("postgres")` test `postgres notify tick live path emits reloads replays
+and reconnects` covers emit -> tick -> reload/replay, self-echo suppression,
+and forced-close re-LISTEN recovery. PR #25 title/body updated to the full
+wiring state; exact-head re-review delegated at `bdf382d8` (`77c8244a`).
+Already-recorded non-blockers remain: duplicate `INSTANT_BLOOD_PROCESS_ID`
+hazard, rooms/presence deferred. PR #25 still stacks on `feat/blood-tls` and
+must not merge ahead of PR #16.
+
+## CEL local composition branch `feat/blood-cel-compose`
+
+Purpose (GATE_PLAN §10): prove #13 + #14 + CEL permissions compose locally on
+an isolated branch built from corrected published heads, without merging
+anything and without opening a CEL PR yet (CEL PR waits on user merging #13 and
+#14). Branch built from `origin/feat/blood-cel-permissions` `4d8879d4`, merged
+`#14` `1fd7a330` (merge `fe8b22cd`) and `#13` `0032b9e8` (merge `506d9298`),
+plus `16ae7745` carrying `std.sys.Clock` into the merged storage
+upload/delete handler needs.
+
+First gate on `16ae7745` (fresh DBs `instant_blood_gate_cel_test`/`_mig_test`,
+port 8948): 142 executed, 138 passed, 4 failed — all composition mismatches
+between the independently-developed heads, not CEL program bugs:
+
+1-3. `cel_perms_check_tests.blood:316/:412/:462` returned 400 instead of 200:
+ after merging #13 (`0032b9e8` "Require admin token on all admin routes") the
+ admin perm-check handlers require the admin token in the `token` parameter;
+ the CEL tests passed `Option.None<str>`. Fixed in composition commit
+ `f3cb6edc` by authenticating the 12 `admin_handle_query_perms_check` /
+ `admin_handle_transact_perms_check` calls with the seeded admin token
+ (`Option.Some(token.clone())`).
+4. `storage_files_tests.blood:548` "postgres storage delete records a durable
+ transaction row with exact upstream bodies" returned 403 on upload: under CEL
+ task G the `$files` permission defaults to deny-by-default (`false`) when an
+ app has no rules row, and #14's delete-tx test uploads without installing
+ rules. Fixed in `f3cb6edc` by installing `{"$files":{"allow":{"create":"true",
+ "delete":"true"}}}` via #14's `sft_put_rules` helper at the start of that
+ test (recorded as a #14 x CEL composition deviation, not a #14 defect).
+
+`f3cb6edc` re-gate on fresh `instant_blood_gate_cel_test`/`_mig_test` (port
+8948): **executed=142 passed=142 failed=0**, exit 0, integration + restart ok
+(log `/tmp/opencode/gate-cel-compose.log`). Branch pushed as
+`origin/feat/blood-cel-compose` `f3cb6edc`; no PR opened. This run records the
+composition result and deviations only — it does NOT approve landing CEL or
+#13/#14, and CEL's fail-closed `$files` default stays a documented deviation to
+reconcile when #13/#14 merge. Next: re-run the stock comparison harness against
+the corrected #13/#14 heads (via composition branch for now, then `main` after
+merges).
