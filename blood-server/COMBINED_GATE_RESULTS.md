@@ -14,6 +14,7 @@ in `LOAD_EVIDENCE.md`; this file holds combined-head and cross-client evidence.
 | #14 | `542a8086` | `feat/blood-file-storage` | focused file + live 413 check | pass 5/5 focused; live `PUT` over-cap CL → 413 | `instant_blood_storage_gate`/`_mig`, 8923 |
 | #14 | `1fd7a330` | `feat/blood-file-storage` | `scripts/test.sh` full | pass 122/122, integration + restart ok (owner + independent) | `instant_blood_gate14`/`_mig` (dropped + recreated), 8923 |
 | #25 | `1a5d47ef` | `feat/blood-scaling` | `scripts/test.sh` full | pass 120/120, integration + TLS + restart ok (independent) | `instant_blood_scaling_test`/`_mig_test` (dropped + recreated), 8913 |
+| #26 | `ff6a169a` | `feat/blood-streams` | `scripts/test.sh` full | pass 126/126, integration + restart ok (independent) | `instant_blood_streams_test`/`_mig_test` (dropped + recreated), 8916 |
 
 #13 `0032b9e8` is not the final fix head: remaining bounded admin body cap,
 non-empty POST `/admin/schema`, and stock admin tx step translation are in
@@ -52,6 +53,16 @@ fresh dropped/recreated DBs (`instant_blood_scaling_test`/`_mig_test`, port
 new files. Evidence comment posted on PR #25; exact-head review delegate
 pinned to `1a5d47ef` launched. Rooms/presence cross-process replication
 remains deferred to Task B.
+
+#26 streams lane (2026-01-01): `ff6a169a` on `feat/blood-streams` carries the
+bounded StreamStore lifecycle (`streams.blood`), full protocol wiring
+(`start/append/subscribe/unsubscribe-stream` in `protocol.blood` + `model.blood`),
+server disconnect cleanup and periodic file persistence (`server.blood`), and a
+`poll_stream` fix so a reader is marked finished on any done/abort batch and the
+terminal delivery is sent exactly once. Independent exact-head full gate passed
+126/126, exit 0, on fresh dropped/recreated DBs (`instant_blood_streams_test`/
+`_mig_test`, port 8916); integration and restart blocks green. Evidence comment
+posted on PR #26; exact-head review delegate pinned to `ff6a169a` launched.
 
 ## Stock-client pre-check (2026-01-01, informational)
 
