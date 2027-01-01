@@ -1524,3 +1524,48 @@ migrations + seeded app/token, port 8940):
   against GATE_PLAN §3. No edits/builds/DBs/ports by this task.
 - Active fixture DBs observed at 19:05 UTC include `orgreview_*`, `slice3_*`
   and `authslice_*` (owned by their tasks); no listeners in `8940–8959`.
+
+### Auth-lifecycle slice 1 writer `81285d20` COMPLETE (`daec073c`); independent review dispatched
+
+- Task `81285d20-c862-4ce3-92d7-1ab40101a1fb` COMPLETE. Branch
+  `feat/blood-auth-lifecycle` pushed to `origin` at
+  `daec073c4b19e76ce117c5ce32f54aa35b1e1be6` (docs) ← `873242bc` (code+tests)
+  ← base `66360a5f`; no PR, no merge, worktree clean at `daec073c`. Diff
+  `66360a5f..daec073c`: 6 files +489/−16 (`auth.blood` +197,
+  `auth_tests.blood` +255, `server.blood` +37/−, `main.blood` ±1,
+  `specs/auth.md` +6/−, `PROGRESS.md` +8).
+- Scope delivered: `MagicCodeMail` service in `auth.blood` (default
+  `LogOnly` — no network I/O, redacted stderr notice, reports failure;
+  deterministic `Memory` fake + `MemoryControl`); `send_magic_code` renders
+  upstream default email and delivers through the seam; only SHA-256
+  `codeHash` at rest; `/admin/send_magic_code` returns upstream runtime
+  `{"sent":true}` instead of upstream admin `{:code}` (deliberate deviation so
+  plaintext never leaves server; failure keeps stored code, static 500);
+  `/admin/magic_code` keeps upstream admin parity (`{"code":...}`);
+  `consume_magic_code` fixed to delete-on-attempt order (expired codes now
+  actually deleted); 3 new tests (send→fake→verify with redaction/cross-app/
+  replay, expired code reject/consume-once, log-layer determinism/redaction).
+- Explicitly NOT implemented (blocked/out of slice): per-`(app-id,email)`
+  throttling needs #24 `1a93fcb4` (not ancestor of `66360a5f`); runtime
+  `/runtime/auth/*` route parity, guest signup, OAuth. Documented in
+  `specs/auth.md` + `PROGRESS.md`.
+- Writer gate: full uncached `./scripts/test.sh`, cache disabled, port 8956,
+  own DB pair — exit 0 `picked=150 executed=150 passed=150 failed=0
+  skipped=0 refused=0` (baseline 147 + 3 new; writer reports 9 focused auth
+  tests in earlier run); `live.mjs` ok, `restart.mjs` ok. Binary
+  `blood-server/instant-blood` 2,859,200 B sha256
+  `6aa6ab3e79870f94fc37246a5ed348556cfda2fbb1be947aa7d07830af2ec5b6`.
+  Teardown: both `instant_blood_gate_authslice_*` DBs dropped WITH (FORCE),
+  port 8956 zero listeners, no instant-blood processes.
+- **Independent review dispatched `b587249a-e48e-4c88-8c2d-b685e80196cc`**
+  (role review) at detached worktree
+  `/home/ashutosh/.worktrees/ashutoshpw/instant-db/review/authslice-daec073c`
+  (clean, `daec073c`), fence port 8950 + own DB pair
+  `instant_blood_gate_authreview_{test,mig_test}`, evidence
+  `/tmp/opencode/authslice-review-20270101/`. Must verify scope/#24 exclusion,
+  full uncached gate, native postgres, binary sha, teardown, and adjudicate
+  the redaction tension: `/admin/send_magic_code` is code-free while
+  `/admin/magic_code` retains plaintext for upstream admin parity.
+- In flight (no poll): org-schema review `ff356c6e` (steered: parent vs
+  candidate cold-parallel attribution), schemaops slice 3 + F1 `ed330cca`,
+  auth review `b587249a`, combined-head overlap check `2eb75ab6`.

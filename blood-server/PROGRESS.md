@@ -814,3 +814,21 @@ limit, and upload staging under `TMPDIR`.
   auth slice 1 commits/full gate/review; combined overlap report; dashboard
   session tokens + CLI ticket store + route slices; #13/#14 landing + CEL PR
   await user merge approval; full composed multi-server/compatibility/load.
+
+### 19:10 UTC — auth slice 1 published (`daec073c`), review dispatched; org/schemaops still in flight
+
+- Auth-lifecycle slice 1 `81285d20` COMPLETE: pushed
+  `origin/feat/blood-auth-lifecycle` at `daec073c` (2 commits, 6 files
+  +489/−16 over `66360a5f`), no PR. MagicCodeMail seam (LogOnly default,
+  Memory fake), send route redacted (`{"sent":true}`), hash-only at rest,
+  `consume_magic_code` delete-on-attempt, 3 new tests; writer gate 150/150
+  uncached + live/restart; binary 2,859,200 B sha256 `6aa6ab3e…`; teardown
+  clean. Throttling blocked on #24; runtime/OAuth excluded.
+- Independent auth review `b587249a` dispatched (detached
+  `review/authslice-daec073c`, port 8950, own DBs, must adjudicate
+  `/admin/magic_code` plaintext parity vs redaction requirement).
+- In flight: org review `ff356c6e` (cold-parallel attribution steer),
+  schemaops slice 3 + F1 `ed330cca`, combined overlap `2eb75ab6`.
+- Open: auth review verdict; org go/no-go; schemaops slice 3 pass then 4–8;
+  overlap report; dashboard prerequisites; #13/#14 landing + CEL PR await
+  user approval.
