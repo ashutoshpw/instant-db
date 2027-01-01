@@ -144,8 +144,16 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
     let required_expr = if has_required { "COALESCE(is_required,false)" } else { "false" }
     let on_delete_expr = if has_on_delete { "on_delete" } else { "NULL" }
     let on_delete_reverse_expr = if has_on_delete_reverse { "on_delete_reverse" } else { "NULL" }
-    let attr_filter = if has_attr_deletion { " AND deletion_marked_at IS NULL" } else { "" }
-    let attr_sql = "SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,${required_expr},${on_delete_expr},${on_delete_reverse_expr} FROM attrs WHERE (app_id=$1 OR app_id=$2)${attr_filter} ORDER BY id LIMIT $3::bigint OFFSET $4::bigint"
+    // Tombstoned (deletion-marked) attrs load WITH their deletion mark and
+    // renamed tombstone idents so the model-level ident availability checks
+    // stay tombstone-aware on storage-backed deployments (phase3 schema-ops
+    // spec, sections 1-3: a colliding soft-deleted attr's preserved ident is
+    // BadAttr, and restore-attr resolves soft-deleted ids). Live-only
+    // behavior is enforced by the model's attr_is_live gates, the triple
+    // load below, and the commit upsert join — this query only widens the
+    // validation snapshot.
+    let deletion_ms_expr = if has_attr_deletion { ",COALESCE((EXTRACT(epoch FROM deletion_marked_at)*1000)::bigint,0)::text" } else { "" }
+    let attr_sql = "SELECT id,value_type,cardinality,forward_ident,reverse_ident,is_unique,is_indexed,${required_expr},${on_delete_expr},${on_delete_reverse_expr}${deletion_ms_expr} FROM attrs WHERE (app_id=$1 OR app_id=$2) ORDER BY id LIMIT $3::bigint OFFSET $4::bigint"
     let attrs: Vec<Attr> = []
     let attr_offset: i64 = 0
     let attr_done = false
@@ -171,7 +179,14 @@ pub fn Storage.load_app(mut storage: Storage, app_id: str) -> Option<AppSnapshot
                 },
                 .None => .None,
             }
-            attrs.push(Attr { id, value_type: if vt == "ref" { .Ref } else { .Blob }, cardinality: if card == "many" { .Many } else { .One }, forward, reverse, unique: row_text(row, 5)? == "t", index: row_text(row, 6)? == "t", required: row_text(row, 7)? == "t", on_delete: row_optional_text(row, 8)?, on_delete_reverse: row_optional_text(row, 9)?, deletion_marked_at: Option.None<i64>, inferred_types: [] })
+            let deletion_marked_at: Option<i64> = if has_attr_deletion {
+                let ms_text = row_text(row, 10)?
+                let ms = pg.decode_i64(ms_text) catch { e => fail .Codec { message: std.text.show(e) } }
+                if ms > 0 { Option.Some(ms) } else { Option.None<i64> }
+            } else {
+                Option.None<i64>
+            }
+            attrs.push(Attr { id, value_type: if vt == "ref" { .Ref } else { .Blob }, cardinality: if card == "many" { .Many } else { .One }, forward, reverse, unique: row_text(row, 5)? == "t", index: row_text(row, 6)? == "t", required: row_text(row, 7)? == "t", on_delete: row_optional_text(row, 8)?, on_delete_reverse: row_optional_text(row, 9)?, deletion_marked_at, inferred_types: [] })
         }
         if page_len < 500 { attr_done = true } else { attr_offset = attr_offset + 500 }
     }

@@ -330,6 +330,63 @@ pub fn tombstone_ident_name(attr_id: str, name: str) -> str {
     "${attr_id}_deleted$$${name}"
 }
 
+// Reverses tombstone_ident_name: "<attr-id>_deleted$<name>" restores to
+// "<name>" so a soft-deleted attr's original identities come back with it.
+// Names outside the attr's tombstone namespace pass through unchanged.
+pub fn untombstone_ident_name(attr_id: str, name: str) -> str {
+    let prefix = "${attr_id}_deleted$$"
+    if !std.text.starts_with(name.clone(), prefix.clone()) {
+        return name.clone()
+    }
+    std.text.strip_prefix(name.clone(), prefix) catch { _ => "" }
+}
+
+// The restored snapshot of a tombstoned attr: original identities recovered
+// from their tombstone names, the deletion mark cleared, and the
+// spec-mandated start state is_indexed=false / is_required=false /
+// is_unique=false even when the pre-delete snapshot had them set (phase3
+// schema-ops spec, section 3).
+pub fn restored_attr_snapshot(existing: Attr) -> Attr {
+    let next = existing.clone()
+    next.deletion_marked_at = Option.None<i64>
+    next.unique = false
+    next.index = false
+    next.required = false
+    next.forward = Ident {
+        id: existing.forward.id.clone(),
+        etype: untombstone_ident_name(existing.id.clone(), existing.forward.etype.clone()),
+        label: untombstone_ident_name(existing.id.clone(), existing.forward.label.clone()),
+    }
+    match existing.reverse {
+        .Some(r) => {
+            next.reverse = Option.Some(Ident {
+                id: r.id.clone(),
+                etype: untombstone_ident_name(existing.id.clone(), r.etype.clone()),
+                label: untombstone_ident_name(existing.id.clone(), r.label.clone()),
+            })
+        }
+        .None => {}
+    }
+    next
+}
+
+// Restores a soft-deleted attr in one atomic step: only a deletion-marked
+// attr of this app resolves (live or unknown ids fail UnknownAttr), the
+// original identities come back, and any identity name occupied by another
+// attr — live or tombstoned — fails BadAttr leaving the db unchanged.
+pub fn AppDb.restore_attr(mut db: AppDb, aid: str) fails { ModelError } {
+    let existing = match db.attrs.lookup(aid.clone()) {
+        .Some(a) => a
+        .None => fail .UnknownAttr { id: aid.clone() }
+    }
+    if attr_is_live(existing.clone()) {
+        fail .UnknownAttr { id: aid.clone() }
+    }
+    let next = restored_attr_snapshot(existing)
+    check_attr_ident_names_available(db, next.clone())?
+    db.put_attr(move next)
+}
+
 // Marks a live attr deletion-marked: keeps the attr row and its triples,
 // clears unique/index/required, and renames its idents into the tombstone
 // namespace. Unknown or already soft-deleted ids fail UnknownAttr.
@@ -385,9 +442,20 @@ pub fn AppDb.ident_name_taken(db: AppDb, etype: str, label: str, except_id: str)
     false
 }
 
-// Rejects add-attr/update-attr idents whose names collide with another
-// attr's identities in this app (live or tombstoned).
+// Rejects add-attr/update-attr/restore-attr idents whose names collide with
+// another attr's identities in this app (live or tombstoned), and an
+// identity pair equal to the attr's own reverse pair (occupying the same
+// ident name twice), so both surface as BadAttr instead of storage-level
+// uniqueness failures.
 pub fn check_attr_ident_names_available(db: AppDb, a: Attr) fails { ModelError } {
+    match a.reverse {
+        .Some(r) => {
+            if r.etype == a.forward.etype && r.label == a.forward.label {
+                fail .BadAttr { message: "reverse identity ${r.etype}.${r.label} is already used by another attribute" }
+            }
+        }
+        .None => {}
+    }
     if db.ident_name_taken(a.forward.etype.clone(), a.forward.label.clone(), a.id.clone()) {
         fail .BadAttr { message: "identity ${a.forward.etype}.${a.forward.label} is already used by another attribute" }
     }

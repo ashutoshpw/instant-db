@@ -122,13 +122,17 @@ priv fn step_op_name(step: std.json.Value) -> str {
 priv fn validation_attr_for_id(db: AppDb, steps: std.json.Value, aid: str) -> Option<Attr> fails { ModelError } {
     // Resolve attributes optimistically from the same transaction, mirroring
     // upstream optimistic-attrs: the net attr state after every add-attr /
-    // update-attr / delete-attr step for this id. A delete-attr is terminal
-    // when it comes after every other attr op; update-attr patches apply on
-    // top of the latest add-attr (or the stored attr) in step order.
+    // update-attr / delete-attr / restore-attr step for this id. A
+    // delete-attr is terminal when it comes after every other attr op;
+    // update-attr patches apply on top of the latest add-attr (or the
+    // stored attr) in step order; restore-attr revives the stored
+    // tombstoned attr with its original identities.
     let add_idx = Option.None<u64>
     let update_idxs: Vec<u64> = []
     let has_delete = false
     let delete_idx: u64 = 0
+    let has_restore = false
+    let restore_idx: u64 = 0
     let last_write_idx: u64 = 0
     let has_write = false
     let i: u64 = 0
@@ -166,6 +170,17 @@ priv fn validation_attr_for_id(db: AppDb, steps: std.json.Value, aid: str) -> Op
                 has_delete = true
                 delete_idx = i
             }
+        } else if op == "restore-attr" && step.len() >= 2 {
+            let aid_v = step.at(1) catch {
+                NotFound {} => std.json.Value.Null
+            }
+            let restored_id = aid_v.as_str() ?? ""
+            if restored_id == aid {
+                has_restore = true
+                restore_idx = i
+                last_write_idx = i
+                has_write = true
+            }
         }
         i += 1
     }
@@ -193,7 +208,21 @@ priv fn validation_attr_for_id(db: AppDb, steps: std.json.Value, aid: str) -> Op
             }
             base = Option.Some(parse_attr(attr_v)?)
         }
-        .None => {}
+        .None => {
+            // Net-live through a restore step (a delete-attr after it would
+            // have been net-deleted above): the tombstoned attr resolves
+            // with its original identities.
+            if has_restore {
+                match db.attrs.lookup(aid.clone()) {
+                    .Some(tombstoned) => {
+                        if !attr_is_live(tombstoned.clone()) {
+                            base = Option.Some(restored_attr_snapshot(tombstoned))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
     }
     for ui in update_idxs {
         match add_idx {
@@ -453,31 +482,23 @@ pub fn apply_tx_step(mut db: AppDb, step: std.json.Value, now_ms: i64) fails { M
         db.soft_delete_attr(aid.clone(), now_ms)?
         return
     }
+    if op == "restore-attr" {
+        let aid_v = step.at(1) catch {
+            NotFound {} => fail .BadStep { message: "restore-attr requires an attr id" }
+        }
+        let aid = aid_v.as_str() ?? fail .BadStep { message: "attr id must be a string" }
+        // Restores a soft-deleted attr with its original identities,
+        // starting not-indexed / not-required / not-unique. Live or unknown
+        // ids fail UnknownAttr; an identity name now occupied by another
+        // attr fails BadAttr and leaves the tx unchanged (phase3 schema-ops
+        // spec, section 3).
+        db.restore_attr(aid.clone())?
+        return
+    }
     fail .BadStep { message: "unsupported tx op" }
 }
 
 // ---- update-attr (phase3 schema-ops spec, section 1) ----
-
-priv fn ident_same(a: Ident, b: Ident) -> bool {
-    a.id == b.id && a.etype == b.etype && a.label == b.label
-}
-
-priv fn reverse_same(a: Option<Ident>, b: Option<Ident>) -> bool {
-    match a {
-        .Some(ai) => {
-            match b {
-                .Some(bi) => ident_same(ai, bi)
-                .None => false
-            }
-        }
-        .None => {
-            match b {
-                .Some(_) => false
-                .None => true
-            }
-        }
-    }
-}
 
 // Resolves the patch target: `id` is required and selects the attr.
 priv fn update_attr_target_id(patch: std.json.Value) -> str fails { ModelError } {
@@ -615,21 +636,12 @@ priv fn apply_update_attr(mut db: AppDb, patch: std.json.Value) fails { ModelErr
             }
         }
     }
-    if !ident_same(next.forward, existing.forward) {
-        if db.ident_name_taken(next.forward.etype.clone(), next.forward.label.clone(), aid.clone()) {
-            fail .BadAttr { message: "identity ${next.forward.etype}.${next.forward.label} is already used by another attribute" }
-        }
-    }
-    if !reverse_same(next.reverse, existing.reverse) {
-        match next.reverse {
-            .Some(r) => {
-                if db.ident_name_taken(r.etype.clone(), r.label.clone(), aid.clone()) {
-                    fail .BadAttr { message: "reverse identity ${r.etype}.${r.label} is already used by another attribute" }
-                }
-            }
-            .None => {}
-        }
-    }
+    // Identity availability is checked through the shared tombstone-aware
+    // validator: unchanged identities re-check as free because the attr's
+    // own rows are excluded, live and tombstoned idents both occupy their
+    // names, and a forward pair equal to the attr's own reverse pair is
+    // rejected (BadAttr) before it could reach storage-level uniqueness.
+    check_attr_ident_names_available(db, next.clone())?
     db.put_attr(move next)
 }
 

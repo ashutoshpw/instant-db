@@ -243,6 +243,11 @@ pub fn admin_handle_transact(mut storage: Option<Storage>, app_id: Option<str>, 
 // System attrs outside $users (the $user_refresh_tokens catalog) never
 // appear in the schema document; $users system attrs do.
 priv fn admin_schema_attr_visible(a: Attr) -> bool {
+    // Soft-deleted attrs load into snapshots as tombstones (for ident
+    // validation and restore-attr) but never appear in the schema document.
+    if !attr_is_live(a.clone()) {
+        return false
+    }
     if is_user_refresh_token_attr_id(a.id.clone()) {
         return false
     }
