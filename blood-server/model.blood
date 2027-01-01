@@ -46,6 +46,7 @@ pub struct AppDb {
 pub struct Store {
     pub apps: Map<str, AppDb>,
     pub rooms: RoomRegistry,
+    pub streams: StreamStore,
 }
 
 pub enum ModelError {
@@ -59,7 +60,13 @@ pub enum ModelError {
 }
 
 pub fn Store.new() -> Store {
-    Store { apps: Map.new(), rooms: RoomRegistry.new() }
+    Store { apps: Map.new(), rooms: RoomRegistry.new(), streams: StreamStore.new("memory".clone(), "".clone()) }
+}
+
+// Durable variant used by the server: loads streams + readers from the
+// file backend so readers can resume across restarts.
+pub fn Store.with_streams(backend: str, path: str) -> Store needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    Store { apps: Map.new(), rooms: RoomRegistry.new(), streams: StreamStore.load(backend, path)? }
 }
 
 pub fn AppDb.new(id: str) -> AppDb {

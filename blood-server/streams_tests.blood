@@ -1,0 +1,372 @@
+namespace instant_blood
+
+// Focused coverage for StreamStore: lifecycle, append offset edge cases,
+// done/abort semantics, writer conflicts, reader resume, poll windows,
+// unsubscribe, and persistence round trips. Tagged postgres so it runs in the
+// full gate alongside the other persistence-backed tests.
+
+@tag("postgres")
+test "streams lifecycle create append close and bounded cleanup" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-1".clone(), "tok-1".clone(), "".clone(), "sess-w".clone())?
+        assert started.offset == 0
+        assert !started.resumed
+        let stream_id = started.stream_id.clone()
+
+        let first = StreamChunk { offset: 0, data: "hello".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let meta = StreamStore.append(mut store, "app-1".clone(), stream_id.clone(), "sess-w".clone(), [first], 0, false, Option.None<str>)?
+        // Offsets count characters, so "hello" advances the cursor to 5.
+        assert meta.total_offset == 5
+        assert meta.chunks.len() == 1
+        assert meta.chunks[0].data == "hello"
+
+        let reader = StreamStore.subscribe(mut store, "app-1".clone(), "sess-r".clone(), stream_id.clone(), "".clone(), 0, "evt-1".clone())?
+        assert store.readers.len() == 1
+        let batch = StreamStore.reader_batch(reader.clone(), meta.clone())
+        assert batch.chunks.len() == 1
+        assert batch.offset == 0
+
+        let closed = StreamStore.close(mut store, "app-1".clone(), stream_id.clone(), "sess-w".clone(), Option.Some("aborted".clone()))?
+        assert closed.done
+        assert closed.has_abort_reason
+        assert closed.abort_reason == "aborted"
+
+        // Append after close is rejected.
+        let after = try { StreamStore.append(mut store, "app-1".clone(), stream_id.clone(), "sess-w".clone(), [], 1, false, Option.None<str>)?; false } catch { _ => true }
+        assert after
+
+        // Disconnect drops readers and writer binding within bounds.
+        StreamStore.disconnect(mut store, "sess-r".clone())
+        assert store.readers.len() == 0
+        StreamStore.writer_disconnect(mut store, "sess-w".clone())
+        assert store.streams.len() == 1
+    }
+}
+
+@tag("postgres")
+test "streams append offset edge cases duplicate out of order invalid" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-dup".clone(), "".clone(), "".clone(), "sess-w".clone())?
+        let sid = started.stream_id.clone()
+
+        let c0 = StreamChunk { offset: 0, data: "abcde".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let meta = StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c0], 0, false, Option.None<str>)?
+        assert meta.total_offset == 5
+
+        // Duplicate: offset behind the flushed cursor.
+        let dup = try { StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [], 3, false, Option.None<str>)?; false } catch { _ => true }
+        assert dup
+        // Duplicate at the exact same offset.
+        let dup2 = try { StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [], 0, false, Option.None<str>)?; false } catch { _ => true }
+        assert dup2
+        // Out of order: gap ahead of the flushed cursor.
+        let ooo = try { StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [], 7, false, Option.None<str>)?; false } catch { _ => true }
+        assert ooo
+        // Negative offsets are invalid.
+        let neg = try { StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [], -1, false, Option.None<str>)?; false } catch { _ => true }
+        assert neg
+        // Contiguous append at the cursor succeeds and keeps offsets dense.
+        let c1 = StreamChunk { offset: 5, data: "fg".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let meta2 = StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c1], 5, false, Option.None<str>)?
+        assert meta2.total_offset == 7
+        assert meta2.chunks.len() == 2
+        assert meta2.chunks[1].offset == 5
+        assert meta2.chunks[1].data == "fg"
+    }
+}
+
+@tag("postgres")
+test "streams done and abort reject appends and resume" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-done".clone(), "".clone(), "".clone(), "sess-w".clone())?
+        let sid = started.stream_id.clone()
+        let c0 = StreamChunk { offset: 0, data: "hi".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c0], 0, false, Option.None<str>)?
+
+        // Plain completion via close without a reason.
+        let closed = StreamStore.close(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), Option.None<str>)?
+        assert closed.done
+        assert !closed.has_abort_reason
+        let after_done = try { StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [], 2, false, Option.None<str>)?; false } catch { _ => true }
+        assert after_done
+        let resume_done = try { StreamStore.start(mut store, "app-1".clone(), "client-done".clone(), "".clone(), "".clone(), "sess-w".clone())?; false } catch { _ => true }
+        assert resume_done
+
+        // Abort records the reason and behaves like done for writers.
+        let started2 = StreamStore.start(mut store, "app-1".clone(), "client-abort".clone(), "".clone(), "".clone(), "sess-a".clone())?
+        let sid2 = started2.stream_id.clone()
+        let aborted = StreamStore.close(mut store, "app-1".clone(), sid2.clone(), "sess-a".clone(), Option.Some("user-cancelled".clone()))?
+        assert aborted.done
+        assert aborted.has_abort_reason
+        assert aborted.abort_reason == "user-cancelled"
+        let after_abort = try { StreamStore.append(mut store, "app-1".clone(), sid2.clone(), "sess-a".clone(), [], 0, false, Option.None<str>)?; false } catch { _ => true }
+        assert after_abort
+        // Readers still see the terminal state.
+        let reader = StreamStore.subscribe(mut store, "app-1".clone(), "sess-r".clone(), sid2.clone(), "".clone(), 0, "evt-abort".clone())?
+        let meta = match store.streams.lookup(sid2.clone()) {
+            .Some(found) => found
+            .None => aborted
+        }
+        let batch = StreamStore.reader_batch(reader.clone(), meta.clone())
+        assert batch.has_abort_reason
+        assert batch.abort_reason == "user-cancelled"
+        assert batch.done
+    }
+}
+
+@tag("postgres")
+test "streams missing stream and unknown client fail" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-m".clone(), "".clone(), "".clone(), "sess-w".clone())?
+        let sid = started.stream_id.clone()
+
+        let no_append = try { StreamStore.append(mut store, "app-1".clone(), "st_missing".clone(), "sess-w".clone(), [], 0, false, Option.None<str>)?; false } catch { _ => true }
+        assert no_append
+        let no_subscribe = try { StreamStore.subscribe(mut store, "app-1".clone(), "sess-r".clone(), "st_missing".clone(), "".clone(), 0, "evt-x".clone())?; false } catch { _ => true }
+        assert no_subscribe
+        let no_client = try { StreamStore.subscribe(mut store, "app-1".clone(), "sess-r".clone(), "".clone(), "ghost".clone(), 0, "evt-y".clone())?; false } catch { _ => true }
+        assert no_client
+        // App id scoping: the same stream id under another app is missing.
+        let wrong_app = try { StreamStore.append(mut store, "app-2".clone(), sid.clone(), "sess-w".clone(), [], 0, false, Option.None<str>)?; false } catch { _ => true }
+        assert wrong_app
+        let wrong_app_sub = try { StreamStore.subscribe(mut store, "app-2".clone(), "sess-r".clone(), sid.clone(), "".clone(), 0, "evt-z".clone())?; false } catch { _ => true }
+        assert wrong_app_sub
+    }
+}
+
+@tag("postgres")
+test "streams writer conflict and rebinding after disconnect" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-w".clone(), "".clone(), "".clone(), "sess-a".clone())?
+        let sid = started.stream_id.clone()
+        let c0 = StreamChunk { offset: 0, data: "one".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-a".clone(), [c0], 0, false, Option.None<str>)?
+
+        // A second session cannot append or close another writer's stream.
+        let conflict = try { StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-b".clone(), [], 3, false, Option.None<str>)?; false } catch { _ => true }
+        assert conflict
+        let conflict_close = try { StreamStore.close(mut store, "app-1".clone(), sid.clone(), "sess-b".clone(), Option.None<str>)?; false } catch { _ => true }
+        assert conflict_close
+
+        // After the writer disconnects, the stream is unbound and readable;
+        // a fresh writer session can rebind via start and keep appending.
+        StreamStore.writer_disconnect(mut store, "sess-a".clone())
+        let resumed = StreamStore.start(mut store, "app-1".clone(), "client-w".clone(), "".clone(), "".clone(), "sess-b".clone())?
+        assert resumed.resumed
+        assert resumed.stream_id == sid
+        assert resumed.offset == 3
+        let c1 = StreamChunk { offset: 3, data: "two".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let meta = StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-b".clone(), [c1], 3, false, Option.None<str>)?
+        assert meta.total_offset == 6
+        assert meta.writer_session == "sess-b"
+    }
+}
+
+@tag("postgres")
+test "streams reader resume from offset and unsubscribe" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-r".clone(), "".clone(), "".clone(), "sess-w".clone())?
+        let sid = started.stream_id.clone()
+        let c0 = StreamChunk { offset: 0, data: "hello".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let c1 = StreamChunk { offset: 5, data: "world".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c0], 0, false, Option.None<str>)?
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c1], 5, false, Option.None<str>)?
+
+        // Subscribing by client id resolves the same stream.
+        let by_client = StreamStore.subscribe(mut store, "app-1".clone(), "sess-r1".clone(), "".clone(), "client-r".clone(), 0, "evt-c1".clone())?
+        assert by_client.stream_id == sid
+
+        // A reconnecting reader resumes mid-stream and only sees the tail.
+        let mid = StreamStore.subscribe(mut store, "app-1".clone(), "sess-r2".clone(), sid.clone(), "".clone(), 5, "evt-c2".clone())?
+        assert mid.cursor == 5
+        let meta = match store.streams.lookup(sid.clone()) {
+            .Some(found) => found
+            .None => fail StreamError.MissingStream
+        }
+        let tail = StreamStore.reader_batch(mid.clone(), meta.clone())
+        assert tail.chunks.len() == 1
+        assert tail.chunks[0].data == "world"
+        assert tail.offset == 5
+
+        // Forward offsets clamp to the flushed cursor.
+        let ahead = StreamStore.subscribe(mut store, "app-1".clone(), "sess-r3".clone(), sid.clone(), "".clone(), 999, "evt-c3".clone())?
+        assert ahead.cursor == 10
+        // Negative offsets are rejected.
+        let neg = try { StreamStore.subscribe(mut store, "app-1".clone(), "sess-r4".clone(), sid.clone(), "".clone(), -1, "evt-c4".clone())?; false } catch { _ => true }
+        assert neg
+
+        // Unsubscribe by reader id is idempotent.
+        assert store.readers.len() == 3
+        let gone = StreamStore.unsubscribe(mut store, by_client.reader_id.clone())
+        assert gone
+        let gone_again = StreamStore.unsubscribe(mut store, by_client.reader_id.clone())
+        assert !gone_again
+        assert store.readers.len() == 2
+
+        // Unsubscribe by subscribe event id, scoped to the owning session.
+        let by_evt = StreamStore.unsubscribe_by_event(mut store, "sess-r2".clone(), "evt-c2".clone())
+        assert by_evt
+        let by_evt_again = StreamStore.unsubscribe_by_event(mut store, "sess-r2".clone(), "evt-c2".clone())
+        assert !by_evt_again
+        let wrong_session = StreamStore.unsubscribe_by_event(mut store, "sess-r2".clone(), "evt-c3".clone())
+        assert !wrong_session
+        assert store.readers.len() == 1
+
+        // Full disconnect removes the remaining reader and unbinds writers.
+        StreamStore.disconnect(mut store, "sess-r3".clone())
+        assert store.readers.len() == 0
+    }
+}
+
+@tag("postgres")
+test "streams poll delivers windows and terminal state" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-poll".clone(), "".clone(), "".clone(), "sess-w".clone())?
+        let sid = started.stream_id.clone()
+        let c0 = StreamChunk { offset: 0, data: "hello".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let c1 = StreamChunk { offset: 5, data: "world".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c0], 0, false, Option.None<str>)?
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c1], 5, false, Option.None<str>)?
+
+        let reader = StreamStore.subscribe(mut store, "app-1".clone(), "sess-r1".clone(), sid.clone(), "".clone(), 0, "evt-p1".clone())?
+        let first = StreamStore.poll_stream(mut store, sid.clone())
+        assert first.len() == 1
+        assert first[0].session_id == "sess-r1"
+        assert first[0].event_id == "evt-p1"
+        assert first[0].batch.chunks.len() == 2
+        assert first[0].batch.offset == 0
+        assert !first[0].batch.done
+        // Cursor advanced: no replay on the next poll.
+        let again = StreamStore.poll_stream(mut store, sid.clone())
+        assert again.len() == 0
+
+        // New content produces exactly one fresh window.
+        let c2 = StreamChunk { offset: 10, data: "!".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c2], 10, false, Option.None<str>)?
+        let second = StreamStore.poll_stream(mut store, sid.clone())
+        assert second.len() == 1
+        assert second[0].batch.chunks.len() == 1
+        assert second[0].batch.chunks[0].data == "!"
+        assert second[0].batch.offset == 10
+
+        // poll_reader advances the same cursor for direct reader polls.
+        let direct = StreamStore.poll_reader(mut store, reader.reader_id.clone())?
+        assert direct.chunks.len() == 0
+        assert direct.offset == 11
+        let unknown = try { StreamStore.poll_reader(mut store, "rd_nope".clone())?; false } catch { _ => true }
+        assert unknown
+
+        // Completion is delivered as a terminal batch even with no new data.
+        StreamStore.close(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), Option.None<str>)?
+        let final = StreamStore.poll_stream(mut store, sid.clone())
+        assert final.len() == 1
+        assert final[0].batch.done
+        assert final[0].batch.chunks.len() == 0
+        assert final[0].batch.offset == 11
+        let quiet = StreamStore.poll_stream(mut store, sid.clone())
+        assert quiet.len() == 0
+    }
+}
+
+@tag("postgres")
+test "streams max inflight window bounds deliveries" {
+    provide { std.sys.Host } {
+        let store = StreamStore.new("memory".clone(), "".clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-burst".clone(), "".clone(), "".clone(), "sess-w".clone())?
+        let sid = started.stream_id.clone()
+        let total: i64 = 0
+        let n: u64 = 0
+        while n < 20 {
+            let c = StreamChunk { offset: total, data: "x".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+            let m = StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c], total, false, Option.None<str>)?
+            total = m.total_offset
+            n += 1
+        }
+        assert total == 20
+
+        let reader = StreamStore.subscribe(mut store, "app-1".clone(), "sess-r1".clone(), sid.clone(), "".clone(), 0, "evt-b1".clone())?
+        let meta = match store.streams.lookup(sid.clone()) {
+            .Some(found) => found
+            .None => fail StreamError.MissingStream
+        }
+        let batch = StreamStore.reader_batch(reader.clone(), meta)
+        assert batch.chunks.len() == 16
+        assert batch.chunks[15].offset == 15
+
+        // The poll path advances the cursor so the remainder arrives next.
+        let first = StreamStore.poll_stream(mut store, sid.clone())
+        assert first.len() == 1
+        assert first[0].batch.chunks.len() == 16
+        let rest = StreamStore.poll_stream(mut store, sid.clone())
+        assert rest.len() == 1
+        assert rest[0].batch.chunks.len() == 4
+        assert rest[0].batch.chunks[0].offset == 16
+        let drained = StreamStore.poll_stream(mut store, sid.clone())
+        assert drained.len() == 0
+    }
+}
+
+@tag("postgres")
+test "streams file backend save load round trip" {
+    provide { std.sys.Host } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = std.path.join(base.clone(), "instant-blood-streams-roundtrip")
+        std.sys.Fs.make_dir_all(dir.clone())?
+
+        let store = StreamStore.new("file".clone(), dir.clone())
+        let started = StreamStore.start(mut store, "app-1".clone(), "client-fs".clone(), "tok-fs".clone(), "".clone(), "sess-w".clone())?
+        let sid = started.stream_id.clone()
+        let c0 = StreamChunk { offset: 0, data: "hello ".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let c1 = StreamChunk { offset: 6, data: "world".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c0], 0, false, Option.None<str>)?
+        StreamStore.append(mut store, "app-1".clone(), sid.clone(), "sess-w".clone(), [c1], 6, false, Option.None<str>)?
+        StreamStore.subscribe(mut store, "app-1".clone(), "sess-r1".clone(), sid.clone(), "".clone(), 6, "evt-fs".clone())?
+
+        StreamStore.save(store.clone())?
+        let loaded = StreamStore.load("file".clone(), dir.clone())?
+        assert loaded.streams.len() == 1
+        assert loaded.readers.len() == 1
+        // The id counter is restored so new ids cannot collide.
+        assert loaded.next_reader >= 1
+        let ok = match loaded.streams.lookup(sid.clone()) {
+            .Some(m) => m.total_offset == 11 && !m.done && m.chunks.len() == 2 && m.chunks[0].data == "hello " && m.chunks[1].data == "world" && m.client_id == "client-fs" && m.reconnect_token == "tok-fs"
+            .None => false
+        }
+        assert ok
+        let first_key = loaded.readers.keys()[0].clone()
+        let reader_ok = match loaded.readers.lookup(first_key.clone()) {
+            .Some(r) => r.stream_id == sid && r.cursor == 6 && r.event_id == "evt-fs"
+            .None => false
+        }
+        assert reader_ok
+        // The loaded store still serves resume by client id and keeps
+        // accepting appends under the new writer session.
+        let resumed = StreamStore.start(mut loaded, "app-1".clone(), "client-fs".clone(), "tok-fs".clone(), "".clone(), "sess-w2".clone())?
+        assert resumed.stream_id == sid
+        assert resumed.resumed
+        assert resumed.offset == 11
+        let c2 = StreamChunk { offset: 11, data: "more".clone(), done: false, abort_reason: "".clone(), has_abort_reason: false }
+        let rebound = StreamStore.append(mut loaded, "app-1".clone(), sid.clone(), "sess-w2".clone(), [c2], 11, false, Option.None<str>)?
+        assert rebound.total_offset == 15
+        assert rebound.writer_session == "sess-w2"
+
+        // Memory backends ignore persistence entirely.
+        let memory = StreamStore.new("memory".clone(), dir.clone())
+        StreamStore.save(memory.clone())?
+        let mem_loaded = StreamStore.load("memory".clone(), dir.clone())?
+        assert mem_loaded.streams.len() == 0
+
+        // Loading from a directory without a store file yields an empty store.
+        let fresh_dir = std.path.join(base.clone(), "instant-blood-streams-fresh")
+        let fresh = StreamStore.load("file".clone(), fresh_dir.clone())?
+        assert fresh.streams.len() == 0
+        assert fresh.next_reader == 0
+    }
+}

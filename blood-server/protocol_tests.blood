@@ -857,6 +857,167 @@ test "rooms are isolated by app and disconnect removes memberships and presence"
     assert !restarted.rooms.in_room("app-y", "same-id", "room")
 }
 
+test "stream ops cover start, append fan-out, resume, errors, and unsubscribe" {
+    let store = Store.new()
+    let writer = Session.new("w1")
+    let reader = Session.new("r1")
+    handle_message(mut store, mut writer, init_msg("app-a", "i1"), 1)
+    handle_message(mut store, mut reader, init_msg("app-a", "i2"), 2)
+
+    // Stream ops require an inited session.
+    let uninit = Session.new("u1")
+    let blocked = handle_message(mut store, mut uninit, r#"{"op":"start-stream","client-id":"c1","reconnect-token":"t","client-event-id":"e0"}"#, 3)
+    assert blocked.replies.len() == 1
+    assert blocked.replies[0].contains("\"op\":\"error\"")
+    assert blocked.replies[0].contains("`init` has not run for this session.")
+
+    let start = handle_message(mut store, mut writer, r#"{"op":"start-stream","client-id":"c1","reconnect-token":"tok","client-event-id":"st1"}"#, 4)
+    assert start.replies.len() == 1
+    assert start.replies[0].contains("\"op\":\"start-stream-ok\"")
+    assert start.replies[0].contains("\"client-event-id\":\"st1\"")
+    assert start.replies[0].contains("\"client-id\":\"c1\"")
+    assert start.replies[0].contains("\"stream-id\":\"st_0\"")
+    assert start.replies[0].contains("\"offset\":0")
+    assert start.peer_messages.len() == 0
+
+    // Subscribing before any data delivers nothing.
+    let sub = handle_message(mut store, mut reader, r#"{"op":"subscribe-stream","client-id":"c1","client-event-id":"sb1"}"#, 5)
+    assert sub.replies.len() == 0
+    assert sub.peer_messages.len() == 0
+
+    // Append flushes the writer and delivers readers; the subscriber here is a
+    // different session, so the delivery rides peer_messages.
+    let ap = handle_message(mut store, mut writer, r#"{"op":"append-stream","stream-id":"st_0","chunks":["hello","world"],"offset":0,"done":false,"client-event-id":"ap1"}"#, 6)
+    assert ap.replies.len() == 1
+    assert ap.replies[0].contains("\"op\":\"stream-flushed\"")
+    assert ap.replies[0].contains("\"stream-id\":\"st_0\"")
+    assert ap.replies[0].contains("\"offset\":10")
+    assert ap.replies[0].contains("\"done\":false")
+    assert ap.peer_messages.len() == 1
+    assert ap.peer_messages[0].app_id == "app-a"
+    assert ap.peer_messages[0].session_id == "r1"
+    assert ap.peer_messages[0].text.contains("\"op\":\"stream-append\"")
+    assert ap.peer_messages[0].text.contains("\"client-event-id\":\"sb1\"")
+    assert ap.peer_messages[0].text.contains("\"content\":\"helloworld\"")
+    assert ap.peer_messages[0].text.contains("\"offset\":0")
+
+    // Duplicate offsets are rejected with the error plus append-failed.
+    let dup = handle_message(mut store, mut writer, r#"{"op":"append-stream","stream-id":"st_0","chunks":["x"],"offset":0,"done":false,"client-event-id":"ap2"}"#, 7)
+    assert dup.replies.len() == 2
+    assert dup.replies[0].contains("\"op\":\"error\"")
+    assert dup.replies[0].contains("duplicate append offset")
+    assert dup.replies[0].contains("\"original-event\":{\"op\":\"append-stream\"}")
+    assert dup.replies[1].contains("\"op\":\"append-failed\"")
+    assert dup.replies[1].contains("\"stream-id\":\"st_0\"")
+
+    // Completing the stream delivers a terminal batch to the live reader.
+    let fin = handle_message(mut store, mut writer, r#"{"op":"append-stream","stream-id":"st_0","chunks":["!"],"offset":10,"done":true,"client-event-id":"ap3"}"#, 8)
+    assert fin.replies[0].contains("\"offset\":11")
+    assert fin.replies[0].contains("\"done\":true")
+    assert fin.peer_messages.len() == 1
+    assert fin.peer_messages[0].text.contains("\"content\":\"!\"")
+    assert fin.peer_messages[0].text.contains("\"done\":true")
+
+    // A late subscriber to the done stream gets the full snapshot exactly once.
+    let late = Session.new("r2")
+    handle_message(mut store, mut late, init_msg("app-a", "i3"), 9)
+    let sub2 = handle_message(mut store, mut late, r#"{"op":"subscribe-stream","client-id":"c1","client-event-id":"sb2"}"#, 10)
+    assert sub2.replies.len() == 1
+    assert sub2.replies[0].contains("\"op\":\"stream-append\"")
+    assert sub2.replies[0].contains("\"content\":\"helloworld!\"")
+    assert sub2.replies[0].contains("\"done\":true")
+    assert sub2.peer_messages.len() == 0
+
+    // Resume mid-stream: a subscriber at offset 3 only sees the tail.
+    let start2 = handle_message(mut store, mut writer, r#"{"op":"start-stream","client-id":"c2","reconnect-token":"tok2","client-event-id":"st2"}"#, 11)
+    assert start2.replies[0].contains("\"op\":\"start-stream-ok\"")
+    let parsed_ok = std.json.Value.parse(start2.replies[0]) ?? std.json.Value.Null
+    let sid = json_str_field(parsed_ok, "stream-id") ?? ""
+    assert sid.len() > 0
+    handle_message(mut store, mut writer, "{\"op\":\"append-stream\",\"stream-id\":\"${sid}\",\"chunks\":[\"abcdef\"],\"offset\":0,\"done\":false,\"client-event-id\":\"ap4\"}", 12)
+    let sub3 = handle_message(mut store, mut reader, "{\"op\":\"subscribe-stream\",\"stream-id\":\"${sid}\",\"offset\":3,\"client-event-id\":\"sb3\"}", 13)
+    assert sub3.replies.len() == 1
+    // Mid-chunk resume receives the containing chunk whole; the client
+    // discards the overlap against its own offset.
+    assert sub3.replies[0].contains("\"content\":\"abcdef\"")
+    assert sub3.replies[0].contains("\"offset\":0")
+
+    // After unsubscribing, appends no longer reach the reader.
+    let unsub = handle_message(mut store, mut reader, r#"{"op":"unsubscribe-stream","subscribe-event-id":"sb3"}"#, 14)
+    assert unsub.replies.len() == 0
+    assert unsub.peer_messages.len() == 0
+    let ap5 = handle_message(mut store, mut writer, "{\"op\":\"append-stream\",\"stream-id\":\"${sid}\",\"chunks\":[\"XY\"],\"offset\":6,\"done\":false,\"client-event-id\":\"ap5\"}", 15)
+    assert ap5.replies.len() == 1
+    assert ap5.peer_messages.len() == 0
+
+    // Unsubscribing twice is a validation error.
+    let unsub2 = handle_message(mut store, mut reader, r#"{"op":"unsubscribe-stream","subscribe-event-id":"sb3"}"#, 16)
+    assert unsub2.replies.len() == 1
+    assert unsub2.replies[0].contains("Stream subscription is missing.")
+
+    // Subscribe validation: no ids, unknown stream, and cross-app isolation.
+    let bad_sub = handle_message(mut store, mut reader, r#"{"op":"subscribe-stream","client-event-id":"bs"}"#, 17)
+    assert bad_sub.replies[0].contains("Must provide either a stream-id or a client-id")
+    let missing = handle_message(mut store, mut reader, r#"{"op":"subscribe-stream","stream-id":"st_nope","client-event-id":"ms"}"#, 18)
+    assert missing.replies[0].contains("stream does not exist")
+    let other = Session.new("o1")
+    handle_message(mut store, mut other, init_msg("app-b", "i4"), 19)
+    let cross = handle_message(mut store, mut other, r#"{"op":"subscribe-stream","client-id":"c1","client-event-id":"cx"}"#, 20)
+    assert cross.replies[0].contains("stream does not exist")
+}
+
+test "stream terminal append delivers backlog beyond one window before done" {
+    let store = Store.new()
+    let writer = Session.new("w1")
+    let reader = Session.new("r1")
+    handle_message(mut store, mut writer, init_msg("app-a", "i1"), 1)
+    handle_message(mut store, mut reader, init_msg("app-a", "i2"), 2)
+
+    let start = handle_message(mut store, mut writer, r#"{"op":"start-stream","client-id":"c1","reconnect-token":"tok","client-event-id":"st1"}"#, 3)
+    let sid = json_str_field(prt_json(start.replies[0].clone()), "stream-id") ?? ""
+    assert sid.len() > 0
+
+    // A live reader subscribes before the terminal append lands.
+    let sub = handle_message(mut store, mut reader, "{\"op\":\"subscribe-stream\",\"stream-id\":\"${sid}\",\"client-event-id\":\"sb1\"}", 4)
+    assert sub.replies.len() == 0
+    assert sub.peer_messages.len() == 0
+
+    // 20 chunks exceed the 16-chunk read window in a single done append.
+    let chunks = std.bytes.Bytes.new()
+    chunks.push_byte(0x5b)
+    let n: u64 = 0
+    while n < 20 {
+        if n > 0 {
+            chunks.push_byte(0x2c)
+        }
+        chunks.push_str("\"x\"")
+        n += 1
+    }
+    chunks.push_byte(0x5d)
+    let chunks_text = chunks.to_str() ?? "[]"
+    let ap = handle_message(mut store, mut writer, "{\"op\":\"append-stream\",\"stream-id\":\"${sid}\",\"chunks\":${chunks_text},\"offset\":0,\"done\":true,\"client-event-id\":\"ap1\"}", 5)
+    assert ap.replies.len() == 1
+    assert ap.replies[0].contains("\"op\":\"stream-flushed\"")
+    assert ap.replies[0].contains("\"offset\":20")
+    assert ap.replies[0].contains("\"done\":true")
+
+    // Every backlog window is delivered in order; only the window that reaches
+    // the end of the stream carries done, so the reader is not closed at 16.
+    assert ap.peer_messages.len() == 2
+    assert ap.peer_messages[0].session_id == "r1"
+    assert ap.peer_messages[0].text.contains("\"client-event-id\":\"sb1\"")
+    assert ap.peer_messages[0].text.contains("\"content\":\"xxxxxxxxxxxxxxxx\"")
+    assert ap.peer_messages[0].text.contains("\"offset\":0")
+    assert !ap.peer_messages[0].text.contains("\"done\":true")
+    assert ap.peer_messages[1].text.contains("\"content\":\"xxxx\"")
+    assert ap.peer_messages[1].text.contains("\"offset\":16")
+    assert ap.peer_messages[1].text.contains("\"done\":true")
+
+    // The terminal window finishes the reader; a later poll stays quiet.
+    let quiet = StreamStore.poll_stream(mut store.streams, sid.clone())
+    assert quiet.len() == 0
+}
+
 @tag("postgres")
 test "postgres init and queries hide system refresh token attrs and triples" {
     provide { std.sys.Host } {

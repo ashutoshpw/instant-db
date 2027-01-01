@@ -72,6 +72,9 @@ pub fn handle_message(mut store: Store, mut session: Session, text: str, now_ms:
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
     }
+    if is_stream_op(op) {
+        return handle_stream_op(mut store, session, op, parsed, event_id)
+    }
     HandleResult {
         replies: [error_json(event_id, op, "unsupported op")],
         refresh_app: Option.None<str>,
@@ -162,6 +165,9 @@ pub fn handle_message_with_storage(mut store: Store, mut session: Session, text:
     }
     if is_room_op(op) {
         return handle_room_op(mut store, session, op, parsed, event_id)
+    }
+    if is_stream_op(op) {
+        return handle_stream_op(mut store, session, op, parsed, event_id)
     }
     HandleResult {
         replies: [error_json(event_id, op, "unsupported op")],
@@ -656,6 +662,273 @@ priv fn handle_client_broadcast(mut store: Store, session: Session, msg: std.jso
         refresh_app: Option.None<str>,
         peer_messages: peers,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Streams: start-stream / append-stream / subscribe-stream / unsubscribe-stream.
+//
+// Wire shapes mirror the unmodified Instant client (packages/core Stream.ts)
+// and upstream session.clj. Deliveries ride HandleResult.peer_messages toward
+// reader sessions; a delivery addressed to the acting session itself goes out
+// through replies so same-connection readers are not dropped.
+
+priv fn is_stream_op(op: str) -> bool {
+    op == "start-stream" || op == "append-stream" || op == "subscribe-stream" || op == "unsubscribe-stream"
+}
+
+priv fn stream_error_result(event_id: str, op: str, message: str) -> HandleResult {
+    HandleResult {
+        replies: [error_json(event_id, op, message)],
+        refresh_app: Option.None<str>,
+        peer_messages: [],
+    }
+}
+
+priv fn handle_stream_op(mut store: Store, session: Session, op: str, msg: std.json.Value, event_id: str) -> HandleResult {
+    if !session.inited {
+        return stream_error_result(event_id, op, "`init` has not run for this session.")
+    }
+    if op == "start-stream" {
+        return handle_start_stream(mut store, session, msg, event_id)
+    }
+    if op == "append-stream" {
+        return handle_append_stream(mut store, session, msg, event_id)
+    }
+    if op == "subscribe-stream" {
+        return handle_subscribe_stream(mut store, session, msg, event_id)
+    }
+    handle_unsubscribe_stream(mut store, session, msg, event_id)
+}
+
+priv fn handle_start_stream(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let client_id = match json_str_field(msg.clone(), "client-id") {
+        .Some(v) => v
+        .None => return stream_error_result(event_id, "start-stream", "Stream is missing.")
+    }
+    let token = json_str_field(msg.clone(), "reconnect-token") ?? "".clone()
+    let rule_params = match json_get(msg.clone(), "rule-params") {
+        .Some(v) => if v.is_null() { "".clone() } else { v.encode() }
+        .None => "".clone()
+    }
+    let start = store.streams.start(session.app_id.clone(), client_id.clone(), token, rule_params, session.id.clone()) catch {
+        e => return stream_error_result(event_id, "start-stream", stream_error_message(e))
+    }
+    HandleResult {
+        replies: [start_stream_ok_json(event_id, client_id, start.stream_id, start.offset)],
+        refresh_app: Option.None<str>,
+        peer_messages: [],
+    }
+}
+
+priv fn handle_append_stream(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let stream_id = match json_str_field(msg.clone(), "stream-id") {
+        .Some(v) => v
+        .None => return stream_error_result(event_id, "append-stream", "Stream is missing.")
+    }
+    let offset = match json_get(msg.clone(), "offset") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n
+            .None => return stream_error_result(event_id, "append-stream", "offset must be a nonnegative integer.")
+        }
+        .None => return stream_error_result(event_id, "append-stream", "offset must be a nonnegative integer.")
+    }
+    let chunk_list = json_get(msg.clone(), "chunks") ?? std.json.Value.Null
+    if !chunk_list.is_array() {
+        return stream_error_result(event_id, "append-stream", "chunks must be an array of strings.")
+    }
+    let chunks: Vec<StreamChunk> = []
+    let i: u64 = 0
+    while i < chunk_list.len() {
+        let item = chunk_list.at(i) catch { _ => std.json.Value.Null }
+        let data = match item.as_str() {
+            .Some(s) => s
+            .None => return stream_error_result(event_id, "append-stream", "chunks must be an array of strings.")
+        }
+        chunks.push(StreamChunk { offset: 0, data: data, done: false, abort_reason: "".clone(), has_abort_reason: false })
+        i += 1
+    }
+    let done = json_bool_field(msg.clone(), "done", false)
+    let abort_reason: Option<str> = match json_str_field(msg.clone(), "abort-reason") {
+        .Some(v) => Option.Some(v)
+        .None => Option.None<str>
+    }
+    let meta = store.streams.append(session.app_id.clone(), stream_id.clone(), session.id.clone(), chunks, offset, done, abort_reason) catch {
+        e => {
+            let replies: Vec<str> = []
+            replies.push(error_json(event_id, "append-stream", stream_error_message(e)))
+            replies.push(append_failed_json(stream_id.clone()))
+            return HandleResult {
+                replies: replies,
+                refresh_app: Option.None<str>,
+                peer_messages: [],
+            }
+        }
+    }
+    let replies: Vec<str> = []
+    replies.push(stream_flushed_json(meta.stream_id.clone(), meta.total_offset, meta.done))
+    let peers: Vec<PeerMessage> = []
+    let deliveries = poll_stream_deliveries(mut store, stream_id.clone())
+    fan_out_stream_deliveries(mut replies, mut peers, session.app_id.clone(), session.id.clone(), deliveries)
+    HandleResult {
+        replies: replies,
+        refresh_app: Option.None<str>,
+        peer_messages: peers,
+    }
+}
+
+priv fn handle_subscribe_stream(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let stream_id = json_str_field(msg.clone(), "stream-id") ?? "".clone()
+    let client_id = json_str_field(msg.clone(), "client-id") ?? "".clone()
+    if stream_id.len() == 0 && client_id.len() == 0 {
+        return stream_error_result(event_id, "subscribe-stream", "Must provide either a stream-id or a client-id")
+    }
+    let offset = match json_get(msg.clone(), "offset") {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+    // Registration also covers done/aborted streams: poll_stream hands the new
+    // reader its terminal batch exactly once, matching upstream behavior.
+    let reader = store.streams.subscribe(session.app_id.clone(), session.id.clone(), stream_id.clone(), client_id.clone(), offset, event_id.clone()) catch {
+        e => return stream_error_result(event_id, "subscribe-stream", stream_error_message(e))
+    }
+    let replies: Vec<str> = []
+    let peers: Vec<PeerMessage> = []
+    let deliveries = poll_stream_deliveries(mut store, reader.stream_id.clone())
+    fan_out_stream_deliveries(mut replies, mut peers, session.app_id.clone(), session.id.clone(), deliveries)
+    HandleResult {
+        replies: replies,
+        refresh_app: Option.None<str>,
+        peer_messages: peers,
+    }
+}
+
+priv fn handle_unsubscribe_stream(mut store: Store, session: Session, msg: std.json.Value, event_id: str) -> HandleResult {
+    let subscribe_event_id = match json_str_field(msg.clone(), "subscribe-event-id") {
+        .Some(v) => v
+        .None => return stream_error_result(event_id, "unsubscribe-stream", "Stream subscription is missing.")
+    }
+    let removed = store.streams.unsubscribe_by_event(session.id.clone(), subscribe_event_id)
+    if !removed {
+        return stream_error_result(event_id, "unsubscribe-stream", "Stream subscription is missing.")
+    }
+    HandleResult {
+        replies: [],
+        refresh_app: Option.None<str>,
+        peer_messages: [],
+    }
+}
+
+// Polls readers once, then keeps polling while the stream is already terminal
+// so a backlog larger than one max_inflight window drains in this request.
+// Active streams stay windowed: the next append or subscribe triggers the next
+// poll instead of one request carrying the whole backlog.
+priv fn poll_stream_deliveries(mut store: Store, stream_id: str) -> Vec<StreamDelivery> {
+    let out: Vec<StreamDelivery> = []
+    let terminal = StreamStore.is_terminal(store.streams.clone(), stream_id.clone())
+    let batch = store.streams.poll_stream(stream_id.clone())
+    let j: u64 = 0
+    while j < batch.len() {
+        out.push(batch[j].clone())
+        j += 1
+    }
+    if terminal {
+        let more = batch.len() > 0
+        while more {
+            let next = store.streams.poll_stream(stream_id.clone())
+            let k: u64 = 0
+            while k < next.len() {
+                out.push(next[k].clone())
+                k += 1
+            }
+            if next.len() == 0 {
+                more = false
+            }
+        }
+    }
+    out
+}
+
+priv fn fan_out_stream_deliveries(mut replies: Vec<str>, mut peers: Vec<PeerMessage>, app_id: str, sender_session: str, deliveries: Vec<StreamDelivery>) {
+    let i: u64 = 0
+    while i < deliveries.len() {
+        let d = deliveries[i].clone()
+        let text = stream_append_json(d.event_id.clone(), d.batch.clone())
+        if d.session_id == sender_session {
+            replies.push(text)
+        } else {
+            peers.push(PeerMessage {
+                app_id: app_id.clone(),
+                session_id: d.session_id.clone(),
+                text: text,
+            })
+        }
+        i += 1
+    }
+}
+
+pub fn start_stream_ok_json(event_id: str, client_id: str, stream_id: str, offset: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"start-stream-ok\",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_str(",\"client-id\":")
+    json_escape_into(mut out, client_id)
+    out.push_str(",\"stream-id\":")
+    json_escape_into(mut out, stream_id)
+    out.push_str(",\"offset\":")
+    out.push_str(std.text.show(offset))
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+pub fn stream_flushed_json(stream_id: str, offset: i64, done: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"stream-flushed\",\"stream-id\":")
+    json_escape_into(mut out, stream_id)
+    out.push_str(",\"offset\":")
+    out.push_str(std.text.show(offset))
+    out.push_str(",\"done\":")
+    out.push_str(if done { "true" } else { "false" })
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+pub fn append_failed_json(stream_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"append-failed\",\"stream-id\":")
+    json_escape_into(mut out, stream_id)
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
+}
+
+// Live reader delivery: content carries the concatenated chunk data since
+// Blood's StreamStore has no file storage to hand out URLs for.
+pub fn stream_append_json(event_id: str, b: StreamReadBatch) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"stream-append\",\"client-event-id\":")
+    json_escape_into(mut out, event_id)
+    out.push_str(",\"stream-id\":")
+    json_escape_into(mut out, b.stream_id.clone())
+    out.push_str(",\"client-id\":")
+    json_escape_into(mut out, b.client_id.clone())
+    out.push_str(",\"offset\":")
+    out.push_str(std.text.show(b.offset))
+    let content = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.chunks.len() {
+        content.push_str(b.chunks[i].data.clone())
+        i += 1
+    }
+    out.push_str(",\"content\":")
+    json_escape_into(mut out, content.to_str() ?? "")
+    if b.done {
+        out.push_str(",\"done\":true")
+    }
+    if b.has_abort_reason {
+        out.push_str(",\"abort-reason\":")
+        json_escape_into(mut out, b.abort_reason.clone())
+    }
+    out.push_byte(0x7d)
+    out.to_str() ?? "{}"
 }
 
 pub fn error_json(event_id: str, op: str, message: str) -> str {
