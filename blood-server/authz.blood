@@ -47,7 +47,7 @@ pub fn has_scope_in(scopes: Vec<str>, scope: str) -> bool {
 // Consumes the caller; dashboard sessions and app-admin tokens carry no
 // scopes, so any scope check on them is false.
 pub fn has_scope(caller: Caller, scope: str) -> bool {
-    let scopes = caller.scopes
+    let scopes = caller.scopes.clone()
     has_scope_in(scopes, scope)
 }
 
@@ -62,7 +62,9 @@ pub enum AppRole {
     NoRole,
 }
 
-fn app_role_rank(r: AppRole) -> u64 {
+// Numeric rank (3 owner, 2 admin, 1 collaborator, 0 none) so callers and
+// tests can compare roles without enum equality.
+pub fn app_role_rank(r: AppRole) -> u64 {
     let out = 0
     match r {
         AppRole.Owner => { out = 3 },
@@ -128,7 +130,7 @@ pub fn resolve_app_role(caller: Caller, app: AppRef, memberships: Vec<Membership
     if caller.user_id == app.creator_id {
         return AppRole.Owner
     }
-    let org_opt = app.org_id
+    let org_opt = app.org_id.clone()
     let org = match org_opt {
         .Some(o) => o,
         .None => return AppRole.NoRole,
@@ -136,7 +138,7 @@ pub fn resolve_app_role(caller: Caller, app: AppRef, memberships: Vec<Membership
     let best = 0
     for m in memberships {
         if m.user_id == caller.user_id && m.org_id == org {
-            let rank = membership_role_rank(m.role)
+            let rank = membership_role_rank(m.role.clone())
             if rank > best {
                 best = rank
             }
@@ -163,7 +165,7 @@ pub struct ErrorEnvelope {
 pub fn envelope_to_json(e: ErrorEnvelope) -> str {
     let t = json_str(e.etype.clone())
     let m = json_str(e.message.clone())
-    let h_opt = e.hint
+    let h_opt = e.hint.clone()
     let hint_json = "".clone()
     let has_hint = false
     match h_opt {
@@ -190,7 +192,7 @@ fn az_allow() -> Decision {
 }
 
 fn az_deny(status: u64, etype: str, message: str, hint: Option<str>) -> Decision {
-    Decision { allowed: false, denial: .Some(ErrorEnvelope { status: status, etype: etype, message: message, hint: hint }) }
+    Decision { allowed: false, denial: .Some(ErrorEnvelope { status: status, etype: etype.clone(), message: message.clone(), hint: hint.clone() }) }
 }
 
 fn az_deny_unauthorized(message: str) -> Decision {
@@ -253,7 +255,7 @@ pub fn check_admin_token_binding(caller: Caller, requested_app_id: str) -> Optio
     if !is_admin {
         return .None
     }
-    let bound_opt = caller.bound_app_id
+    let bound_opt = caller.bound_app_id.clone()
     let bound = match bound_opt {
         .Some(id) => id,
         .None => "".clone(),
@@ -272,7 +274,7 @@ pub fn decide_read_app(caller: Caller, role: AppRole) -> Decision {
     if rank == 0 {
         return az_deny_unauthorized("You do not have access to this app")
     }
-    let scopes = caller.scopes
+    let scopes = caller.scopes.clone()
     if caller_is_scoped_token(caller) {
         if !has_scope_in(scopes, SCOPE_APPS_READ) {
             return az_deny_missing_scope(SCOPE_APPS_READ)
@@ -288,7 +290,7 @@ pub fn decide_write_schema_rules(caller: Caller, role: AppRole) -> Decision {
     if rank == 0 {
         return az_deny_unauthorized("You do not have access to this app")
     }
-    let scopes = caller.scopes
+    let scopes = caller.scopes.clone()
     if caller_is_scoped_token(caller) {
         if !has_scope_in(scopes, SCOPE_APPS_WRITE) {
             return az_deny_missing_scope(SCOPE_APPS_WRITE)
@@ -309,7 +311,7 @@ pub fn decide_regenerate_admin_token(caller: Caller, role: AppRole) -> Decision 
     if rank < 2 {
         return az_deny_unauthorized("Only the app owner or an org admin can regenerate the admin token")
     }
-    let scopes = caller.scopes
+    let scopes = caller.scopes.clone()
     if caller_is_scoped_token(caller) {
         if !has_scope_in(scopes, SCOPE_APPS_WRITE) {
             return az_deny_missing_scope(SCOPE_APPS_WRITE)
@@ -324,7 +326,7 @@ pub fn decide_delete_org_app(caller: Caller, role: AppRole) -> Decision {
     if rank < 2 {
         return az_deny_unauthorized("Only the app owner or an org admin can delete this app")
     }
-    let scopes = caller.scopes
+    let scopes = caller.scopes.clone()
     if caller_is_scoped_token(caller) {
         if !has_scope_in(scopes, SCOPE_APPS_WRITE) {
             return az_deny_missing_scope(SCOPE_APPS_WRITE)
@@ -339,7 +341,7 @@ pub fn decide_delete_personal_app(caller: Caller, role: AppRole) -> Decision {
     if rank != 3 {
         return az_deny_unauthorized("Only the app owner can delete a personal app")
     }
-    let scopes = caller.scopes
+    let scopes = caller.scopes.clone()
     if caller_is_scoped_token(caller) {
         if !has_scope_in(scopes, SCOPE_APPS_WRITE) {
             return az_deny_missing_scope(SCOPE_APPS_WRITE)
@@ -355,7 +357,7 @@ pub fn decide_superadmin_route(caller: Caller, write: bool) -> Decision {
     if !caller_is_scoped_token(caller) {
         return az_deny_unauthorized("Superadmin SDK routes require a personal access or OAuth token")
     }
-    let scopes = caller.scopes
+    let scopes = caller.scopes.clone()
     let needed = SCOPE_APPS_READ
     if write {
         needed = SCOPE_APPS_WRITE
