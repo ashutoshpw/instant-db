@@ -138,7 +138,7 @@ test "postgres server init loads persisted attrs and triples into fresh store" {
             .None => fail StorageError.Codec { message: "fresh store did not load app" },
         }
         assert db.tx_id == committed.tx_id
-        assert db.attrs.len() == 8
+        assert db.attrs.len() == 12
         assert db.attrs.contains(attr_title.clone())
         assert db.triples.len() == 1
         assert db.triples[0].e == entity
@@ -199,7 +199,7 @@ test "postgres server transact persists durable tx id and reloads in fresh sessi
             .None => fail StorageError.Codec { message: "fresh session did not load app" },
         }
         assert loaded.tx_id == durable_tx
-        assert loaded.attrs.len() == 8
+        assert loaded.attrs.len() == 12
         assert loaded.triples.len() == 1
         assert loaded.triples[0].e == entity
         assert loaded.triples[0].a == attr_id
