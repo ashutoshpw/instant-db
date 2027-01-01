@@ -559,3 +559,27 @@ migrations + seeded app/token, port 8940):
 - Independent exact-head re-review `review-pr13-57fd838d-20270101-1340` launched
   against published `57fd838d` (read-only, fresh DBs, port 8922, raw cap probe +
   full gate).
+
+### #28 re-review APPROVE at `311346a8` (13:41 UTC)
+
+- Independent exact-head re-review `review-auth-311346a8` on published
+  `311346a8` (worktree clean, HEAD == origin/feat/blood-auth-parity): **APPROVE**.
+  - MEDIUM fixed: `query_param`/`url_decode` (`server.blood:632-699`) +
+    header-first resolution (`server.blood:511-520`) mirror upstream
+    `req->app-id-untrusted!`; tests cover query fallback, header-over-query
+    precedence (code lands A never B), tenant binding both directions (403),
+    non-UUID from either source -> 400 `missing app id`.
+  - MINOR fixed: `link_guest` (`auth.blood:406`) called under upstream's exact
+    condition (`server.blood:575-584` vs `magic_code_auth.clj:303-308`);
+    `linkedPrimaryUser`/`linkedGuestUsers` attr faithful to
+    `system_catalog.clj:166-169`; both query-visible with `"catalog":"system"`
+    (not hidden), matching upstream; protocol secrecy assertions intact 4->5;
+    exactly one focused postgres test.
+  - Independent gate at exact head: fresh
+    `instant_blood_gate_reviewauth2_{test,mig}_test`, **117/117 passed**,
+    integration + restart ok.
+  - Non-blocking nits: duplicate query keys first-wins vs ring last-wins; blank
+    `app-id` header falls to query vs upstream error; malformed escapes drop
+    value (stricter); persistent: 400 shape vs upstream param-malformed, no
+    verify rate-limit, upstream re-points prior link while blood keeps first
+    (`ON CONFLICT DO NOTHING`, documented).
