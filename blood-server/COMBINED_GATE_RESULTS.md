@@ -487,3 +487,10 @@ migrations + seeded app/token, port 8940):
   focused postgres test extended; exact-head re-review to follow.
 - Separate CEL guest-impersonation requirement preserved (no conflation with
   admin body cap or admin stock tx ops).
+- Classified harness run on CEL `4d3d73ac` (post-edit, fresh stock DB, port
+  8940): `/tmp/opencode/stock-compare-cel-4d3d73ac-classified.json`; stock user
+  tx ops create+query/delete/link PASS (`countsAsStockUserTx:true`); `$attrs`
+  update row reported with `countsAsStockUserTx:false` and divergence
+  classification (not gating stock user-tx success); guest query remains the
+  separate Blood 403 fail-closed CEL requirement; as-email/as-token status
+  parity holds.
