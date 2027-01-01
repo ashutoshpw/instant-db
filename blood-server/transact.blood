@@ -415,8 +415,7 @@ priv fn stock_attr_uuid(etype: str, label: str) -> str {
     u.text()
 }
 
-// JSON text for one add-attr step wrapped in a single-element array (or ""
-// when the attr already exists).
+// JSON text for one add-attr step (or "" when the attr already exists).
 priv fn stock_missing_attr_text(db: AppDb, etype: str, label: str, ref_attr: bool) -> str {
     match db.find_fwd(etype, label) {
         .Some(_) => ""
