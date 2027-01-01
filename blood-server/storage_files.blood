@@ -565,7 +565,9 @@ priv fn file_query_param(target: str, name: str) -> Option<str> {
 
 // Compatibility probe mirroring auth.blood/auth_has_column: the minimum
 // canonical bootstrap may omit attrs.deletion_marked_at and the triples
-// t/deletion columns, so check before referencing them and fail closed.
+// t/deletion columns. Check column presence before referencing optional
+// columns; if the capability lookup itself fails, treat the column as
+// present so the deletion filters stay included and lookups fail closed.
 priv fn sf_has_column(mut storage: Storage, table: str, column: str) -> bool needs { std.sys.Net, std.sys.Poll } {
     let rows = storage.conn.query(
         "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name=$1 AND column_name=$2)",
@@ -689,14 +691,43 @@ priv fn file_delete_core(mut storage: Storage, head: str, body: [u8]) -> Option<
     for row in location_rows.rows {
         location_id = sf_row_opt_text(row, 0)?
     }
-    // 7. Hard-delete every triple of the entity in one transaction (no
-    //    deletion-flag filter: the entity goes away entirely).
-    let tx_deleted = try {
-        storage.conn.tx(|mut c: pg.Conn| -> i64 {
-            c.exec("DELETE FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity)], 733, .Auto)?
-        })?
-    } catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
-    let _ = tx_deleted
+    // 7. Hard-delete every triple of the entity through Storage.commit_plan
+    //    (no deletion-flag filter: the entity goes away entirely) so the
+    //    removal lands as one atomic transaction with a durable tx-history
+    //    row, matching upstream's transact delete. The plan is delete-only:
+    //    commit_plan's attrs join (which the system catalog attrs would
+    //    fail, see the upload path) is never exercised — the keys come from
+    //    the stored triples themselves.
+    let key_sql = "SELECT attr_id::text, value::text FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid"
+    let key_rows = storage.conn.query(key_sql, [pg.Param.uuid(aid), pg.Param.uuid(entity)], 739, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let keys: Vec<TripleKey> = []
+    for row in key_rows.rows {
+        let attr_text = sf_row_text_or_storage(row, 0)?
+        let value_text = sf_row_text_or_storage(row, 1)?
+        let value = std.json.Value.parse(value_text) catch { e => fail FileApiError.Storage { message: "stored triple value was not valid JSON: ${std.text.show(e)}" } }
+        keys.push(TripleKey { e: entity_text.clone(), a: attr_text, v: value })
+    }
+    let plan = TransactionPlan {
+        app_id: app_id.clone(),
+        attrs_upsert: [],
+        attrs_delete: [],
+        triples_upsert: [],
+        triples_delete: keys,
+    }
+    let committed = Storage.commit_plan(mut storage, app_id.clone(), plan) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let _ = committed
+    // The plan deletes by value_md5, so a stored value that fails the
+    // parse→encode round-trip would silently match no rows. Verify the
+    // entity is fully gone; otherwise surface a storage error instead of a
+    // false "deleted" response.
+    let left_rows = storage.conn.query("SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity)], 740, .Auto) catch { e => fail FileApiError.Storage { message: std.text.show(e) } }
+    let left = "0".clone()
+    for row in left_rows.rows {
+        left = sf_row_text_or_storage(row, 0)?
+    }
+    if left != "0" {
+        fail FileApiError.Storage { message: "file delete left ${left} triples behind" }
+    }
     // 8. Best-effort blob removal; a leftover row must not fail the request
     //    (upstream deletes the S3 object after the DB transaction).
     match location_id {

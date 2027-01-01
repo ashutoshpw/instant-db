@@ -482,3 +482,63 @@ test "postgres storage upload enforces the body cap: oversized Content-Length 41
         assert bad_err_at > 0
     }
 }
+
+// Delete tx-history coverage: DELETE /storage/files lands through
+// Storage.commit_plan so the removal is one atomic transaction with a
+// durable transactions row, the responses are the exact upstream bodies
+// ({"data":{"id":"<entity>"}} then {"data":{"id":null}}), and the
+// idempotent repeat allocates no extra transactions row.
+@tag("postgres")
+test "postgres storage delete records a durable transaction row with exact upstream bodies" {
+    provide { std.sys.Host } {
+        let storage = sft_open_storage()?
+        defer Storage.close(move storage)
+        let app_id = sft_new_uuid()?
+        defer sft_cleanup_app(mut storage, app_id.clone())
+        let user_id = sft_new_uuid()?
+        let aid = pg.decode_uuid(app_id.clone())?
+        let creator = pg.decode_uuid(SYSTEM_CREATOR.clone())?
+        let _ = sft_q_exec(mut storage, "INSERT INTO apps(id,creator_id,title) VALUES($1,$2,'files-test')", [pg.Param.uuid(aid), pg.Param.uuid(creator)], 745)?
+        assert create_app_user(mut storage, app_id.clone(), user_id.clone(), .None, "user".clone(), .None)
+        let token = "46799aab-dddd-4eee-8fff-000000000003"
+        assert create_refresh_token(mut storage, app_id.clone(), user_id.clone(), token.clone()).is_some()
+
+        // Upload with content-type and disposition headers so the entity
+        // carries 7 triples (strings and numbers round-trip through the
+        // delete-key selection).
+        let body = std.bytes.Bytes.new()
+        body.push_str("tx history please")
+        let up_head = "PUT /storage/upload HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\npath: tx/gone.txt\r\ncontent-type: text/plain\r\ncontent-disposition: inline\r\ncontent-length: 17\r\n\r\n"
+        let up = storage_upload_response(mut storage, up_head, body.view_of())
+        assert up.status == 200
+        let parsed = std.json.Value.parse(up.body) catch { _ => std.json.Value.Null }
+        let data = json_get(parsed.clone(), "data") ?? std.json.Value.Null
+        let entity_id = json_str_field(data, "id") ?? ""
+        assert entity_id.len() == 36
+        let entity_uuid = pg.decode_uuid(entity_id.clone())?
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 746)? == "7"
+
+        // Baseline: the upload itself allocated exactly one transactions row
+        // (auth helpers write none).
+        assert sft_q_text(mut storage, "SELECT count(*) FROM transactions WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 747)? == "1"
+
+        // Delete: 200 with the exact upstream body carrying the entity id.
+        let del_head = "DELETE /storage/files?filename=tx/gone.txt HTTP/1.1\r\napp-id: ${app_id}\r\nauthorization: Bearer ${token}\r\n\r\n"
+        let empty_body = std.bytes.Bytes.new()
+        let del = storage_delete_response(mut storage, del_head, empty_body.view_of())
+        assert del.status == 200
+        assert del.body == "{\"data\":{\"id\":\"${entity_id}\"}}"
+
+        // The delete committed exactly one durable transactions row and
+        // removed every triple of the entity plus the blob row.
+        assert sft_q_text(mut storage, "SELECT count(*) FROM transactions WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 748)? == "2"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM triples WHERE app_id=$1::uuid AND entity_id=$2::uuid", [pg.Param.uuid(aid), pg.Param.uuid(entity_uuid)], 749)? == "0"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM blood_file_blobs WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 750)? == "0"
+
+        // Idempotent repeat: exact null-id body and no extra transactions row.
+        let del_again = storage_delete_response(mut storage, del_head, empty_body.view_of())
+        assert del_again.status == 200
+        assert del_again.body == "{\"data\":{\"id\":null}}"
+        assert sft_q_text(mut storage, "SELECT count(*) FROM transactions WHERE app_id=$1::uuid", [pg.Param.uuid(aid)], 751)? == "2"
+    }
+}
