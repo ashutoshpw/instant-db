@@ -81,7 +81,7 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
     let storage: Option<Storage> = if in_memory {
         Option.None<Storage>
     } else {
-        let url = match db_url { .Some(v) => v, .None => { std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_DB_URL is required (or set INSTANT_BLOOD_IN_MEMORY=1)\n")?; std.os.exit(1); return } }
+        let url = match db_url { .Some(v) => v.clone(), .None => { std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_DB_URL is required (or set INSTANT_BLOOD_IN_MEMORY=1)\n")?; std.os.exit(1); return } }
         try { Option.Some(Storage.open(StorageConfig { url })?) } catch { e => { std.sys.Stdio.write_err_bytes("unable to open Blood Postgres storage: ${std.text.show(e)}\n")?; std.os.exit(1); return } }
     }
     defer close_storage(move storage)
@@ -104,36 +104,10 @@ pub fn serve(port: u16) needs { std.sys.Host, std.os.Libc, std.sys.Net, std.sys.
     }
     let scaling_env = scaling_resolve_env(channel_env, std.sys.Env.var("INSTANT_BLOOD_PROCESS_ID"), in_memory)?
     let notify_url: str = match db_url {
-        .Some(u) => u,
+        .Some(u) => u.clone(),
         .None => "".clone(),
     }
-    let notify: Option<NotifyConn> = Option.None<NotifyConn>
-    match scaling_env {
-        .Some(env) => {
-            let ch = match env.channel {
-                .Some(c) => c,
-                .None => "".clone(),
-            }
-            if !scaling_channel_valid(ch.clone()) {
-                std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_PG_NOTIFY_CHANNEL must be a plain identifier (letters, digits, _ or $; max 63 bytes)\n")?
-                std.os.exit(1)
-                return
-            }
-            let opened: Result<NotifyConn, pg.Error> = try {
-                .Ok(NotifyConn.open(notify_url.clone(), ch.clone())?)
-            } catch { err => .Err(err) }
-            match move opened {
-                .Err(err) => {
-                    std.sys.Stdio.write_err_bytes("unable to open Blood notify listener: ${std.text.show(err)}\n")?
-                    std.os.exit(1)
-                    return
-                }
-                .Ok(nc) => { notify = Option.Some(nc) }
-            }
-            std.sys.Stdio.write_out("instant-blood notify channel ${ch} process ${env.process_id}\n")?
-        }
-        .None => {}
-    }
+    let notify: Option<NotifyConn> = scaling_notify_open_for_serve(scaling_env, notify_url.clone())?
     defer scaling_notify_close(move notify)
     let notify_backoff_ms: u64 = SCALING_BACKOFF_INITIAL_MS
     let notify_next_retry_ms: u64 = 0
@@ -807,7 +781,7 @@ priv fn drain_ws(mut store: Store, mut conns: Vec<Conn>, idx: u64, mut storage: 
                     conns[idx].closed = true
                     break
                 }
-                handle_frame(mut store, mut conns, idx, frame, mut storage)?
+                handle_frame(mut store, mut conns, idx, frame, mut storage, mut notify, scaling_env)?
                 drop_prefix(mut conns[idx].inbuf, consumed)
             }
         }

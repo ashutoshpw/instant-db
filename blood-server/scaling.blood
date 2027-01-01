@@ -237,6 +237,37 @@ pub fn scaling_notify_close(move slot: Option<NotifyConn>) needs { std.sys.Net, 
     }
 }
 
+/// Startup open for serve (R8): validates the channel and opens the dedicated
+/// LISTEN conn. Invalid config or open failure exits (1) in the storage-open
+/// failure style; a disabled env returns None with zero behavior change (R1).
+pub fn scaling_notify_open_for_serve(env: Option<ScalingEnv>, url: str) -> Option<NotifyConn> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let e = match env {
+        .None => return Option.None<NotifyConn>,
+        .Some(e) => e,
+    }
+    let ch = match e.channel {
+        .Some(c) => c,
+        .None => return Option.None<NotifyConn>,
+    }
+    if !scaling_channel_valid(ch.clone()) {
+        std.sys.Stdio.write_err_bytes("INSTANT_BLOOD_PG_NOTIFY_CHANNEL must be a plain identifier (letters, digits, _ or $; max 63 bytes)\n")?
+        std.os.exit(1)
+        return Option.None<NotifyConn>
+    }
+    std.sys.Stdio.write_out("instant-blood notify channel ${ch} process ${e.process_id}\n")?
+    let opened: Result<NotifyConn, pg.Error> = try {
+        .Ok(NotifyConn.open(url, ch.clone())?)
+    } catch { err => .Err(err) }
+    match move opened {
+        .Err(err) => {
+            std.sys.Stdio.write_err_bytes("unable to open Blood notify listener: ${std.text.show(err)}\n")?
+            std.os.exit(1)
+            return Option.None<NotifyConn>
+        }
+        .Ok(nc) => Option.Some(nc),
+    }
+}
+
 /// Best-effort emit of the refresh envelope after a committed transact (R2/R3).
 /// Runs after the local reply is queued, so it can never delay or fail the
 /// request: on any failure the emitter conn is discarded and the next tick

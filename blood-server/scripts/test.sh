@@ -60,6 +60,9 @@ if [ ! -d node_modules/@instantdb/core ]; then
 fi
 INSTANT_BLOOD_PORT=$port node live.mjs
 SSL_PORT=$ssl_port node tls.mjs
+# Two-process scaling block: spawns its own servers on free ports sharing
+# INSTANT_BLOOD_DB_URL, with the notify channel enabled on that pair only.
+node scaling.mjs
 
 kill "$live_pid" 2>/dev/null || true
 wait "$live_pid" 2>/dev/null || true
