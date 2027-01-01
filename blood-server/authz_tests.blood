@@ -270,3 +270,71 @@ test "authz grounds ownership in apps.creator_id and binds admin tokens" {
         azt_expect_deny(decide_write_schema_rules(azt_pat_caller(owner_id.clone(), []), AppRole.Collaborator), 403, "missing-scope")
     }
 }
+
+fn azt_cleanup_org_all(mut storage: Storage, app_id: str, org_id: str, user_a: str, user_b: str) needs { std.sys.Net, std.sys.Poll } {
+    let aa = pg.decode_uuid(app_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aa)], 8710, .Auto)?; true } catch { _ => false }
+    // Members/invites cascade with the org.
+    let oid = pg.decode_uuid(org_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM orgs WHERE id=$1", [pg.Param.uuid(oid)], 8711, .Auto)?; true } catch { _ => false }
+    let ua = pg.decode_uuid(user_a) catch { e => return }
+    let ub = pg.decode_uuid(user_b) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1 OR id=$2", [pg.Param.uuid(ua), pg.Param.uuid(ub)], 8712, .Auto)?; true } catch { _ => false }
+}
+
+// Grounds resolve_app_role on real org_members rows: the org app has NULL
+// creator and org ownership, roles come from get_memberships_for_user.
+@tag("postgres")
+test "authz grounds org app roles in real org_members rows" {
+    provide { std.sys.Host } {
+        let storage = azt_open_storage()?
+        defer Storage.close(move storage)
+
+        let owner_id = azt_new_uuid()?
+        let member_id = azt_new_uuid()?
+        let org = create_org(mut storage, NewOrg { title: "authz-org".clone() })?
+        let app_id = azt_new_uuid()?
+        defer azt_cleanup_org_all(mut storage, app_id.clone(), org.id.clone(), owner_id.clone(), member_id.clone())
+
+        let ou = pg.decode_uuid(owner_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let mu = pg.decode_uuid(member_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = azt_exec(mut storage, "INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(ou), pg.Param.text("azt-org-${owner_id}@test.invalid")], 8713)?
+        let _ = azt_exec(mut storage, "INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(mu), pg.Param.text("azt-org-${member_id}@test.invalid")], 8714)?
+
+        // Org app: creator NULL, ownership via org_members.
+        create_org_app(mut storage, app_id.clone(), org.id.clone(), "authz-org-app")?
+        let owner_row = get_app_owner(mut storage, app_id.clone())? ?? fail StorageError.Codec { message: "org app missing" }
+        assert owner_row.creator_id.is_none()
+        assert owner_row.org_id == .Some(org.id.clone())
+
+        // Real membership rows with real uuids.
+        let m_owner = add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: owner_id.clone(), role: ORG_ROLE_OWNER.clone() })?
+        let m_member = add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: member_id.clone(), role: ORG_ROLE_MEMBER.clone() })?
+        assert m_owner.org_id == org.id
+        assert m_member.role == ORG_ROLE_MEMBER
+        let dup = try { add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: owner_id.clone(), role: ORG_ROLE_ADMIN.clone() })?; false } catch { e => match e { OrgError.Constraint { .. } => true, _ => false } }
+        assert dup
+
+        let app = azt_app(app_id.clone(), "".clone(), .Some(org.id.clone()))
+        let owner_memberships = get_memberships_for_user(mut storage, owner_id.clone())?
+        let owner_role = resolve_app_role(azt_session_caller(owner_id.clone()), app.clone(), owner_memberships)
+        assert app_role_rank(owner_role) == 2
+        azt_expect_allow(decide_delete_org_app(azt_session_caller(owner_id.clone()), owner_role))
+
+        let member_memberships = get_memberships_for_user(mut storage, member_id.clone())?
+        let member_role = resolve_app_role(azt_session_caller(member_id.clone()), app.clone(), member_memberships)
+        assert app_role_rank(member_role) == 0
+        azt_expect_deny(decide_delete_org_app(azt_session_caller(member_id.clone()), member_role), 401, "unauthorized")
+
+        // Demote the owner to admin: still rank 2. Then to collaborator:
+        // rank 1 — read allowed, delete denied.
+        let og = pg.decode_uuid(org.id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = azt_exec(mut storage, "UPDATE org_members SET role='admin' WHERE org_id=$1 AND user_id=$2", [pg.Param.uuid(og), pg.Param.uuid(ou)], 8715)?
+        let admin_role = resolve_app_role(azt_session_caller(owner_id.clone()), app.clone(), get_memberships_for_user(mut storage, owner_id.clone())?)
+        assert app_role_rank(admin_role) == 2
+        let _ = azt_exec(mut storage, "UPDATE org_members SET role='collaborator' WHERE org_id=$1 AND user_id=$2", [pg.Param.uuid(og), pg.Param.uuid(ou)], 8716)?
+        let collab_role = resolve_app_role(azt_session_caller(owner_id.clone()), app.clone(), get_memberships_for_user(mut storage, owner_id.clone())?)
+        assert app_role_rank(collab_role) == 1
+        azt_expect_deny(decide_delete_org_app(azt_session_caller(owner_id.clone()), collab_role), 401, "unauthorized")
+    }
+}

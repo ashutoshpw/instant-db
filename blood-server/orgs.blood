@@ -1,0 +1,400 @@
+namespace instant_blood
+
+// Org storage layer. Mirrors upstream server/src/instant/model/orgs.clj,
+// org_members.clj and member_invites.clj (org half) against the org relations
+// created by blood-server/storage_schema.blood (upstream migrations
+// 79_add_orgs / 80_org-invites). Later upstream org features are deferred:
+// no subscriptions/billing columns (82), no last-owner protection triggers
+// (86) — remove_org_member just deletes the row, and the database refuses
+// last-owner removal only on upstream-migrated databases (86 triggers).
+//
+// Roles are plain strings exactly as stored upstream. Org membership roles
+// are "owner" / "admin" / "member" / "collaborator"; authz.blood ranks
+// owner/admin as app admin, collaborator as collaborator and member as none.
+
+@derive(Eq, Show)
+pub enum OrgError {
+    Database { message: str },
+    Constraint { message: str },
+    Codec { message: str },
+    Invalid { message: str },
+    NotFound,
+}
+
+pub const ORG_ROLE_OWNER: str = "owner"
+pub const ORG_ROLE_ADMIN: str = "admin"
+pub const ORG_ROLE_MEMBER: str = "member"
+pub const ORG_ROLE_COLLABORATOR: str = "collaborator"
+
+pub struct NewOrg { pub title: str }
+
+pub struct Org {
+    pub id: str,
+    pub title: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+pub struct NewOrgMember {
+    pub org_id: str,
+    pub user_id: str,
+    pub role: str,
+}
+
+pub struct OrgMember {
+    pub id: str,
+    pub org_id: str,
+    pub user_id: str,
+    pub role: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+pub struct NewOrgInvite {
+    pub org_id: str,
+    pub inviter_id: str,
+    pub invitee_email: str,
+    pub invitee_role: str,
+}
+
+pub struct OrgInvite {
+    pub id: str,
+    pub org_id: str,
+    pub inviter_id: str,
+    pub invitee_role: str,
+    pub invitee_email: str,
+    pub status: str,
+    pub created_at: str,
+    pub sent_at: Option<str>,
+}
+
+// Who owns an app: a personal creator, an org, or neither (system rows).
+pub struct AppOwner {
+    pub creator_id: Option<str>,
+    pub org_id: Option<str>,
+}
+
+const ORG_TS: str = "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+const ORG_INVITE_TS: str = "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+
+priv fn org_sql_error(e: pg.Error) -> OrgError {
+    match e {
+        .Server(s) => .Database { message: s.message.clone() },
+        .Codec(message) => .Codec { message: message.clone() },
+        other => .Database { message: std.text.show(other) },
+    }
+}
+
+priv fn org_write_error(e: pg.Error) -> OrgError {
+    match e {
+        .Server(s) => {
+            if s.is_unique() {
+                .Constraint { message: s.message.clone() }
+            } else {
+                .Database { message: s.message.clone() }
+            }
+        }
+        other => org_sql_error(other),
+    }
+}
+
+priv fn org_uuid_param(value: str, label: str) -> pg.Param fails { OrgError } {
+    if value.len() == 0 {
+        fail .Invalid { message: "${label} is required" }
+    }
+    try { pg.Param.uuid(pg.decode_uuid(value)?) } catch { e => fail .Codec { message: "invalid ${label}: ${std.text.show(e)}" } }
+}
+
+priv fn org_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { OrgError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail .Codec { message: std.text.show(e) } },
+        .None => fail .Codec { message: "unexpected NULL in org row" },
+    }
+}
+
+priv fn org_row_opt_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> fails { OrgError } {
+    match row[i] {
+        .Some(bytes) => .Some(try { std.bytes.to_str(bytes)? } catch { e => fail .Codec { message: std.text.show(e) } }),
+        .None => .None,
+    }
+}
+
+priv fn org_valid_role(role: str, label: str) fails { OrgError } {
+    if role == ORG_ROLE_OWNER || role == ORG_ROLE_ADMIN || role == ORG_ROLE_MEMBER || role == ORG_ROLE_COLLABORATOR {
+        return
+    }
+    fail .Invalid { message: "invalid ${label} role: ${role}" }
+}
+
+priv fn org_valid_title(title: str) fails { OrgError } {
+    if title.len() == 0 || title.len() > 140 {
+        fail .Invalid { message: "org title must be between 1 and 140 characters" }
+    }
+}
+
+priv fn org_decode_row(row: Vec<Option<Vec<u8>>>) -> Org fails { OrgError } {
+    Org {
+        id: org_row_text(row, 0)?,
+        title: org_row_text(row, 1)?,
+        created_at: org_row_text(row, 2)?,
+        updated_at: org_row_text(row, 3)?,
+    }
+}
+
+priv fn org_decode_member_row(row: Vec<Option<Vec<u8>>>) -> OrgMember fails { OrgError } {
+    OrgMember {
+        id: org_row_text(row, 0)?,
+        org_id: org_row_text(row, 1)?,
+        user_id: org_row_text(row, 2)?,
+        role: org_row_text(row, 3)?,
+        created_at: org_row_text(row, 4)?,
+        updated_at: org_row_text(row, 5)?,
+    }
+}
+
+priv fn org_decode_invite_row(row: Vec<Option<Vec<u8>>>) -> OrgInvite fails { OrgError } {
+    OrgInvite {
+        id: org_row_text(row, 0)?,
+        org_id: org_row_text(row, 1)?,
+        inviter_id: org_row_text(row, 2)?,
+        invitee_role: org_row_text(row, 3)?,
+        invitee_email: org_row_text(row, 4)?,
+        status: org_row_text(row, 5)?,
+        created_at: org_row_text(row, 6)?,
+        sent_at: org_row_opt_text(row, 7)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Orgs
+// ---------------------------------------------------------------------------
+
+pub fn create_org(mut storage: Storage, input: NewOrg) -> Org needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { OrgError } {
+    org_valid_title(input.title.clone())?
+    let id = std.Uuid.v4() catch { e => fail .Codec { message: std.text.show(e) } }
+    let res = storage.conn.query("INSERT INTO orgs(id,title) VALUES($1,$2) RETURNING id::text, title, ${ORG_TS}", [pg.Param.uuid(id), pg.Param.text(input.title.clone())], 500, .Auto) catch { e => fail org_write_error(e) }
+    let out: Option<Org> = .None
+    for row in res.rows {
+        out = .Some(org_decode_row(row)?)
+        break
+    }
+    match out {
+        .Some(org) => org,
+        .None => fail .Database { message: "insert org returned no row" },
+    }
+}
+
+pub fn get_org(mut storage: Storage, id: str) -> Option<Org> needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let id_param = org_uuid_param(id, "org id")?
+    let res = storage.conn.query("SELECT id::text, title, ${ORG_TS} FROM orgs WHERE id=$1 LIMIT 1", [id_param], 501, .Auto) catch { e => fail org_sql_error(e) }
+    let out: Option<Org> = .None
+    for row in res.rows {
+        out = .Some(org_decode_row(row)?)
+        break
+    }
+    out
+}
+
+pub fn rename_org(mut storage: Storage, id: str, title: str) -> Org needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    org_valid_title(title.clone())?
+    let id_param = org_uuid_param(id, "org id")?
+    // update_updated_at_trigger bumps updated_at (bootstrap-created, matching
+    // upstream migration 79).
+    let res = storage.conn.query("UPDATE orgs SET title=$2 WHERE id=$1 RETURNING id::text, title, ${ORG_TS}", [id_param, pg.Param.text(title)], 502, .Auto) catch { e => fail org_write_error(e) }
+    let out: Option<Org> = .None
+    for row in res.rows {
+        out = .Some(org_decode_row(row)?)
+        break
+    }
+    match out {
+        .Some(org) => org,
+        .None => fail .NotFound,
+    }
+}
+
+pub fn delete_org(mut storage: Storage, id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let id_param = org_uuid_param(id, "org id")?
+    // Members and invites cascade with the org. Apps do NOT: apps.org_id has
+    // no cascade upstream ("No cascade on apps when the org is deleted.
+    // You'll have to delete the apps before deleting the org.", migration 79),
+    // so the database refuses this delete while any app still references the
+    // org; callers remove apps first.
+    let n = storage.conn.exec("DELETE FROM orgs WHERE id=$1", [id_param], 503, .Auto) catch { e => fail org_sql_error(e) }
+    n > 0
+}
+
+// ---------------------------------------------------------------------------
+// Org members
+// ---------------------------------------------------------------------------
+
+pub fn add_org_member(mut storage: Storage, input: NewOrgMember) -> OrgMember needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { OrgError } {
+    org_valid_role(input.role.clone(), "member")?
+    let org_param = org_uuid_param(input.org_id.clone(), "org_id")?
+    let user_param = org_uuid_param(input.user_id.clone(), "user_id")?
+    let id = std.Uuid.v4() catch { e => fail .Codec { message: std.text.show(e) } }
+    let res = storage.conn.query("INSERT INTO org_members(id,org_id,user_id,role) VALUES($1,$2,$3,$4) RETURNING id::text, org_id::text, user_id::text, role, ${ORG_TS}", [pg.Param.uuid(id), org_param, user_param, pg.Param.text(input.role.clone())], 504, .Auto) catch { e => fail org_write_error(e) }
+    let out: Option<OrgMember> = .None
+    for row in res.rows {
+        out = .Some(org_decode_member_row(row)?)
+        break
+    }
+    match out {
+        .Some(m) => m,
+        .None => fail .Database { message: "insert org_member returned no row" },
+    }
+}
+
+pub fn get_org_member(mut storage: Storage, org_id: str, user_id: str) -> Option<OrgMember> needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let org_param = org_uuid_param(org_id, "org_id")?
+    let user_param = org_uuid_param(user_id, "user_id")?
+    let res = storage.conn.query("SELECT id::text, org_id::text, user_id::text, role, ${ORG_TS} FROM org_members WHERE org_id=$1 AND user_id=$2 LIMIT 1", [org_param, user_param], 505, .Auto) catch { e => fail org_sql_error(e) }
+    let out: Option<OrgMember> = .None
+    for row in res.rows {
+        out = .Some(org_decode_member_row(row)?)
+        break
+    }
+    out
+}
+
+pub fn get_org_members(mut storage: Storage, org_id: str) -> Vec<OrgMember> needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let org_param = org_uuid_param(org_id, "org_id")?
+    let res = storage.conn.query("SELECT id::text, org_id::text, user_id::text, role, ${ORG_TS} FROM org_members WHERE org_id=$1 ORDER BY created_at, id", [org_param], 506, .Auto) catch { e => fail org_sql_error(e) }
+    let out: Vec<OrgMember> = []
+    for row in res.rows {
+        out.push(org_decode_member_row(row)?)
+    }
+    out
+}
+
+// Note: no Blood-side last-owner guard (upstream migration 86 is deferred).
+// On upstream-migrated databases the 86 triggers refuse removing or demoting
+// the last owner; on Blood-bootstrapped databases the delete succeeds.
+pub fn remove_org_member(mut storage: Storage, org_id: str, user_id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let org_param = org_uuid_param(org_id, "org_id")?
+    let user_param = org_uuid_param(user_id, "user_id")?
+    let n = storage.conn.exec("DELETE FROM org_members WHERE org_id=$1 AND user_id=$2", [org_param, user_param], 507, .Auto) catch { e => fail org_sql_error(e) }
+    n > 0
+}
+
+// ---------------------------------------------------------------------------
+// Org member invites
+// ---------------------------------------------------------------------------
+
+// Upsert by (org_id, invitee_email) exactly like upstream member_invites.clj
+// create!: a re-invite resets status to "pending", bumps sent_at and applies
+// the new role, keeping the original invite id and created_at.
+pub fn create_org_invite(mut storage: Storage, input: NewOrgInvite) -> OrgInvite needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { OrgError } {
+    org_valid_role(input.invitee_role.clone(), "invitee")?
+    if input.invitee_email.len() == 0 {
+        fail .Invalid { message: "invitee_email is required" }
+    }
+    let org_param = org_uuid_param(input.org_id.clone(), "org_id")?
+    let inviter_param = org_uuid_param(input.inviter_id.clone(), "inviter_id")?
+    let id = std.Uuid.v4() catch { e => fail .Codec { message: std.text.show(e) } }
+    let res = storage.conn.query("INSERT INTO org_member_invites(id,org_id,inviter_id,invitee_role,invitee_email,status,sent_at) VALUES($1,$2,$3,$4,$5,'pending',now()) ON CONFLICT (org_id,invitee_email) DO UPDATE SET status='pending', sent_at=now(), invitee_role=$4 RETURNING id::text, org_id::text, inviter_id::text, invitee_role, invitee_email, status, ${ORG_INVITE_TS}", [pg.Param.uuid(id), org_param, inviter_param, pg.Param.text(input.invitee_role.clone()), pg.Param.text(input.invitee_email.clone())], 508, .Auto) catch { e => fail org_write_error(e) }
+    let out: Option<OrgInvite> = .None
+    for row in res.rows {
+        out = .Some(org_decode_invite_row(row)?)
+        break
+    }
+    match out {
+        .Some(i) => i,
+        .None => fail .Database { message: "insert org_member_invite returned no row" },
+    }
+}
+
+pub fn get_org_invite(mut storage: Storage, id: str) -> Option<OrgInvite> needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let id_param = org_uuid_param(id, "invite id")?
+    let res = storage.conn.query("SELECT id::text, org_id::text, inviter_id::text, invitee_role, invitee_email, status, ${ORG_INVITE_TS} FROM org_member_invites WHERE id=$1 LIMIT 1", [id_param], 509, .Auto) catch { e => fail org_sql_error(e) }
+    let out: Option<OrgInvite> = .None
+    for row in res.rows {
+        out = .Some(org_decode_invite_row(row)?)
+        break
+    }
+    out
+}
+
+pub fn get_org_invites(mut storage: Storage, org_id: str) -> Vec<OrgInvite> needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let org_param = org_uuid_param(org_id, "org_id")?
+    let res = storage.conn.query("SELECT id::text, org_id::text, inviter_id::text, invitee_role, invitee_email, status, ${ORG_INVITE_TS} FROM org_member_invites WHERE org_id=$1 ORDER BY created_at, id", [org_param], 510, .Auto) catch { e => fail org_sql_error(e) }
+    let out: Vec<OrgInvite> = []
+    for row in res.rows {
+        out.push(org_decode_invite_row(row)?)
+    }
+    out
+}
+
+pub fn set_org_invite_status(mut storage: Storage, id: str, status: str) -> OrgInvite needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    if status.len() == 0 {
+        fail .Invalid { message: "status is required" }
+    }
+    let id_param = org_uuid_param(id, "invite id")?
+    let res = storage.conn.query("UPDATE org_member_invites SET status=$2 WHERE id=$1 RETURNING id::text, org_id::text, inviter_id::text, invitee_role, invitee_email, status, ${ORG_INVITE_TS}", [id_param, pg.Param.text(status)], 511, .Auto) catch { e => fail org_write_error(e) }
+    let out: Option<OrgInvite> = .None
+    for row in res.rows {
+        out = .Some(org_decode_invite_row(row)?)
+        break
+    }
+    match out {
+        .Some(i) => i,
+        .None => fail .NotFound,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Org-owned apps and memberships
+// ---------------------------------------------------------------------------
+
+// Creates an app owned by an org: creator_id NULL, org must already exist.
+// Mirrors upstream dash restore/app-create behavior where org ownership
+// replaces the creator (creator-id = nil when org-id is given).
+pub fn create_org_app(mut storage: Storage, app_id: str, org_id: str, title: str) -> () needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let app_param = org_uuid_param(app_id, "app_id")?
+    let org_param = org_uuid_param(org_id, "org_id")?
+    if title.len() == 0 {
+        fail .Invalid { message: "title is required" }
+    }
+    let count = org_query_count(mut storage, "SELECT count(*)::text FROM orgs WHERE id=$1", [org_param.clone()], 512)?
+    if count == 0 { fail .NotFound }
+    let n = storage.conn.exec("INSERT INTO apps(id,creator_id,title,org_id) VALUES($1,NULL,$3,$4)", [app_param, pg.Param.ext(pg.UUID, false, .None), pg.Param.text(title), org_param], 513, .Auto) catch { e => fail org_write_error(e) }
+    if n != 1 { fail .Database { message: "insert org app did not affect exactly one row" } }
+}
+
+// Reads apps.creator_id / apps.org_id for an app; .None when the app does
+// not exist.
+pub fn get_app_owner(mut storage: Storage, app_id: str) -> Option<AppOwner> needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let app_param = org_uuid_param(app_id, "app_id")?
+    let res = storage.conn.query("SELECT creator_id::text, org_id::text FROM apps WHERE id=$1 LIMIT 1", [app_param], 514, .Auto) catch { e => fail org_sql_error(e) }
+    let out: Option<AppOwner> = .None
+    for row in res.rows {
+        out = .Some(AppOwner { creator_id: org_row_opt_text(row, 0)?, org_id: org_row_opt_text(row, 1)? })
+        break
+    }
+    out
+}
+
+// Org memberships for one user, shaped for authz.resolve_app_role.
+pub fn get_memberships_for_user(mut storage: Storage, user_id: str) -> Vec<Membership> needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let user_param = org_uuid_param(user_id, "user_id")?
+    let res = storage.conn.query("SELECT user_id::text, org_id::text, role FROM org_members WHERE user_id=$1 ORDER BY created_at, id", [user_param], 515, .Auto) catch { e => fail org_sql_error(e) }
+    let out: Vec<Membership> = []
+    for row in res.rows {
+        out.push(Membership {
+            user_id: org_row_text(row, 0)?,
+            org_id: org_row_text(row, 1)?,
+            role: org_row_text(row, 2)?,
+        })
+    }
+    out
+}
+
+priv fn org_query_count(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { OrgError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail org_sql_error(e) }
+    let out = 0
+    for row in res.rows {
+        let text = org_row_text(row, 0)?
+        out = try { std.num.parse_i64(text)? } catch { _ => fail .Codec { message: "invalid count row: ${text}" } }
+        break
+    }
+    out
+}

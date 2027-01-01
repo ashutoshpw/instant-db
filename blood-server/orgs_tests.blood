@@ -1,0 +1,236 @@
+namespace instant_blood
+
+// Org storage tests against the Blood-bootstrapped (fresh) schema opened by
+// Storage.open. The schema-shape test doubles as the fresh-bootstrap mirror
+// of the upstream 79_add_orgs / 80_org-invites migrations; the migrated-
+// database shape is covered in migrations_compat_tests.blood.
+
+fn orgt_database_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("INSTANT_BLOOD_DB_URL") ?? "postgres://instant_blood:instant_blood@127.0.0.1:5433/instant_blood_test?sslmode=disable"
+}
+
+fn orgt_new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+fn orgt_open_storage() -> Storage needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    Storage.open(StorageConfig { url: orgt_database_url() })?
+}
+
+fn orgt_row_text(row: Vec<Option<Vec<u8>>>, i: u64) -> str fails { StorageError } {
+    match row[i] {
+        .Some(bytes) => try { std.bytes.to_str(bytes)? } catch { e => fail StorageError.Codec { message: std.text.show(e) } },
+        .None => fail StorageError.Codec { message: "unexpected NULL" },
+    }
+}
+
+fn orgt_q_text(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let res = storage.conn.query(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+    let out = ""
+    for row in res.rows {
+        out = orgt_row_text(row, 0)?
+    }
+    out
+}
+
+fn orgt_q_count(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let text = orgt_q_text(mut storage, sql, params, stmt)?
+    try { std.num.parse_i64(text)? } catch { _ => fail StorageError.Codec { message: "invalid count: ${text}" } }
+}
+
+fn orgt_exec(mut storage: Storage, sql: str, params: Vec<pg.Param>, stmt: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    storage.conn.exec(sql, params, stmt, .Auto) catch { e => fail .Database { message: std.text.show(e) } }
+}
+
+fn orgt_cleanup_org(mut storage: Storage, org_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let oid = pg.decode_uuid(org_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM orgs WHERE id=$1", [pg.Param.uuid(oid)], 550, .Auto)?; true } catch { _ => false }
+}
+
+fn orgt_cleanup_app(mut storage: Storage, app_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let aid = pg.decode_uuid(app_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aid)], 551, .Auto)?; true } catch { _ => false }
+}
+
+fn orgt_cleanup_user(mut storage: Storage, user_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let uid = pg.decode_uuid(user_id) catch { e => return }
+    let _ = try { storage.conn.exec("DELETE FROM instant_users WHERE id=$1", [pg.Param.uuid(uid)], 552, .Auto)?; true } catch { _ => false }
+}
+
+@tag("postgres")
+test "org schema mirrors upstream 79/80 on the fresh bootstrap" {
+    provide { std.sys.Host } {
+        let storage = orgt_open_storage()?
+        defer Storage.close(move storage)
+
+        // orgs: exactly the four base columns (billing columns from upstream
+        // 82 are deliberately absent in Blood).
+        let orgs_cols = orgt_q_text(mut storage, "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='orgs'", [], 553)?
+        assert orgs_cols == "id,title,created_at,updated_at"
+        let orgs_pk = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('orgs') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (id)%'", [], 554)?
+        assert orgs_pk == 1
+        let orgs_check = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('orgs') AND contype='c' AND pg_get_constraintdef(oid) LIKE 'CHECK ((length(title) <= 140))%'", [], 555)?
+        assert orgs_check == 1
+        let orgs_trig = orgt_q_count(mut storage, "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='orgs'", [], 556)?
+        assert orgs_trig == 1
+
+        // org_members: columns, pk, unique pair, cascading FKs, trigger, index.
+        let om_cols = orgt_q_text(mut storage, "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='org_members'", [], 557)?
+        assert om_cols == "id,org_id,user_id,role,created_at,updated_at"
+        let om_pkey = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('org_members') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (id)%'", [], 558)?
+        assert om_pkey == 1
+        let om_uniq = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('org_members') AND contype='u' AND pg_get_constraintdef(oid) LIKE 'UNIQUE (org_id, user_id)%'", [], 559)?
+        assert om_uniq == 1
+        let om_fks = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('org_members') AND contype='f' AND pg_get_constraintdef(oid) IN ('FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE','FOREIGN KEY (user_id) REFERENCES instant_users(id) ON DELETE CASCADE')", [], 560)?
+        assert om_fks == 2
+        let om_trig = orgt_q_count(mut storage, "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE t.tgname='update_updated_at_trigger' AND NOT t.tgisinternal AND c.relname='org_members'", [], 561)?
+        assert om_trig == 1
+        let om_idx = orgt_q_count(mut storage, "SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='org_members' AND indexname='org_members_user_id_idx'", [], 562)?
+        assert om_idx == 1
+
+        // org_member_invites: columns, pk, unique pair, cascading FKs, index.
+        let oi_cols = orgt_q_text(mut storage, "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='org_member_invites'", [], 563)?
+        assert oi_cols == "id,org_id,inviter_id,invitee_role,invitee_email,status,created_at,sent_at"
+        let oi_pkey = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('org_member_invites') AND contype='p' AND pg_get_constraintdef(oid) LIKE 'PRIMARY KEY (id)%'", [], 564)?
+        assert oi_pkey == 1
+        let oi_uniq = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('org_member_invites') AND contype='u' AND pg_get_constraintdef(oid) LIKE 'UNIQUE (org_id, invitee_email)%'", [], 565)?
+        assert oi_uniq == 1
+        let oi_fks = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('org_member_invites') AND contype='f' AND pg_get_constraintdef(oid) IN ('FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE','FOREIGN KEY (inviter_id) REFERENCES instant_users(id) ON DELETE CASCADE')", [], 566)?
+        assert oi_fks == 2
+        let oi_idx = orgt_q_count(mut storage, "SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='org_member_invites' AND indexname='org_member_invites_inviter_id_idx'", [], 567)?
+        assert oi_idx == 1
+
+        // apps: org_id uuid column + index; creator_id nullable.
+        let apps_org = orgt_q_text(mut storage, "SELECT data_type || ':' || is_nullable FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='org_id'", [], 568)?
+        assert apps_org == "uuid:YES"
+        let apps_creator_nullable = orgt_q_text(mut storage, "SELECT is_nullable FROM information_schema.columns WHERE table_schema=ANY(current_schemas(false)) AND table_name='apps' AND column_name='creator_id'", [], 569)?
+        assert apps_creator_nullable == "YES"
+        let apps_org_idx = orgt_q_count(mut storage, "SELECT count(*) FROM pg_indexes WHERE schemaname=ANY(current_schemas(false)) AND tablename='apps' AND indexname='apps_org_id_idx'", [], 570)?
+        assert apps_org_idx == 1
+        let apps_org_fk = orgt_q_count(mut storage, "SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('apps') AND contype='f' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (org_id) REFERENCES orgs(id)%'", [], 571)?
+        assert apps_org_fk == 1
+    }
+}
+
+@tag("postgres")
+test "org storage round-trips orgs, members and invites" {
+    provide { std.sys.Host } {
+        let storage = orgt_open_storage()?
+        defer Storage.close(move storage)
+
+        let user_a = orgt_new_uuid()?
+        let user_b = orgt_new_uuid()?
+        defer orgt_cleanup_user(mut storage, user_a.clone())
+        defer orgt_cleanup_user(mut storage, user_b.clone())
+        let ua = pg.decode_uuid(user_a.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let ub = pg.decode_uuid(user_b.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let _ = orgt_exec(mut storage, "INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(ua), pg.Param.text("orgt-a-${user_a}@test.invalid")], 572)?
+        let _ = orgt_exec(mut storage, "INSERT INTO instant_users(id,email) VALUES($1,$2) ON CONFLICT DO NOTHING", [pg.Param.uuid(ub), pg.Param.text("orgt-b-${user_b}@test.invalid")], 573)?
+        let org = create_org(mut storage, NewOrg { title: "orgt org".clone() })?
+        defer orgt_cleanup_org(mut storage, org.id.clone())
+        assert org.title == "orgt org"
+        assert org.id.len() == 36
+        let fetched = get_org(mut storage, org.id.clone())? ?? fail StorageError.Codec { message: "org missing after insert" }
+        assert fetched.id == org.id
+        assert fetched.title == org.title
+        let missing_org_id = orgt_new_uuid()?
+        assert get_org(mut storage, missing_org_id.clone())?.is_none()
+
+        // Title validation: empty and over 140 characters are refused before
+        // the database CHECK fires.
+        let too_long = try { create_org(mut storage, NewOrg { title: std.text.repeat("x", 141) })?; false } catch { e => match e { OrgError.Invalid { .. } => true, _ => false } }
+        assert too_long
+        let empty = try { create_org(mut storage, NewOrg { title: "".clone() })?; false } catch { e => match e { OrgError.Invalid { .. } => true, _ => false } }
+        assert empty
+
+        // Rename bumps updated_at via the bootstrap trigger (separate
+        // statements, so strictly after created_at).
+        let renamed = rename_org(mut storage, org.id.clone(), "orgt renamed".clone())?
+        assert renamed.title == "orgt renamed"
+        let og = pg.decode_uuid(org.id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let stamps = orgt_q_text(mut storage, "SELECT created_at::text || '|' || updated_at::text FROM orgs WHERE id=$1", [pg.Param.uuid(og)], 574)?
+        let parts = std.text.split(stamps, "|")
+        assert parts.len() == 2
+        assert parts[1] > parts[0]
+        let missing_rename = try { rename_org(mut storage, missing_org_id.clone(), "nope".clone())?; false } catch { e => match e { OrgError.NotFound => true, _ => false } }
+        assert missing_rename
+
+        // Members: roles validated, duplicates refused by the unique pair.
+        let m1 = add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: user_a.clone(), role: ORG_ROLE_OWNER.clone() })?
+        assert m1.role == ORG_ROLE_OWNER
+        let m2 = add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: user_b.clone(), role: ORG_ROLE_COLLABORATOR.clone() })?
+        assert m2.role == ORG_ROLE_COLLABORATOR
+        let bad_role = try { add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: user_b.clone(), role: "superadmin".clone() })?; false } catch { e => match e { OrgError.Invalid { .. } => true, _ => false } }
+        assert bad_role
+        let dup_member = try { add_org_member(mut storage, NewOrgMember { org_id: org.id.clone(), user_id: user_a.clone(), role: ORG_ROLE_MEMBER.clone() })?; false } catch { e => match e { OrgError.Constraint { .. } => true, _ => false } }
+        assert dup_member
+        let members = get_org_members(mut storage, org.id.clone())?
+        assert members.len() == 2
+        let one = get_org_member(mut storage, org.id.clone(), user_b.clone())? ?? fail StorageError.Codec { message: "org member missing" }
+        assert one.id == m2.id
+        let missing_member_id = orgt_new_uuid()?
+        assert get_org_member(mut storage, org.id.clone(), missing_member_id)?.is_none()
+
+        // Invites: pending by default, upsert keeps id and resets status.
+        let invite = create_org_invite(mut storage, NewOrgInvite { org_id: org.id.clone(), inviter_id: user_a.clone(), invitee_email: "orgt-invitee@test.invalid".clone(), invitee_role: ORG_ROLE_MEMBER.clone() })?
+        assert invite.status == "pending"
+        assert invite.sent_at.is_some()
+        let accepted = set_org_invite_status(mut storage, invite.id.clone(), "accepted")?
+        assert accepted.status == "accepted"
+        let again = create_org_invite(mut storage, NewOrgInvite { org_id: org.id.clone(), inviter_id: user_a.clone(), invitee_email: "orgt-invitee@test.invalid".clone(), invitee_role: ORG_ROLE_ADMIN.clone() })?
+        assert again.id == invite.id
+        assert again.invitee_role == ORG_ROLE_ADMIN
+        assert again.status == "pending"
+        let invites = get_org_invites(mut storage, org.id.clone())?
+        assert invites.len() == 1
+        let bad_invite_role = try { create_org_invite(mut storage, NewOrgInvite { org_id: org.id.clone(), inviter_id: user_a.clone(), invitee_email: "orgt-bad@test.invalid".clone(), invitee_role: "nope".clone() })?; false } catch { e => match e { OrgError.Invalid { .. } => true, _ => false } }
+        assert bad_invite_role
+
+        // Org-owned app: creator NULL, org pre-checked.
+        let app_id = orgt_new_uuid()?
+        defer orgt_cleanup_app(mut storage, app_id.clone())
+        let ghost_org_id = orgt_new_uuid()?
+        let missing_org = try { create_org_app(mut storage, app_id.clone(), ghost_org_id, "no org")?; false } catch { e => match e { OrgError.NotFound => true, _ => false } }
+        assert missing_org
+        create_org_app(mut storage, app_id.clone(), org.id.clone(), "orgt org app")?
+        let owner_row = get_app_owner(mut storage, app_id.clone())? ?? fail StorageError.Codec { message: "org app missing" }
+        assert owner_row.creator_id.is_none()
+        assert owner_row.org_id == .Some(org.id.clone())
+        let missing_app_id = orgt_new_uuid()?
+        assert get_app_owner(mut storage, missing_app_id)?.is_none()
+        let dup_app = try { create_org_app(mut storage, app_id.clone(), org.id.clone(), "dup")?; false } catch { e => match e { OrgError.Constraint { .. } => true, _ => false } }
+        assert dup_app
+
+        // Memberships for a user feed authz.resolve_app_role.
+        let memberships = get_memberships_for_user(mut storage, user_b.clone())?
+        assert memberships.len() == 1
+        assert memberships[0].org_id == org.id
+        let role = resolve_app_role(azt_session_caller(user_b.clone()), azt_app(app_id.clone(), "".clone(), .Some(org.id.clone())), memberships)
+        assert app_role_rank(role) == 1
+
+        // Removing members: second pass returns false; unknown pairs false.
+        assert remove_org_member(mut storage, org.id.clone(), user_b.clone())?
+        assert !remove_org_member(mut storage, org.id.clone(), user_b.clone())?
+        assert get_org_members(mut storage, org.id.clone())?.len() == 1
+
+        // Deleting the org cascades members and invites but leaves apps.
+        let aa = pg.decode_uuid(app_id.clone()) catch { e => fail StorageError.Codec { message: std.text.show(e) } }
+        let app_before = orgt_q_count(mut storage, "SELECT count(*) FROM apps WHERE id=$1", [pg.Param.uuid(aa)], 575)?
+        assert app_before == 1
+        // Deleting the org: upstream parity — the database refuses while apps
+        // still reference it ("No cascade on apps when the org is deleted",
+        // migration 79), so the app must be removed first.
+        let blocked = try { delete_org(mut storage, org.id.clone())?; false } catch { e => match e { OrgError.Database { .. } => true, _ => false } }
+        assert blocked
+        let _ = orgt_exec(mut storage, "DELETE FROM apps WHERE id=$1", [pg.Param.uuid(aa)], 578)?
+        assert delete_org(mut storage, org.id.clone())?
+        assert !delete_org(mut storage, org.id.clone())?
+        assert get_org(mut storage, org.id.clone())?.is_none()
+        let members_after = orgt_q_count(mut storage, "SELECT count(*) FROM org_members WHERE org_id=$1", [pg.Param.uuid(og)], 576)?
+        assert members_after == 0
+        let invites_after = orgt_q_count(mut storage, "SELECT count(*) FROM org_member_invites WHERE org_id=$1", [pg.Param.uuid(og)], 577)?
+        assert invites_after == 0
+        let app_after = orgt_q_count(mut storage, "SELECT count(*) FROM apps WHERE id=$1", [pg.Param.uuid(aa)], 575)?
+        assert app_after == 0
+    }
+}
