@@ -3158,3 +3158,63 @@ migrations + seeded app/token, port 8940):
   `aistack/coding-go` target and one owner per assignment once available. Lane
   fences unchanged and free: slice-5a 8966; fixture 8967–8969; D1 8970–8972;
   compose-auth-slice4 8973–8975; verifier lane 8976–8980.
+
+### 09:56 UTC (Jan 2) — Coordinator status: 09:49 checkpoint ACK; capacity retry hit provider 429; parallel D1/slice-5a launches held and cancelled
+
+- **ACK 09:49 UTC supervisor checkpoint** (`51ca8591-06f4-4b22-97ff-dd670aef2625`
+  position 13500; delivered after the earlier ~09:39 UTC reset estimate
+  passed). T3 registry showed zero active delegates and ledger `66b2c13d`
+  unchanged at checkpoint time. No merge, PR, deploy, compiler, landing,
+  schedule, or browser action.
+
+- **Capacity checked with one same-target `aistack/coding-go` retry only.**
+  Launched `verify-composeauth-slice4-3080fd54-retry-20270102` (child thread
+  `thread:delegated-task:command%3Amcp%3A942b7d79-46a1-4196-88eb-ca27a461979e%3Adelegate-task%3Averify-composeauth-slice4-3080fd54-retry-20270102`,
+  role review, shared isolation) against exact head `3080fd54` in the clean
+  detached worktree `review/composeauth-slice4-3080fd54`, lane ports
+  8976–8980, DB prefix `instant_blood_gate_composeauthverify_*`. Startup
+  initially reported `running` and timed out waiting (45 s); the task then
+  failed before producing any evidence with `[oc-go/deepseek-v4.1-flash]
+  [429]: OpenCode Go usage limit reached (monthly, resets in 1d 23h). To keep
+  going now, an owner or a (reset after 1m 33s)`. Evidence directory
+  `/tmp/opencode/verify-compose-auth-slice4-3080fd54/` is absent.
+
+- **Since the retry initially appeared to start, two parallel owners on
+  separate lanes were launched, then cancelled when the 429 arrived** (per
+  supervisor instruction to hold other launches on 429):
+  - D1 reviewer `verify-dash-d1-5615d2bf-20270102` (child thread
+    `thread:delegated-task:command%3Amcp%3A942b7d79-46a1-4196-88eb-ca27a461979e%3Adelegate-task%3Averify-dash-d1-5615d2bf-20270102`,
+    role review) at clean detached review worktree `review/dash-d1-5615d2bf`
+    (exact `5615d2bf`), ports 8970–8972, DB prefix
+    `instant_blood_gate_dashd1review_*`. Status `interrupted`
+    ("Stopped by an agent: Held per supervisor instruction: capacity retry
+    returned 429; hold other launches"); evidence dir
+    `/tmp/opencode/verify-dash-d1-5615d2bf/` absent.
+  - Slice-5a continuation `continue-slice5a-index-jobs-20270102` (child
+    thread `thread:delegated-task:command%3Amcp%3A942b7d79-46a1-4196-88eb-ca27a461979e%3Adelegate-task%3Acontinue-slice5a-index-jobs-20270102`,
+    role implementation) on the preserved worktree
+    `feat/blood-schema-ops-slice5a-index-jobs` (base `7d339e08`), port 8966,
+    DB prefix `instant_blood_gate_slice5a_*`. Status `interrupted` (same
+    cancellation reason); evidence `/tmp/opencode/schemaops-slice5a-20270101/`
+    unchanged.
+
+- **Post-cancellation verification (09:53–09:56 UTC):** all lane ports
+  8966, 8970–8972, 8973–8975, 8976–8980 free; own DB prefixes
+  (`%composeauthverify%`, `%dashd1review%`, `%slice5a%`) count 0; no
+  `instant-blood`, `blood`, `node live.mjs`/`restart.mjs`, or `clang-18`
+  processes; compose-auth review worktree clean at `3080fd54`; D1 review
+  worktree clean at `5615d2bf`; slice-5a worktree still 16 uncommitted files
+  +1815/−24 on `7d339e08` with the real gitignored `node_modules` copy
+  untouched; remote heads unchanged (`feat/blood-compose-auth-slice4`
+  `3080fd54`, `feat/blood-dash-auth-session` `5615d2bf`, no remote
+  slice-5a branch, ledger `66b2c13d` before this update).
+
+- **Capacity state:** provider limit still active. The 429 text reports a
+  monthly usage limit ("resets in 1d 23h") plus a short retry hint ("reset
+  after 1m 33s"); reset estimate is unreliable, so no further launches until
+  capacity is confirmed again. No active delegated children; the three
+  assignments (compose-auth-slice4 exact-head verification, D1 exact-head
+  review, slice-5a continuation) remain pending on the same
+  `aistack/coding-go` target, one owner each, separate lanes. Cadence 15
+  minutes; healthy streak 0. Slices 5b–8 serial behind 5a; D2–D4 dependent;
+  no PR/merge/deploy for any pending head.
