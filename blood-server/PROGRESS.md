@@ -477,3 +477,478 @@ limit, and upload staging under `TMPDIR`.
   lookup-ref update reports success but rewrites the entity's id value to the
   lookup array. Fix lookup-ref create/update resolution and persistence, and add
   unmodified `@instantdb/core` regression coverage.
+
+### 13:57 UTC checkpoint — composed CEL candidate `bd94a725`
+
+- `feat/blood-cel-compose` reconciled merge of #13 `57fd838d` over #14
+  `1fd7a330` -> `bd94a725` (pushed, clean, hooks ran). Fresh composed gate
+  `instant_blood_gate_cel_{test,mig}_test` port 8948: 144/144 passed exit 0,
+  integration + restart green.
+- Composed raw-TCP cap=1024 probe: 200 small / 413 oversized / 411 missing /
+  400 malformed, duplicate, conflicting CL.
+- Composed classified stock harness: exit 0; stock tx create+query/delete/link
+  green; `$attrs` divergence classified; as-guest 403 fail-closed. Auth parity
+  awaits candidate including #28.
+- Open: CEL PR blocked on user merging #13/#14; rooms/presence fan-out,
+  long-duration memory, whole-stack isolation, dashboard routes, schema/indexing
+  (single-owner conflict with uncommitted `model.blood`/`query.blood` work),
+  auth mail delivery/throttling/lifecycle, #28 merge decision.
+
+### 15:19 UTC checkpoint — auth-inclusive `40a82439` verified, three owners launched
+
+- `feat/blood-cel-compose` published `40a82439` (merge of #28 `311346a8` over
+  `bd94a725` + composed catalog fix `cf88e27f` + expiry type fix `40a82439`):
+  fresh gate 145/145 exit 0 (port 8950, integration + restart), raw-TCP cap
+  probe green, classified stock magic-code fixture 30 rows / 0 unexpected,
+  integrated isolation fixture 68/68 (kept separate from prior 54/54 baseline)
+  with boot 3.7 MiB -> connected 856.2 MiB (~16.7 MiB/conn) -> peak 889.1 MiB ->
+  cleanup 40.3 MiB and zero cross-tenant violations. Details in
+  `COMBINED_GATE_RESULTS.md`.
+- Three independent owners launched (single writer per worktree; read-only RSS
+  fixture writes only `/tmp/opencode/rss-fixture/`):
+  - `auth-expiry-fix-20270101-1519` on `feat/blood-auth-parity` (port 8919):
+    port `40a82439` expiry correction + migrated-schema regression test to PR
+    #28; head remains standalone `311346a8` until it returns.
+  - `guest-cel-parity-20270101-1519` on `feat/blood-cel-compose` (port 8952):
+    replace guest 403 fail-closed with real upstream `get-perms!` `.Guest`/
+    `.Entity` CEL enforcement for `/admin/query` and `/admin/transact`.
+  - `rss-diagnosis-20270101-1519` on `/tmp/opencode/instant-blood-celauth-40a82439`
+    (port 8935): staged per-stage VmRSS to separate connection-setup cost from
+    traffic and test the 8 MiB `WS_FRAME_MAX` allowance hypothesis.
+- Open/dependencies unchanged: pending user merge of #13/#14 to unblock CEL PR;
+  #13 vs `feat/blood-file-storage` ~13 `server.blood` conflict hunks; #28
+  approval/landing; guest impersonation parity in progress; perm-check fail-open
+  observation (as-email + admin bearer -> 200 vs spec 400) still needs
+  contract-parity evidence; admin tx missing WS `refresh-ok` push unowned;
+  optional-admin-token divergence (Blood requires admin token on as-token/*
+  as-guest vs upstream null-token success); dashboard routes, schema/indexing,
+  rooms/presence fan-out remain unowned/open; auth mail delivery, throttling,
+  wrong/expired code status mapping open.
+
+### 16:19/16:34 UTC checkpoint — guest-CEL `318cde48` approved; two owners launched
+
+- `feat/blood-cel-compose` published `318cde48`: guest impersonation parity
+  for `/admin/query` + `/admin/transact` through the task-E/F CEL paths;
+  owner gate 145/145 (port 8952), independent exact-head review
+  `review-guestcel-318cde48-20270101-1555` **APPROVE** with independent gate
+  145/145 (port 8953), live fixture (guest success/deny, as-email/as-token
+  owner/other, cross-app 400, perm-check admin 400, admin unchanged) and
+  teardown clean. Details in `COMBINED_GATE_RESULTS.md`.
+- Supervisor checkpoint 16:19 UTC reply + launches 16:34 UTC (one writer per
+  worktree, no overlap):
+  - `compose28-5107f952-20270101-1634` on `feat/blood-cel-compose` (port 8955,
+    DBs `instant_blood_gate_compose28_*`): merge #28 `5107f952` (preview
+    verified: +51 test-only lines in `migrations_compat_tests.blood`,
+    `auth.blood` identical), push, fresh gate expecting 146/146, release
+    binary.
+  - `session-rss-20270101-1634` on prepared `feat/blood-session-rss` (port
+    8937 gate, 8936 staging fixture, DBs `instant_blood_gate_sessionrss_*`):
+    bounded first-frame/session allocation remediation for the diagnosed
+    ~17 MiB/conn connected RSS (first init frame dominant; 8 MiB allowance
+    hypothesis rejected), staged before/after proof, one new postgres test,
+    push -u origin.
+- Next: exact-head review + stock fixture rerun (guest success/deny +
+  negative controls, classified `$attrs` divergence) + isolation repeat on
+  the new composed SHA; preserve `318cde48` evidence. Open/dependencies: pending
+  user merge of #13/#14 to unblock CEL PR; rooms/presence fan-out (owner
+  unassigned, depends on `9a39af75`); schema/indexing (transact.blood/#13 owner
+  overlap); dashboard routes (unowned, #27 `43c9379c` approved, #13 alignment
+  pending); admin perm-check fail-open observation, admin-tx missing WS
+  `refresh-ok`, optional-admin-token divergence; auth mail delivery, route
+  throttling, wrong/expired code mapping.
+
+### Composed 8c09e53b — test-only #28 composition gated 146/146 + isolation 68/68
+
+- `feat/blood-cel-compose` now at `8c09e53b` = `318cde48` + merged #28
+  `5107f952`; delta vs `318cde48` is only the 51-line bigint expiry regression
+  test in `migrations_compat_tests.blood` (no production change).
+- Owner gate fresh port 8955: 146/146 exit 0, integration + restart ok
+  (`/tmp/opencode/compose28-gate.log`), binary
+  `/tmp/opencode/instant-blood-compose28-8c09e53b`.
+- Isolation repeat 68/68 on `8c09e53b` (port 8932, DB dropped, pid killed);
+  zero cross-tenant violations; RSS peak 884.0 MiB / end 41.5 MiB; soft
+  ~16.8 MiB/conn setup cost still open under `feat/blood-session-rss` owner.
+- In flight: independent exact-head review + stock/live fixtures of `8c09e53b`;
+  bounded session-RSS remediation on `feat/blood-session-rss`.
+
+### Independent review of composed 8c09e53b — APPROVE
+
+- `review-compose28-8c09e53b-20270101-1640`: APPROVE. Independent gate 146/146
+  (port 8938), stock harness 30 rows `failed:false` with classified
+  guest-200 + `$attrs` divergence (port 8939), live guest success/deny
+  controls (i)–(viii) pass (port 8941), negative controls consistent (app-B
+  token on app A 403 magic-code / 400 query is base behavior), teardown clean.
+- Still in flight: `session-rss-20270101-1634` on `feat/blood-session-rss`.
+
+### 17:15 UTC checkpoint — session-RSS fix `a2d074ee` complete; rooms-fanout contract + #23 slice-12 owner launched
+
+- `session-rss-20270101-1634` COMPLETE on `feat/blood-session-rss` head
+  `a2d074ee` (= origin, clean): chunked first-frame recv reservations +
+  reaper fast-path; gate 146/146 exit 0 (port 8937, new postgres test fired),
+  staged fixture same binary/DB: ~4 MiB at initial connection (init frame 1),
+  init-at-48 715.03→45.42 MiB (corrected 17:49; reviewer 43.56 MiB at 48),
+  peak 781.83→77.9 MiB,
+  per-conn through 1 MiB traffic 13.181→1.415 MiB; teardown clean.
+- Launched `rooms-fanout-20270101-1715` (read-only slice-2 contract +
+  verification plan; no worktree edits) with full taskId
+  `...delegate-task%3Ab38f85ec-84c7-4ddf-ad52-5141f22dbf1c`.
+- Launched `schemaops-slice12-20270101-1715`, first #23 schema/indexing
+  implementation owner (slices 1–2 only; fresh isolated worktree
+  `feat/blood-schema-ops` from composed `8c09e53b`; gate port 8956/8957) with
+  full taskId `...delegate-task%3A60d1d579-4acf-4664-bfb2-d21e69e7d4d6`.
+- Open: dashboard routes (unowned); rooms/presence slice-2 implementation
+  (depends on contract output + #25 scaling base); #23 slices 3–8; #13/#14
+  landing + CEL PR await user merge approval; no production deployment.
+
+### 17:19/17:35 UTC checkpoint — RSS `a2d074ee` APPROVE + rerun matched; `66360a5f` composed 147/147; verifier owner dispatched; #23 slices 1–2 complete `6dcc26fa`
+
+- `review-rss-a2d074ee-20270101-1732` (`...4f2f034d-f9e8-4e70-a643-01cd8538f45a`):
+  APPROVE, nits only; independent gate 146/146, native postgres test fired;
+  independent staged rerun matched owner (peak 75.78 vs owner 77.90 vs
+  baseline 781.83 MiB; 1.375 MiB/conn; post-close +10 s 5.59 MiB); teardown
+  clean.
+- `compose-rss-20270101-1732` (`...ca32c619-e3f3-49c5-8dd4-df053fce00b5`):
+  `feat/blood-compose-rss` = origin = `66360a5f`, clean, parents `8c09e53b` ×
+  `a2d074ee`, tree equals merge-preview tree, diff only RSS fix + test;
+  fresh gate 147/147 exit 0, integration + restart ok, release binary
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`;
+  teardown clean; no stock/isolation/memory fixtures run by
+  compose writer.
+- Verification owner `verify-compose-rss-66360a5f` dispatched separately
+  (`...3c3154f5-6b65-4e78-9eba-838da7cde5a7`): stock harness port 8942,
+  isolation/restart port 8944, sustained-load/RSS port 8947, DBs
+  `instant_blood_gate_verify_*`, evidence
+  `/tmp/opencode/verify-compose-rss-66360a5f/`; first dispatch attempt was
+  rejected for invalid enums and retried with valid args.
+- Rooms/presence slice 2 `aff714a9` still in progress on
+  `feat/blood-rooms-fanout` (`rooms.blood`/`scaling.blood`), contract
+  unchanged (missed-leave divergence + shadow cleanup limits), owns port
+  8924 + `instant_blood_roomsfan_*`.
+- #23 schema/indexing slices 1–2 writer `60d1d579` COMPLETE:
+  `feat/blood-schema-ops` = origin = `6dcc26fa`, clean, 16 files
+  +1183/−59, gate 153/153 exit 0 + integration + restart, 7 acceptance
+  tests incl. native postgres partial-index exclusion, binary
+  `/tmp/opencode/instant-blood-schemaops-6dcc26fa`; teardown clean.
+  Independent exact-head review `review-schemaops-6dcc26fa` dispatched
+  (`...ddcf8896-f1bb-4279-8920-4f0046aa5a39`), own ports 8948/8949 + DBs
+  `instant_blood_gate_schemaopsreview_*`.
+- Dashboard routes: no `/dash/*` or `/superadmin/*` routes on `66360a5f`;
+  #27 authz core `43c9379c` clean-merges (tree `f495d276…`) but uncomposed;
+  concrete prerequisites recorded in `COMBINED_GATE_RESULTS.md` (compose
+  authz core, orgs/members/invites/roles schema, dashboard session token
+  issuance/acceptance, CLI ticket store, then disjoint route slices).
+  Route owner or prerequisite slice to be named at next ownership pass.
+- Open: slices 3–8 blocked on `6dcc26fa` review; auth lifecycle (mail
+  delivery, throttling, wrong/expired code mapping); #13/#14 landing + CEL
+  PR await user merge approval; full-stack composition and per-milestone
+  sustained-load evidence. No PR merged/deployed; Blood 0.0.26 preserved.
+
+### 18:05 UTC — 17:49 corrections + org-schema prerequisite owner launched
+
+- Full binary digest `66360a5f`:
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`
+  (all shortened values superseded); owner init-at-48 measurement corrected
+  to 45.42 MiB (reviewer 43.56, baseline 715.03; "~4 MiB" was init frame 1).
+- Verifier `verify-compose-rss-66360a5f` (`...3c3154f5`): binary identity
+  confirmed; in progress; `memory-run.log` shows `Permission denied: not
+  perms-pass?` failure not yet diagnosed; no verdict/teardown.
+- Schemaops reviewer `...ddcf8896`: in progress; `gate-test-full.log`
+  153/153 `ok`, ports 8948/8949, DBs `instant_blood_gate_schemaopsreview_*`.
+- Rooms slice 2 `aff714a9`: `b3094942` committed locally (parent `bdf382d8`),
+  further uncommitted `scaling_tests.blood` edit at 18:01; not pushed; still
+  in progress.
+- Dashboard prerequisite owner LAUNCHED: `orgschema-authz-20270101-1805`
+  (`...6847130f-705e-4fd5-b472-d9c0081ee52e`), worktree
+  `feat/blood-org-schema` from merge `a0b6671d` (`66360a5f` × `43c9379c`,
+  tree `f495d276…`), implementing orgs/org_members/invites + `apps.org_id` +
+  nullable `apps.creator_id` + restore `org_id` + authz grounding; owns
+  ports 8950/8951, DBs `instant_blood_gate_orgschema_*`, evidence
+  `/tmp/opencode/orgschema-gate-20270101/`.
+- Still open: dashboard session tokens, CLI ticket store, then route
+  slices; auth lifecycle (mail delivery, throttling, wrong/expired code
+  mapping); slices 3–8 blocked on schemaops review; #13/#14 + CEL landing
+  await user approval. No PR merged/deployed; Blood 0.0.26 preserved.
+
+### 18:09 UTC — integrated verification PASS + schemaops fixture sequencing
+
+- `verify-compose-rss-66360a5f` (`...3c3154f5`) COMPLETE — **PASS all
+  three suites** on exact `66360a5f`, binary full sha256
+  `a0affd7191cba66c4627828d7154e7a6a5c488f79bac326587978944ef8e468b`
+  matched independently. Stock: exit 0, `failed:false`, 30 rows, 0
+  unclassified/unexpected, byte-identical to compose28 reference.
+  Isolation: 68/68 (check-ID set identical), magic-code 10/10,
+  cap-framing 4/4, 0 cross-tenant violations, 0 leftover connections,
+  RSS peak/end 5.0 MiB. Sustained-load: unmodified `memory.mjs` failed
+  from pre-existing harness staleness (predates CEL task F `94cea25c`
+  ws add-attr admin-only); copied `memory-verify.mjs` with only
+  `bootstrapAppSchema`-style seeding override passed: 480 writes / 40
+  rounds, RSS flat 4440→4440 KB, slope 0, PG 1/1. Both workloads
+  retained (steady-state 4440 KB vs independent large-frame 75.78 MiB).
+  Teardown clean (all `instant_blood_gate_verify_*` DBs dropped, ports
+  8942/8944/8947 free, own PIDs gone).
+- Schemaops review (`ddcf8896`): live permission denial traced to
+  reviewer fixture sequencing (first ws touch cached empty app; admin
+  transact does not refresh stale AppDb cache). Clean rerun reproduced
+  writer integration-ok and restart persistence; 153/153; same-tx
+  step-order probes underway; verdict pending.
+- Rooms slice 2 (`aff714a9`): stray-paren parse error fixed; two runtime
+  assertion failures under probe tests; not yet pushed.
+- Org-schema/authz (`6847130f`): recon of authz/restore/model and
+  upstream org role strings underway; no commit yet.
+- Auth-lifecycle first disjoint slice: owner to be named after schemaops
+  verdict; dependency = independent verdict; base `66360a5f` own
+  worktree. No PR merged/deployed; Blood 0.0.26 preserved.
+
+### 18:15 UTC — coordinator bootstrap comparison + verifier report correction
+
+- Coordinator 4-case comparison (`/tmp/opencode/schemaops-compare-20270101/`,
+  summary `summary.md`) on fresh migrated DBs `instant_blood_gate_schemaopscompare_*`,
+  ports 8952/8953: writer seed-first ordering → `integration ok` exit 0 on
+  both `8c09e53b` and `6dcc26fa`; reviewer ws-touch-first ordering →
+  `empty-ws-touch {"data":{"goals":[]}}` + `Permission denied: not perms-pass?`
+  exit 1 on both. Confirms the reviewer live denial is a pre-existing
+  stale-`AppDb`-cache fixture artifact, not a `6dcc26fa` regression. Teardown
+  clean (0 compare DBs, ports free, no own PIDs).
+- Verifier summary corrected: prior successful `memory.mjs` reports exist
+  under `memory-smoke.json`, `memory-full.json`, `memory-postgres-48.json`;
+  this head's unmodified harness still fails pre-task-F; composed run flatter
+  (slope 0.0 vs 3.28 KB/round).
+- Schemaops independent review verdict still pending; slices 3–8 gated on it.
+  Rooms `aff714a9` still in progress (probe file + scaling tests edit, 2
+  runtime failures); org-schema `6847130f` first edit in `storage_schema.blood`
+  + `bootstrap_extract.sql`, no commit yet.
+
+### 18:50 UTC — schemaops review APPROVE; rooms/org-schema published; four owners launched
+
+- Supervisor checkpoints 18:19, 18:34 and 18:49 UTC acknowledged; cadence 15 min,
+  healthy streak 0; no landing approval; no PR merged/deployed; Blood 0.0.26
+  preserved.
+- #23 schemaops slices 1–2 independent review `ddcf8896` **APPROVE** with
+  non-blocking F1–F4 (`6dcc26fa`; 153/153 fresh uncached, native 1/1, 6/6
+  focused, live/restart, same-tx 17/17; report
+  `/tmp/opencode/schemaops-review-20270101/review.md`). F1 tombstoned-ident
+  collisions surface as storage error on PG instead of `BadAttr` (uniqueness
+  never violated; atomic) — follow-up owner schemaops slice 3 writer
+  `ed330cca`; F4 same validation layer if feasible; F2 gate-binary
+  non-reproducibility note (committed tree gate green); F3 cosmetic
+  `attr_label` cursor-message leak. Teardown clean.
+- Live permission denial attributed to pre-existing stale-`AppDb`-cache
+  fixture artifact on `8c09e53b` and `6dcc26fa`; retained as existing parity
+  gap.
+- Rooms slice 2 `aff714a9` COMPLETE **`27b613fe`** on `feat/blood-rooms-fanout`
+  (pushed, no PR): gate 126/126 (44 executed + 82 cached), integration
+  phases 1/2/2.5/3/3b ok (phase 2 RSS 14 MB peak, fds 24→12), binary sha
+  `4d654f5e…`, clean teardown; limitations retained (channel/reconnect,
+  missed-leave).
+- Org-schema `6847130f` COMPLETE **`25270187`** on `feat/blood-org-schema`
+  (pushed, no PR): 8 files +1104/−13, gate 154/154 uncached, 5 native
+  postgres cases, live/restart, fresh/upgrade/bootstrap/restore verified,
+  binary sha `68c9cbaa…`, clean teardown; upstream 79/80 mirrored (79/80)
+  with recorded deferrals; owner gate does not establish deferred triggers,
+  creator/org constraint, app_members, subscriptions, restore-job FK or
+  dashboard routes.
+- Launched four disjoint tasks (all running at 18:50): rooms review
+  `83d03fa7` (port 8950, worktree `review/rooms-27b613fe`), org review
+  `ff356c6e` (port 8952, worktree `review/orgschema-25270187`), schemaops
+  slice 3 + F1 `ed330cca` (port 8954, `feat/blood-schema-ops-slice3` off
+  `6dcc26fa`), auth-lifecycle slice 1 `81285d20` (port 8956,
+  `feat/blood-auth-lifecycle` off `66360a5f`; excludes #24 throttling/OAuth/
+  #24-dependent routes; `1a93fcb4` not in base). Branch pushes and no PRs
+  required; evidence dirs under `/tmp/opencode/{schemaops-slice3,auth-lifecycle-slice1}-20270101/`
+  empty at 18:50.
+- Open: rooms/org review verdicts pending; schemaops slices 4–8 (slice 3 in
+  flight); auth mail delivery (slice 1 in flight), throttling blocked on #24,
+  wrong/expired code mapping; dashboard session tokens + CLI ticket store +
+  route slices; #13/#14 landing + CEL PR await user merge approval; full-stack
+  composition and sustained-load/per-milestone evidence.
+
+### 18:56 UTC — rooms slice 2 review APPROVE (`27b613fe`)
+
+- Supervisor checkpoint 18:52 UTC (run ordinal 56) already ACKed at 18:50;
+  supervisor confirmed all four assignments in registry and ledger
+  `82f23df5`; cadence 15 min, healthy streak 0; no landing approval; no PR
+  merged/deployed; Blood 0.0.26 preserved.
+- Rooms slice 2 independent review `83d03fa7` COMPLETE: **APPROVE with
+  non-blocking findings** at `27b613fe` (`review/rooms-27b613fe` clean
+  detached). Report `/tmp/opencode/rooms-review-20270101/review.md`:
+  126/126 uncached gate on own DB pair + port 8950; integrations live/tls/
+  scaling phases 1/2/2.5/3/3b + restart ok (phase 2 RSS 14 MB peak, fds
+  24→12); standalone scaling rerun ok; native postgres 37/37; scoped
+  `scaling_tests` 7/7 with 5 substantive new tests; reviewer rebuild sha
+  `4e5ee5d3…` vs writer `4d654f5e…` non-blocking F3 (no path embedding, tree
+  gate green); limitations retained (channel/reconnect, missed-leave stale
+  shadow, no TTL/persistence, oversize reduction); teardown clean.
+  Findings: F1 low non-blocking no-op leave-room redundant refresh frame;
+  F2/F4 informational. Rooms slice 2 merge awaits user approval.
+- In flight (no poll): org-schema review `ff356c6e`; schemaops slice 3 + F1
+  `ed330cca`; auth-lifecycle slice 1 `81285d20`.
+- Open: org review verdict; schemaops slices 4–8; auth slice 1 result then
+  wrong/expired code mapping; throttling blocked on #24; dashboard session
+  tokens + CLI ticket store + route slices; #13/#14 landing + CEL PR await
+  user merge approval.
+
+### 19:04 UTC — supervisor checkpoint; org gate discrepancy attribution; overlap check
+
+- Supervisor checkpoint 19:04 UTC ACKed/recorded: cadence 15 min, healthy
+  streak 0, no user decision, ledger `74bd3a7d` verified on origin. No
+  duplicate writers or idle stall. No landing/deployment/schedule action.
+- Rooms slice 2 `27b613fe` confirmed independently APPROVED by `83d03fa7`
+  (ledger 18:56). Limitations retained: missed-leave/no TTL, redundant
+  no-op leave refresh note, writer/reviewer fingerprint difference.
+- Org-schema `25270187` NOT verified: independent repeat gate 151/154 with 3
+  migrated-schema StorageErrors; fresh/upgrade/refusal positive; cold serial
+  passes, parallel race reproduces. Existing reviewer `ff356c6e` steered to
+  compare parent `a0b6671d` vs candidate cold parallel starts on isolated
+  migrated fixtures + sequential controls, capture actual Postgres error,
+  give go/no-go, recommend fix owner only if branch-specific. Dashboard route
+  gates must not base on `25270187` until attributed.
+- Schemaops slice 3 + F1 `ed330cca` diagnosing native collision/rollback
+  StorageError on fresh fixture; uncommitted edits, binary check built; no
+  publish/slice-3 pass. Auth slice 1 `81285d20` has seam/consume-expiry
+  changes + 9/9 focused tests, preparing commits; full gate/review open.
+- Freed rooms review slot: read-only combined-head dependency/overlap check
+  `2eb75ab6` launched at detached worktree `review/combined-overlap-20270101`
+  (`66360a5f`), report `/tmp/opencode/combined-overlap-20270101/report.md`;
+  must name next base, exclusions and verification order.
+- Open: org attribution go/no-go; schemaops slice 3 pass then slices 4–8;
+  auth slice 1 commits/full gate/review; combined overlap report; dashboard
+  session tokens + CLI ticket store + route slices; #13/#14 landing + CEL PR
+  await user merge approval; full composed multi-server/compatibility/load.
+
+### 19:10 UTC — auth slice 1 published (`daec073c`), review dispatched; org/schemaops still in flight
+
+- Auth-lifecycle slice 1 `81285d20` COMPLETE: pushed
+  `origin/feat/blood-auth-lifecycle` at `daec073c` (2 commits, 6 files
+  +489/−16 over `66360a5f`), no PR. MagicCodeMail seam (LogOnly default,
+  Memory fake), send route redacted (`{"sent":true}`), hash-only at rest,
+  `consume_magic_code` delete-on-attempt, 3 new tests; writer gate 150/150
+  uncached + live/restart; binary 2,859,200 B sha256 `6aa6ab3e…`; teardown
+  clean. Throttling blocked on #24; runtime/OAuth excluded.
+- Independent auth review `b587249a` dispatched (detached
+  `review/authslice-daec073c`, port 8950, own DBs, must adjudicate
+  `/admin/magic_code` plaintext parity vs redaction requirement).
+- In flight: org review `ff356c6e` (cold-parallel attribution steer),
+  schemaops slice 3 + F1 `ed330cca`, combined overlap `2eb75ab6`.
+- Open: auth review verdict; org go/no-go; schemaops slice 3 pass then 4–8;
+  overlap report; dashboard prerequisites; #13/#14 landing + CEL PR await
+  user approval.
+
+### 19:28 UTC — auth slice 1 APPROVE; org-schema REJECT (40P01); slice 3 `b26d732c`; overlap report; 3 launches
+
+- Supervisor checkpoint 19:19 UTC recorded (cadence 15 min, healthy streak 0,
+  no user decision; origin ledger `46bd913b` verified). No landing,
+  deployment or schedule action; no PR merged; Blood 0.0.26 preserved.
+- **Auth-lifecycle slice 1 `daec073c` independently APPROVED** (`b587249a`,
+  non-blocking F1–F5): 150/150 uncached + live/restart, repo-wide native
+  postgres 65/65, focused 4/4, binary 2,859,200 B sha `6aa6ab3e…`
+  three-way match, teardown clean. Diff 6 files +489/−16, 2 linear commits,
+  no PR. F1: `/admin/magic_code` plaintext is pre-existing/admin-gated/
+  upstream-admin parity and outside send-route redaction scope (decision
+  record); F2 sender constants differ from upstream defaults (future
+  provider layer); F3 `LIMIT 1` parity; F4 dispatch env var
+  (`INSTANT_BLOOD_DB_URL`) + stale 39 count corrected; F5 failed send keeps
+  stored code (upstream parity). #24 throttling genuine exclusion; runtime/
+  OAuth/guest/wrong-expired mapping remain.
+- **Org-schema `25270187` independently REJECTED / NO-GO** (`ff356c6e`):
+  reproducible PostgreSQL 40P01 bootstrap deadlock on pre-org/migrated DBs
+  from the two `ALTER TABLE apps` statements at `storage_schema.blood:581-582`
+  (commit `60f77513`: filler holds advisory lock 742019385113 and wants
+  AccessExclusiveLock on `apps`; waiters hold AccessShareLock on `apps` from
+  readiness `EXISTS (SELECT 1 FROM apps …)` and wait on advisory lock).
+  Reviewer cold gate 152/154 and 151/154 (3 migrated-schema StorageErrors).
+  Attribution: parent `a0b6671d` cold parallel 5/5 PASS + serial 2/2;
+  candidate cold parallel 3/3 FAIL + serial 2/2; candidate minus
+  `storage_schema.blood:581-582` cold parallel 3/3 PASS. All other work
+  verified correct (79/80 parity, authz fail-closed, org restore
+  exactly-one-of, freshness/upgrade/refusal/survival, 26-condition
+  orgs_ready, binary sha `68c9cbaa…` matches). Finding 2 wording
+  (early-return claim, stray `orgs_ready` table) + `validate_restore` error
+  nit. Teardown clean (7 fixtures dropped, port 8952 free). Dashboard route
+  gates stay OFF this head. **Fix owner `2203dcb4`** (original slice writer,
+  `feat/blood-org-schema`, port 8950 / `instant_blood_gate_orgfix_*`) with
+  parallel cold-open regression and positive concurrent cold-open evidence
+  both for already-shaped migrated DBs and genuinely old Blood DBs needing
+  the ALTERs; fresh independent recheck after publish.
+- **Schemaops slice 3 + F1/F4 `b26d732c`** published by `ed330cca` on
+  `feat/blood-schema-ops-slice3` (2 commits off `6dcc26fa`, 6 files +669/−51,
+  no PR): 159/159 uncached + live/restart, focused in-memory 5/5, native
+  postgres 2/2, binary 2,878,464 B sha `83e13f6e…`, teardown clean. Restore-
+  attr (`model.blood:336/349/377`, `transact.blood:485/173-179`), F1
+  tombstone load (`storage.blood:155-156`, `admin.blood:248` live gate), F4
+  ident self-pair (`model.blood:450-455`). Slices 4–8 + F3 not implemented.
+  **Independent review dispatched `2d5d9d53`** (detached
+  `review/slice3-b26d732c`, port 8948 / `instant_blood_gate_slice3review_*`)
+  — not eligible for composition until verdict.
+- **Combined-head overlap check `2eb75ab6`** report
+  `/tmp/opencode/combined-overlap-20270101/report.md`: named base `66360a5f`;
+  next stack org `25270187` → sops `6dcc26fa` (both clean vs base and each
+  other; org contains `43c9379c`); exclusions rooms/scaling/TLS/rate-limit/
+  streams/sync/dash-authz; optional auth `daec073c` 4th; verification order
+  ports 8940/8946/8947, DBs `instant_blood_gate_{test,mig_test}`; GATE_PLAN
+  stale vs ledger; port drift 8948–8952. 19:19 guidance: do not follow
+  org-first order until deadlock fix independently verified; rooms writer
+  completed (report's active-writer claim stale).
+- **Schemaops slice 4 required-validation writer `5ac745aa`** launched on new
+  branch `feat/blood-schema-ops-slice4` (worktree
+  `feat/blood-schema-ops-slice4` off `b26d732c`, port 8954 /
+  `instant_blood_gate_slice4_*`): commit-time required validation + 5 exact
+  in-memory tests + `schema_ops_postgres_required_commit_rollback_keeps_tx_id`;
+  slices 5–8/F3 out of scope; no PR/merge.
+- **19:34 UTC supervisor checkpoint observed**; launched independent
+  auth-lifecycle stock/isolation/RSS verifier `3ae2ff8b` (test-only, async,
+  target `opencode/aistack/coding-pro`) in detached clean worktree
+  `review/authverify-daec073c` at `daec073c`, binary sha `6aa6ab3e…`
+  (2,859,200 B), fence ports 8952/8956/8958 + DBs
+  `instant_blood_gate_verifyauth_*`, evidence
+  `/tmp/opencode/verify-authlifecycle-daec073c/`; no source edits. Result
+  pending.
+- **Schemaops slice 3 + F1/F4 independent review `2d5d9d53` COMPLETE:
+  APPROVE at `b26d732c`** (zero blockers; report
+  `/tmp/opencode/slice3-review-20270101/review.md`). Independent gate
+  159/159 uncached + live/restart, focused 5/5 in-memory, native 2/2,
+  repo-wide native sweep 64/64, binary 2,878,464 B sha `83e13f6e…`
+  byte-identical to writer (prior F2 resolved), E2E adversarial probe
+  12+ scenarios (F1/F4/restore/schema-doc) all correct, teardown clean.
+  Non-blocking: F3 deferred, N1–N4 cosmetic/pre-existing. Slice 3
+  `b26d732c` eligible for composition; slices 4–8 still open.
+- In flight (no poll): org fix `2203dcb4`, slice-4 writer `5ac745aa`,
+  auth verifier `3ae2ff8b`.
+- Open: org fix + re-review; slice-3 verdict; slices 4–8; next composition
+  dispatch after org fix verified + slice-3 review; auth remaining
+  (throttling blocked on #24, runtime/OAuth); dashboard prerequisites
+  (session tokens, CLI ticket store, routes); #13/#14/#28 and CEL PR landing
+  await user merge approval; full composed multi-server/compat/load.
+
+### 19:45 UTC — auth-lifecycle verifier `3ae2ff8b` COMPLETE: Suite 1 FAIL (deliberate 500), Suites 2/3 PASS
+
+- **Auth-lifecycle `daec073c` stock/isolation/RSS verifier `3ae2ff8b`
+  COMPLETE** at `daec073c` (binary sha `6aa6ab3e…`, 2,859,200 B; report
+  `/tmp/opencode/verify-authlifecycle-daec073c/summary.md`). **Suite 1 stock
+  `compare-magic.mjs` FAIL** on dispatched `failed:false` criterion: exit 1,
+  30 rows, 29/30 identical to `66360a5f`, sole differing row index 13
+  `send_magic_code sendMagicCode via SDK` HTTP 500 `failed to send magic
+  code` (`ok:false` 13 vs 12). Root cause: `873242bc` routes send through
+  `MagicCodeMail.LogOnly` default (no I/O, reports failure → static 500,
+  `server.blood:1133-1142`, `auth.blood:533-671`); documented deliberate in
+  `PROGRESS.md:474-475`/`specs/auth.md:103` (code-free send shape, stored
+  code retained, no leak). Not a harness error; stock expectation/reference
+  is stale if deliberate 500 is accepted. **Suite 2 isolation PASS** 68/68
+  (IDs identical to reference `2027-01-01T16-41-12`, magic-code 10/10,
+  cap-framing 4/4, 0 cross-tenant, 0 conns after cleanup, RSS peak/end 5.0
+  MiB). **Suite 3 memory PASS** via documented seed-only copy: 480 updates/
+  40 rounds, slope 0.0 KB/round, PG conns 1/1 (unmodified `memory.mjs`
+  exit 1 task-F staleness, unchanged). Teardown clean (0 verifyauth DBs,
+  ports 8952/8956/8958/8948 free, still-binary sha unchanged, worktree clean
+  at `daec073c`).
+- **Adjudication open**: `daec073c` left untouched (no auth edits/harness/
+  reference changes). Slice owner to decide harness/reference update vs
+  code change. Auth slice 1 remains APPROVED but NOT fully green on stock
+  gate; optional 4th composition merge gated on this decision.
+- In flight (no poll): org fix `2203dcb4` (dirty in `feat/blood-org-schema`),
+  slice-4 writer `5ac745aa` (dirty in `feat/blood-schema-ops-slice4`).
+- Open: org fix + independent recheck; slice-3 verdict complete (APPROVE);
+  slice 4 review after publish; slices 5–8 + F3; next composition dispatch
+  after org fix verified; auth adjudication + remaining auth (throttling
+  blocked on #24, runtime/OAuth); dashboard prerequisites; #13/#14/#28 and
+  CEL PR landing await user merge approval; full composed multi-server/
+  compat/load.
